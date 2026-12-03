@@ -64,5 +64,8 @@ Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $OutDir "README.md") -For
 if (Test-Path (Join-Path $RepoRoot "LICENSE")) {
     Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $OutDir "LICENSE") -Force
 }
+if (Test-Path (Join-Path $RepoRoot "NOTICE")) {
+    Copy-Item (Join-Path $RepoRoot "NOTICE") (Join-Path $OutDir "NOTICE") -Force
+}
 
 Write-Host "Staged Xinfer release folder at $OutDir"

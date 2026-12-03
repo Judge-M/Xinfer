@@ -1,22 +1,20 @@
 <!--
-One PR should complete one agreed change, including its implementation, verification and report.
-Keep independent changes in separate PRs. Follow the applicable verification guidance:
-https://github.com/Neroued/ninfer/blob/master/CONTRIBUTING.md#pull-request-description
+Keep each PR focused on one coherent change and target the `main` branch.
+See CONTRIBUTING.md for the verification checklist.
 -->
 
-## Problem and scope
+## Summary & Scope
 
 Related Issue:
 
-<!-- What concrete problem does this PR solve, and what changes as a result? -->
+<!-- What problem or improvement does this PR address? -->
 
-## Implementation
+## Implementation Notes
 
-<!-- Explain the approach, why it was chosen, and relevant limitations or tradeoffs. -->
+<!-- Summarize the key changes, design choices, and any tradeoffs or Windows/VRAM considerations. -->
 
 ## Verification
 
-<!--
-Provide reproduction commands and summarized results, or a report containing them.
-State any relevant behavior that remains unverified.
--->
+- GPU / RAM tested:
+- Commands run & observed output:
+- Unverified / CI-only checks (if any):

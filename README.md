@@ -265,5 +265,5 @@ Upstream throughput, latency, and accuracy benchmarks live at **[Neroued/ninfer]
 
 ## Documentation & License
 
-- [CLI Reference](docs/cli.md) · [HTTP Serving](docs/serving.md) · [Dashboard](dashboard/README.md) · [Startup & Config](docs/startup-configuration.md) · [Weight Conversion](docs/weight-conversion.md) · [Perplexity](docs/perplexity.md) · [Example TOML Configs](examples/configs/README.md)
-- Licensed under the [Apache License 2.0](LICENSE). Upstream weights and third-party dependencies (including Microsoft DirectStorage 1.4.0 under `third_party/directstorage-1.4.0/`) retain their respective licenses.
+- [CLI Reference](docs/cli.md) · [HTTP Serving](docs/serving.md) · [Dashboard](dashboard/README.md) · [Startup & Config](docs/startup-configuration.md) · [Weight Conversion](docs/weight-conversion.md) · [Perplexity](docs/perplexity.md) · [Example TOML Configs](examples/configs/README.md) · [Contributing](CONTRIBUTING.md)
+- Licensed under the [Apache License 2.0](LICENSE) (see [NOTICE](NOTICE) for upstream & third-party attributions). Upstream weights and third-party dependencies (including Microsoft DirectStorage 1.4.0 under `third_party/directstorage-1.4.0/`) retain their respective licenses.

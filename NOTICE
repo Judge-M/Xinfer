@@ -1,0 +1,20 @@
+Xinfer
+Copyright 2026 Matt Judge and Xinfer Contributors
+https://github.com/Judge-M/Xinfer
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Upstream Attribution:
+- Engine Foundation: Forked from Neroued/ninfer (https://github.com/Neroued/ninfer),
+  originally licensed under the Apache License, Version 2.0.
+
+Architectural Acknowledgments:
+- Model-switching proxy design inspired by mostlygeek/llama-swap
+  (https://github.com/mostlygeek/llama-swap).
+- Windows Desktop GUI and installer UX inspired by Niko1221/Strata
+  (https://github.com/Niko1221/Strata).
+
+Third-Party Components:
+- Microsoft DirectStorage 1.4.0 SDK binaries/headers under third_party/directstorage-1.4.0/
+  and third-party vcpkg dependencies (curl, ffmpeg, libjpeg-turbo, zlib, cpp-httplib,
+  nlohmann-json, spdlog, toml++, etc.) remain subject to their respective licenses.
