@@ -38,7 +38,7 @@
     },
     {
       "name": "rtx5080-win-release",
-      "displayName": "RTX 5080 Windows DirectStorage 1.4.0 product binaries",
+      "displayName": "RTX 5080 / 5070 Ti / 5060 Ti 16GB Windows DirectStorage 1.4.0 product binaries",
       "inherits": "product",
       "cacheVariables": {
         "NINFER_TARGET": "rtx5090",
@@ -47,7 +47,7 @@
     },
     {
       "name": "rtx5080-win-dev",
-      "displayName": "RTX 5080 Windows DirectStorage 1.4.0 products and tests",
+      "displayName": "RTX 5080 / 5070 Ti / 5060 Ti 16GB Windows DirectStorage 1.4.0 products and tests",
       "inherits": "rtx5080-win-release",
       "cacheVariables": {
         "BUILD_TESTING": "ON"

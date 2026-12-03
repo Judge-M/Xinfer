@@ -6,14 +6,17 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <vector>
 
 namespace ninfer::models::context {
 
-[[nodiscard]] std::size_t host_context_capacity(std::optional<std::size_t> requested,
-                                                std::size_t image_bytes);
+[[nodiscard]] std::size_t host_context_capacity(
+    std::optional<std::size_t> requested, std::size_t image_bytes,
+    std::size_t available_host_bytes = std::numeric_limits<std::size_t>::max(),
+    bool disk_kv_enabled             = false);
 
 // Borrows fixed execution-table storage. Row ownership and logical histories remain in
 // the directory; table entries are byte offsets into the rank's Context arena.

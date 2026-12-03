@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 
@@ -44,6 +45,7 @@ struct SequencePlanningInputs {
     std::int32_t multiprocessor_count = 0;
     ContextCacheOptions context_cache;
     std::size_t vision_memory_budget_bytes = 0;
+    std::size_t available_host_bytes       = std::numeric_limits<std::size_t>::max();
 };
 
 struct SequencePlanImpl {
@@ -82,10 +84,11 @@ struct SequencePlannerImpl {
 };
 
 [[nodiscard]] std::unique_ptr<qwen3_5::detail::SequencePlannerImpl>
-make_sequence_planner_impl(std::shared_ptr<const execution::ModelProfile> profile,
-                           DeviceContext& device, const EngineOptions& options,
-                           std::shared_ptr<const moe::Plan> moe         = {},
-                           std::span<const std::uint32_t> target_widths = {});
+make_sequence_planner_impl(
+    std::shared_ptr<const execution::ModelProfile> profile, DeviceContext& device,
+    const EngineOptions& options, std::shared_ptr<const moe::Plan> moe = {},
+    std::span<const std::uint32_t> target_widths = {},
+    std::size_t available_host_bytes             = std::numeric_limits<std::size_t>::max());
 [[nodiscard]] std::unique_ptr<SequencePlanImpl>
 finalize_sequence_plan_impl(std::unique_ptr<qwen3_5::detail::SequencePlannerImpl> planner,
                             runtime::ContextCapacity capacity);

@@ -6,6 +6,7 @@
 #include "ninfer/ops/sampling.h"
 
 #include <algorithm>
+#include <limits>
 #include <numeric>
 
 namespace ninfer::models::qwen4_exp {
@@ -78,7 +79,8 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
 ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profile,
                             ple::disk::TableGeometry table, const EngineOptions& o,
                             std::shared_ptr<const BatchExecutionPlan> batches,
-                            DeviceContext& device, const moe::Plan* schedule) {
+                            DeviceContext& device, const moe::Plan* schedule,
+                            std::size_t available_host_bytes = std::numeric_limits<std::size_t>::max()) {
     ExecutionPlan out;
     if (!batches || batches->resident_capacity() != o.max_concurrency ||
         batches->attention_owners() != 1)
@@ -106,7 +108,8 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
         out.profile->local.size > 1
             ? 0
             : context::host_context_capacity(o.context_cache.host_capacity_bytes,
-                                             out.persistent.state.images.image_bytes);
+                                             out.persistent.state.images.image_bytes,
+                                             available_host_bytes, !o.context_cache.disk_path.empty());
     out.pinned_io_bytes = out.persistent.buffers.host_region.bytes;
     if (out.persistent.buffers.mtp && out.profile->ple_placement == ple::Placement::Disk)
         out.pinned_ple_handoff_bytes =
@@ -231,7 +234,8 @@ std::optional<ExecutionPlan> plan_execution(std::shared_ptr<const execution::Mod
     if (!profile) throw std::invalid_argument("execution planning requires a model profile");
     const auto o = options(*profile, supplied);
     auto out =
-        physical_plan(std::move(profile), table, o, std::move(batches), device, prototype.get());
+        physical_plan(std::move(profile), table, o, std::move(batches), device, prototype.get(),
+                      available_host_bytes);
     auto budget        = capacity_plan(out, o);
     const auto& policy = o.context_capacity;
     if (prototype) {

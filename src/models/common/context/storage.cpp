@@ -54,7 +54,8 @@ void validate_copy(ContextRange source, ContextRange destination) {
 
 } // namespace
 
-std::size_t host_context_capacity(std::optional<std::size_t> requested, std::size_t image_bytes) {
+std::size_t host_context_capacity(std::optional<std::size_t> requested, std::size_t image_bytes,
+                                  std::size_t available_host_bytes, bool disk_kv_enabled) {
     if constexpr (NINFER_SHARED_PHYSICAL_MEMORY != 0) {
         if (requested.value_or(0) != 0) {
             throw std::invalid_argument(
@@ -67,7 +68,21 @@ std::size_t host_context_capacity(std::optional<std::size_t> requested, std::siz
     if (image_bytes > (std::numeric_limits<std::size_t>::max() - base) / 8) {
         throw std::overflow_error("Host Context default capacity overflow");
     }
-    return base + 8 * image_bytes;
+    const std::size_t desired = base + 8 * image_bytes;
+    if (available_host_bytes == std::numeric_limits<std::size_t>::max()) return desired;
+    // Reserve 4 GiB for the OS desktop, CPU worker scratch, and runtime pinned buffers so
+    // 32 GiB system RAM gaming PCs (especially under HostExperts MoE offload) never OOM.
+    constexpr std::size_t kHostOsReserve = 4ULL << 30;
+    const std::size_t usable =
+        available_host_bytes > kHostOsReserve ? available_host_bytes - kHostOsReserve : 0;
+    if (usable >= desired * 2) return desired;
+    std::size_t budgeted = std::min(desired, usable / 2);
+    if (disk_kv_enabled && usable < (16ULL << 30)) {
+        const std::size_t disk_tier_l2_cap = (2ULL << 30) + 4 * image_bytes;
+        budgeted                           = std::min(budgeted, disk_tier_l2_cap);
+    }
+    const std::size_t minimum_useful = std::max<std::size_t>(256ULL << 20, image_bytes * 2);
+    return budgeted >= minimum_useful ? budgeted : 0;
 }
 
 ExecutionTableStorage::ExecutionTableStorage(MemorySpan backing,

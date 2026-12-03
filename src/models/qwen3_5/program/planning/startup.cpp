@@ -675,7 +675,8 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->linear_state_dtype                = inputs.linear_state_dtype;
     impl->persistent                        = persistent_layout(*impl);
     impl->context_cache.host_capacity_bytes = context::host_context_capacity(
-        impl->context_cache.host_capacity_bytes, impl->persistent.state_images.images.image_bytes);
+        impl->context_cache.host_capacity_bytes, impl->persistent.state_images.images.image_bytes,
+        inputs.available_host_bytes, !impl->context_cache.disk_path.empty());
     impl->persistent.host_context_bytes = impl->context_cache.host_capacity_bytes.value();
     impl->workspace                     = build_workspace_plan(*impl);
     impl->device_reservation_bytes      = checked_add(
@@ -704,7 +705,8 @@ std::unique_ptr<qwen3_5::detail::SequencePlannerImpl>
 make_sequence_planner_impl(std::shared_ptr<const execution::ModelProfile> profile,
                            DeviceContext& device, const EngineOptions& options,
                            std::shared_ptr<const moe::Plan> moe,
-                           std::span<const std::uint32_t> target_widths) {
+                           std::span<const std::uint32_t> target_widths,
+                           std::size_t available_host_bytes) {
     validate_target_options(*profile, device, options);
     SequencePlanningInputs inputs{
         .batch_execution = std::make_shared<const BatchExecutionPlan>(make_batch_execution_spec(
@@ -730,6 +732,7 @@ make_sequence_planner_impl(std::shared_ptr<const execution::ModelProfile> profil
         .multiprocessor_count       = device.multiprocessor_count(),
         .context_cache              = options.context_cache,
         .vision_memory_budget_bytes = options.vision_memory_budget_bytes,
+        .available_host_bytes       = available_host_bytes,
     };
     auto planner           = std::make_unique<SequencePlannerImpl>();
     planner->inputs        = inputs;

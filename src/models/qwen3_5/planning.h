@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <vector>
@@ -140,14 +141,15 @@ private:
     friend SequencePlanner make_sequence_planner(std::shared_ptr<const execution::ModelProfile>,
                                                  DeviceContext&, const EngineOptions&,
                                                  std::shared_ptr<const moe::Plan>,
-                                                 std::span<const std::uint32_t>);
+                                                 std::span<const std::uint32_t>, std::size_t);
 };
 
 [[nodiscard]] SessionPlan plan_session(const SequencePlan&);
-[[nodiscard]] SequencePlanner make_sequence_planner(std::shared_ptr<const execution::ModelProfile>,
-                                                    DeviceContext&, const EngineOptions&,
-                                                    std::shared_ptr<const moe::Plan> = {},
-                                                    std::span<const std::uint32_t>   = {});
+[[nodiscard]] SequencePlanner
+make_sequence_planner(std::shared_ptr<const execution::ModelProfile>, DeviceContext&,
+                      const EngineOptions&, std::shared_ptr<const moe::Plan> = {},
+                      std::span<const std::uint32_t> = {},
+                      std::size_t available_host_bytes = std::numeric_limits<std::size_t>::max());
 [[nodiscard]] SequencePlanner make_sequence_planner(const execution::Parameters&, DeviceContext&,
                                                     const EngineOptions&);
 [[nodiscard]] std::unique_ptr<RankProgram>

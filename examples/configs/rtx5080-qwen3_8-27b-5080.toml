@@ -1,0 +1,40 @@
+# rtx5080-qwen3_8-27b-5080: Windows 16 GiB Blackwell GPU (RTX 5080 / 5070 Ti / 5060 Ti 16GB)
+# + 32 GiB System RAM dense 27B deployment example (also works with qwen3_6_27b_5080).
+# Copy to ninfer.local.toml and set model.path (and optional DirectStorage cache paths).
+# Keep vision = false when you want maximum KV cache; set speculative.backend = "none" for ~127K
+# total NVFP4 KV tokens on desktop WDDM (~28K tokens with mtp enabled).
+
+[model]
+path = "C:\\AI\\models\\qwen3_8_27b_5080_v3.ninfer"
+vision = false
+weight_zstd_cache = "C:\\AI\\ninfer-wcache"
+
+[engine]
+max_context = 65536
+max_concurrency = 1
+kv_dtype = "nvfp4"
+linear_state_dtype = "bf16"
+embedding_host = true
+context_capacity = "auto"
+memory_headroom = "256MiB"
+prefill_chunk = 1024
+cuda_graph = true
+
+[context_cache]
+prefix_reuse = true
+disk_path = "C:\\AI\\ninfer-disk-kv"
+disk_capacity = "64GiB"
+disk_direct_storage = true
+disk_zstd = true
+# host_capacity omitted -> serves use up to 8 GiB, automatically scaled down on 32 GiB RAM PCs.
+
+[speculative]
+backend = "mtp"
+draft_tokens = 3
+proposal_head = "optimized"
+
+[server]
+host = "127.0.0.1"
+port = 8080
+model_id = "qwen3.8-27b"
+# api_key = "replace-with-your-key"

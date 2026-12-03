@@ -124,9 +124,11 @@ SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
 SequencePlanner make_sequence_planner(std::shared_ptr<const execution::ModelProfile> profile,
                                       DeviceContext& device, const EngineOptions& options,
                                       std::shared_ptr<const moe::Plan> moe,
-                                      std::span<const std::uint32_t> target_widths) {
+                                      std::span<const std::uint32_t> target_widths,
+                                      std::size_t available_host_bytes) {
     auto impl = detail::make_sequence_planner_impl(std::move(profile), device, options,
-                                                   std::move(moe), target_widths);
+                                                   std::move(moe), target_widths,
+                                                   available_host_bytes);
     auto spec = context_spec(*impl->minimum);
     impl->capacity_plan.metadata = context::ContextDirectory::metadata_plan(spec);
     auto& metadata               = impl->capacity_plan.metadata;

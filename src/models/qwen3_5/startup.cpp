@@ -52,7 +52,8 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
     const auto& policy           = options.context_capacity;
     constexpr bool shared_memory = NINFER_SHARED_PHYSICAL_MEMORY != 0;
     auto prototype               = host_experts ? offload_ : nullptr;
-    auto planner = make_sequence_planner(profile, device, trial, prototype, target_widths);
+    auto planner = make_sequence_planner(profile, device, trial, prototype, target_widths,
+                                         available_host_bytes);
     const auto& capacity_plan   = planner.capacity_plan();
     const auto required_context = policy.mode == ContextCapacityMode::Explicit
                                       ? runtime::ContextCapacity{policy.explicit_bytes}
@@ -82,7 +83,8 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
     auto moe = offload_->resolve(available - required_bytes, max_tokens, geometries,
                                  options.moe.cpu_workers);
     if (!moe) return std::nullopt;
-    auto final                 = make_sequence_planner(profile, device, trial, moe, target_widths);
+    auto final                 = make_sequence_planner(profile, device, trial, moe, target_widths,
+                                                       available_host_bytes);
     const auto& final_capacity = final.capacity_plan();
     if (final_capacity.reservation_bytes(required_context) +
             (shared_memory ? final_capacity.control_bytes(required_context) : 0) >

@@ -686,7 +686,7 @@ std::string startup_usage_text(std::string_view executable, EntryPoint entry) {
         << "Default prefill chunk: Qwen4Exp/GLM5Next/CPU expert offload 4096, otherwise 1024.\n"
         << "Context capacity defaults to auto; KV and State share each rank's Device budget.\n";
     if (applies_to(field_spec(Field::HostCapacity), entry))
-        out << "Host context: CLI 0B; serve RTX 5090 8GiB + 8 StateImages, Spark 0B.\n";
+        out << "Host context: CLI 0B; serve up to 8GiB + 8 StateImages (auto-scaled to free host RAM), Spark 0B.\n";
     out << "Environment: NINFER_VRAM_BUDGET_MIB, NINFER_CUDA_SYNC.\n";
     return out.str();
 }
