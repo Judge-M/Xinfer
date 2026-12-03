@@ -1,10 +1,9 @@
 #pragma once
 
-#include "core/device.h"
-#include "core/weight.h"
 #include "core/arena.h"
 #include "core/tensor.h"
 
+#include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -13,17 +12,18 @@ namespace ninfer::ops {
 
 /**
  * Returns the transient capacity required by rmsnorm_dynamic_grouped_conv_prepare for every
- * width/batch pair for hidden in the inclusive intervals. Width endpoints lie in [2,16];
- * batch endpoints are positive. Capacity covers every shape-selected route in the requested domain.
+ * width/batch pair in the inclusive intervals. Width endpoints lie in [2,16], batch endpoints
+ * in [1,8]. Capacity covers every shape-selected route in the requested domain.
  */
 [[nodiscard]] std::size_t rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
-    std::int32_t hidden, std::int32_t min_width, std::int32_t max_width,
-    std::int32_t min_batch_size, std::int32_t max_batch_size);
+    std::int32_t min_width, std::int32_t max_width, std::int32_t min_batch_size,
+    std::int32_t max_batch_size);
 
 /**
- * Offset-free RMSNorm, dynamic coefficient projection and grouped two-tap convolution.
+ * Op: rmsnorm_dynamic_grouped_conv_prepare
  *
- *   W=2..16, group width 16, G=H/16, sides=2, taps=2. For h=16*g+j:
+ * Math / indexing:
+ *   H=5120, W=2..16, group width 16, G=320, sides=2, taps=2. For h=16*g+j:
  *
  *     inv[i,b] = rsqrt(sum_h residual[h,i,b]^2 / H + eps)
  *     n[h,i,b] = residual[h,i,b] * inv[i,b] * norm_weight[h]
@@ -36,38 +36,48 @@ namespace ninfer::ops {
  *
  *     finish_delta[g,t,i,b] = d[1,t,g,i,b].
  *
- * Residual/prepared are contiguous BF16 [H,W,B], norm_weight [H], base_kernel
- * [H,2,2] with axes [channel,tap,side], and finish_delta [G,2,W,B]. The projection
- * weight is contiguous BF16 [4*G,H]. W is in [2,16], B>=1; tensor and weight
- * bases are 16-byte aligned. Eps is positive and finite. Position zero has no previous
- * contribution; the Op never reads another request or an earlier round.
+ * Logical shapes / supported domain:
+ *   residual/prepared are contiguous BF16 [5120,W,B], W is in [2,16] and B in [1,8];
+ *   norm_weight is contiguous BF16 [5120]. base_kernel is the runtime view BF16 [5120,2,2] with
+ * axes [channel,tap,side]; kernel_projection_weight is contiguous BF16_CTRL [1280,5120]; and
+ *   finish_delta is contiguous BF16 [320,2,W,B]. eps is positive and finite. Position zero has
+ *   no previous-tap contribution: the Op never reads another request or an earlier round.
  *
- * The normalized n and input-side coefficients are private intermediates, with no
- * observable cast boundary.
+ * Numeric:
+ *   The oracle evaluates the complete formula naively in FP64 from the represented BF16 inputs.
+ *   Both BF16 outputs are promoted and compared directly with those ideal values under their
+ *   named reduction criteria. RMS reduction order, Tensor Core operand staging, projection
+ *   factorization, split-K reduction, and private intermediate precision are implementation
+ *   choices; neither n nor the input-side coefficient plane is an observable cast boundary.
  *
- * Writes every element of prepared and finish_delta and preserves every input.
- * Inputs, weight payload, both outputs and live workspace are pairwise disjoint.
- * Workspace is caller-owned, call-scoped and sized by the query above. The Op does
- * not allocate or retain device memory and has no persistent state effect.
+ * Effects:
+ *   Writes every element of prepared and finish_delta and preserves every input. Inputs, the
+ *   weight payload, both outputs, and live workspace must be pairwise non-overlapping. The Op has
+ *   no persistent state side effect.
+ *
+ * Workspace:
+ *   Caller-owned call-scoped storage sized by the capacity query above. The implementation does
+ *   not allocate or retain device memory.
  */
 void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& norm_weight,
                                           float eps, const Tensor& base_kernel,
                                           const Weight& kernel_projection_weight, Tensor& prepared,
-                                          Tensor& finish_delta, MemoryArena& workspace,
-                                          CudaExecutionView execution);
+                                          Tensor& finish_delta, WorkspaceArena& workspace,
+                                          cudaStream_t stream);
 
 /**
  * Returns the transient capacity required by linear_dynamic_grouped_conv_add for every width/batch
- * pair in the inclusive intervals. input_rows is 4096 or 17408, widths lie in [2,16],
- * and batch endpoints are positive. Capacity follows every shape-selected production route.
+ * pair in the inclusive intervals. input_rows is 4096 or 17408, widths lie in [2,16], and batch
+ * sizes in [1,8]. Capacity follows every shape-selected production route.
  */
 [[nodiscard]] std::size_t linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
     std::int32_t input_rows, std::int32_t min_width, std::int32_t max_width,
     std::int32_t min_batch_size, std::int32_t max_batch_size);
 
 /**
- * Projection followed by grouped two-tap convolution and residual addition.
+ * Op: linear_dynamic_grouped_conv_add
  *
+ * Math / indexing:
  *   H=5120, W=2..16, group width 16, G=320. Let C be 4096 or 17408 and h=16*g+j:
  *
  *     z[h,i,b] = sum_c projection_weight[h,c] * x[c,i,b]
@@ -76,42 +86,31 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
  *         (base_kernel[h,0,1] + finish_delta[g,0,i,b]) * z[h,i,b]
  *       + I(i>0) * (base_kernel[h,1,1] + finish_delta[g,1,i,b]) * z[h,i-1,b].
  *
- * Contiguous BF16 x [C,W,B], base_kernel [H,2,2] with axes [channel,tap,side],
- * finish_delta [G,2,W,B], and residual [H,W,B]. The projection weight is Q8_G32_FP16
- * RowSplit [H,C] without padding. W is in [2,16], B>=1; tensor and weight-plane
- * bases are 16-byte aligned. Position zero has no previous contribution; the Op never
+ * Logical shapes / supported domain:
+ *   x is contiguous BF16 [C,W,B]; projection_weight is W8G32_F16S RowSplit [5120,C] with
+ *   unpadded C; base_kernel is contiguous BF16 [5120,2,2] with axes [channel,tap,side];
+ *   finish_delta is contiguous BF16 [320,2,W,B]; and residual is contiguous BF16 [5120,W,B].
+ *   W is in [2,16] and B in [1,8]. Position zero has no previous-tap contribution: the Op never
  * reads another request or an earlier round.
  *
- * Projected z is a private intermediate, with no observable cast boundary.
+ * Numeric:
+ *   The oracle decodes each signed W8 value with its stored FP16 group scale and evaluates the
+ *   complete formula in FP64 from represented inputs. The projection is a private intermediate;
+ *   the contract does not prescribe its storage or arithmetic precision. The implementation
+ *   writes the final residual in BF16.
  *
- * Updates every residual element in place and preserves x, weights and finish_delta.
- * All operand storage, both weight planes and live workspace are pairwise disjoint.
- * Workspace is caller-owned, call-scoped and sized by the query above. The Op does
- * not allocate or retain device memory and has no persistent state effect.
+ * Effects:
+ *   Updates every element of residual in place and preserves x, projection_weight, base_kernel,
+ *   and finish_delta. All operand storage, both weight planes, and live workspace must be pairwise
+ *   non-overlapping. The Op has no persistent state side effect.
+ *
+ * Workspace:
+ *   Caller-owned call-scoped storage sized by the capacity query above. The implementation does
+ *   not allocate or retain device memory.
  */
 void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_weight,
                                      const Tensor& base_kernel, const Tensor& finish_delta,
-                                     Tensor& residual, MemoryArena& workspace,
-                                     CudaExecutionView execution);
-
-/**
- * Local projection contribution followed by grouped two-tap convolution, without a residual.
- * For h=16*g+j, z[h,i,b]=sum_c W[h,c]*x[c,i,b]:
- *
- * partial[h,i,b] = (base[h,0,1]+delta[g,0,i,b])*z[h,i,b]
- *                + I(i>0)*(base[h,1,1]+delta[g,1,i,b])*z[h,i-1,b].
- *
- * x [C,W,B], partial [H,W,B], base [H,2,2] and delta [H/16,2,W,B] are contiguous,
- * 16-byte-aligned BF16. Projection uses native contiguous BF16 [H,C] and A16 computation.
- * W is in [2,16], B>=1. Position zero has no previous contribution. All input,
- * weight and output storage is pairwise disjoint. Inputs are preserved; every partial
- * element is written. z has no observable cast boundary. The Op needs no caller workspace,
- * allocates or retains no device storage, and supports Graph replay.
- *
- * Equal coefficients across shards permit summing their partials before one residual addition.
- */
-void linear_dynamic_grouped_conv(const Tensor& x, const Weight& projection_weight,
-                                 const Tensor& base_kernel, const Tensor& finish_delta,
-                                 Tensor& partial, CudaExecutionView execution);
+                                     Tensor& residual, WorkspaceArena& workspace,
+                                     cudaStream_t stream);
 
 } // namespace ninfer::ops

@@ -2,13 +2,7 @@
 
 #include <curl/curl.h>
 
-#if defined(_WIN32)
-#    ifndef WIN32_LEAN_AND_MEAN
-#        define WIN32_LEAN_AND_MEAN
-#    endif
-#    ifndef NOMINMAX
-#        define NOMINMAX
-#    endif
+#ifdef _WIN32
 #    include <winsock2.h>
 #    include <ws2tcpip.h>
 #else
@@ -99,7 +93,7 @@ bool private_ipv4(std::uint32_t address) {
     const std::uint32_t a = ntohl(address);
     return (a >> 24U) == 0 || (a >> 24U) == 10 || (a >> 24U) == 127 || (a >> 16U) == 0xa9fe ||
            (a >> 20U) == 0xac1 || (a >> 16U) == 0xc0a8 || (a >> 22U) == 0x0191 ||
-           (a >> 17U) == 0x6309 || (a >> 24U) >= 224;
+           (a >> 17U) == 0x633f || (a >> 24U) >= 224;
 }
 
 bool private_address(const sockaddr* address) {
@@ -154,28 +148,14 @@ UrlParts parse_url(std::string_view value) {
 }
 
 std::string resolve_public(const UrlParts& url, bool allow_private) {
-#if defined(_WIN32)
-    static std::once_flag wsa_init;
-    std::call_once(wsa_init, [] {
-        WSADATA wsa{};
-        if (::WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-            throw Error(ErrorKind::RemoteUnavailable, "failed to initialize WinSock2");
-        }
-    });
-#endif
     addrinfo hints{};
     hints.ai_family   = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     addrinfo* raw     = nullptr;
     const int rc      = getaddrinfo(url.host.c_str(), url.port.c_str(), &hints, &raw);
     if (rc != 0) {
-#if defined(_WIN32)
-        throw Error(ErrorKind::RemoteUnavailable,
-                    "failed to resolve media URL host: error " + std::to_string(rc));
-#else
         throw Error(ErrorKind::RemoteUnavailable,
                     "failed to resolve media URL host: " + std::string(gai_strerror(rc)));
-#endif
     }
     std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(raw, freeaddrinfo);
     std::string selected;

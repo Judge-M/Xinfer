@@ -4,7 +4,7 @@
 
 #include "ninfer/types.h"
 #include "serve/request.h"
-#include "product/config/options.h"
+#include "serve/serve_options.h"
 
 #include <functional>
 
@@ -15,28 +15,28 @@ namespace ninfer::serve {
 // target frontend sees it.
 using MediaAcquirer = std::function<ninfer::OwnedMedia(const ContentPart&)>;
 
-struct PromptOptionInputs {
-    std::optional<bool> enable_thinking;
+struct ResolvedPromptSemantics {
+    bool enable_thinking = true;
     std::optional<ninfer::ReasoningEffort> reasoning_effort;
-    std::optional<bool> preserve_thinking;
-    std::string chat_template_kwargs_json;
-    PromptDefaults defaults;
+    std::optional<std::uint32_t> reasoning_budget;
+    bool preserve_thinking = false;
 };
 
-PromptOptionInputs collect_prompt_options(const GenerationRequest& req,
-                                          const product::ServeOptions& server);
+ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& req,
+                                                 const ServeOptions& server,
+                                                 const ninfer::PromptCapabilities& capabilities);
 
 ninfer::PromptInput to_prompt_input(const GenerationRequest& req,
-                                    const PromptOptionInputs& semantics,
+                                    const ResolvedPromptSemantics& semantics,
                                     const MediaAcquirer& acquire_media);
 
 // Build public request options (output budget, thinking, stop policy, sampler). The
 // sampler is resolved from the request's SamplingParams over the server defaults;
-// Explicit request fields override startup defaults, including temperature. Prefix-reuse
-// participation is resolved by GenerationService and supplied explicitly because
-// operational requests do not inherit the external-traffic policy.
-ninfer::RequestOptions to_request_options(const GenerationRequest& req,
-                                          const product::ServeOptions& server,
-                                          bool allow_prefix_reuse);
+// --greedy on the server forces exact argmax regardless of the request.
+ninfer::RequestOptions to_request_options(const GenerationRequest& req, const ServeOptions& server);
+
+// Map an internal finish reason onto the OpenAI wire value. Cancelled maps to
+// "stop" (a disconnected client is not an error state on the wire).
+const char* finish_reason_wire(ninfer::FinishReason reason);
 
 } // namespace ninfer::serve

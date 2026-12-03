@@ -71,83 +71,53 @@ only for NInfer; it is not a Transformers checkpoint, Safetensors distribution, 
 | Field | Value |
 |---|---|
 | Filename | `qwen3_6_27b.ninfer` |
-| Size | 17,495,538,688 bytes (16.29 GiB) |
-| SHA-256 | `9b610a7d051e7c4dbf89adb604bd269d248b643c8f6c7ef75bdb871af92c6f6b` |
-| Container version | 3 |
-| Architecture | `Qwen3_5ForCausalLM` |
-| Public model name | `qwen3.6-27b` |
-| Chat template | [qwen3_6.jinja](https://github.com/Neroued/ninfer/blob/98dada0e03cb073fd07f905400b5904bc6e82759/tools/chat_templates/qwen3_6.jinja); override with `--chat-template FILE` |
-| Template defaults | thinking on; closed-turn reasoning omitted |
+| Size | 17,495,365,888 bytes (16.29 GiB) |
+| SHA-256 | `7b51600ffd10632b9660f56085efdd9b751d79733ad32036a652234b64bebe7b` |
+| Container version | 2 |
+| NInfer model ID | `qwen3.6-27b` |
+| NInfer weights ID | `groupwise-int` |
+| NInfer target key | `qwen3_6_27b` |
 
-The file contains Text, Vision, MTP, the optimized proposal head, and frontend resources. Text
-projections use Q4/Q5, vocabulary weights use Q6, and MTP projections use Q8. Vision and speculative
-weights are loaded only when selected at startup.
+The file contains the registered Text, Vision, MTP, proposal-head, tokenizer, chat-template,
+generation, and media-processor objects required by NInfer.
 
 Verify a downloaded file with:
 
 ```bash
 printf '%s  %s\n' \
-  '9b610a7d051e7c4dbf89adb604bd269d248b643c8f6c7ef75bdb871af92c6f6b' \
+  '7b51600ffd10632b9660f56085efdd9b751d79733ad32036a652234b64bebe7b' \
   'qwen3_6_27b.ninfer' | sha256sum --check
 ```
 
 ## Requirements
 
-- Current [NInfer](https://github.com/Neroued/ninfer) checkout, built from source;
+- [NInfer](https://github.com/Neroued/ninfer) revision
+  [`bd265a3`](https://github.com/Neroued/ninfer/commit/bd265a36fe990475bae143d2073d6a6cf67d0da3)
+  or later, built from source;
 - 64-bit Linux;
 - NVIDIA GeForce RTX 5090 (`sm_120a`);
-- Build dependencies from the [build guide](https://github.com/Neroued/ninfer#build).
-
-Already have the official v2 file? [Upgrade it locally](https://github.com/Neroued/ninfer/blob/master/docs/weight-conversion.md#upgrade-an-existing-v2-artifact)
-without downloading the weights again.
+- CUDA Toolkit 13.1 or newer.
 
 NInfer does not provide an install target or packaged binary. See the
 [repository README](https://github.com/Neroued/ninfer#build) for source-build dependencies.
 
-## Download and run a CLI example
+## Download and run
 
 ```bash
 hf download neroued/Qwen3.6-27B-NInfer \
   qwen3_6_27b.ninfer \
   --local-dir models
 
-./build/rtx5090-release/apps/ninfer models/qwen3_6_27b.ninfer \
+./build/apps/ninfer models/qwen3_6_27b.ninfer \
   --prompt "Explain prefill and decode in three sentences." \
-  --max-context 32768 \
-  --max-tokens 8192 \
-  --kv-dtype fp8 \
+  --max-context 16384 \
+  --max-new 256 \
   --spec mtp --draft-tokens 3 \
-  --proposal-head optimized
+  --lm-head-draft
 ```
 
-For images, videos, and structured chat history, see the
-[CLI guide](https://github.com/Neroued/ninfer/blob/master/docs/cli.md).
-
-## Start a local server
-
-```bash
-./build/rtx5090-release/apps/ninfer-serve models/qwen3_6_27b.ninfer \
-  --host 127.0.0.1 \
-  --port 8080 \
-  --max-context 240000 \
-  --context-capacity auto \
-  --max-concurrency 2 \
-  --kv-dtype fp8 \
-  --spec mtp --draft-tokens 3 \
-  --proposal-head optimized \
-  --preserve-thinking
-```
-
-Each request has a 240,000-token logical ceiling. KV histories and continuation state share the
-Device Context byte capacity selected at startup. The log reports the pool size and estimated
-token capacity. Requests allocate as they advance; resource pressure can reclaim retained prefixes
-or pause requests for later restoration/replay. See the
-[startup reference](https://github.com/Neroued/ninfer/blob/master/docs/startup-configuration.md)
-for capacity, Host cache and deployment controls.
-
-See the [HTTP serving guide](https://github.com/Neroued/ninfer/blob/master/docs/serving.md) for the
-API surface and the [resource scheduling reference](https://github.com/Neroued/ninfer/blob/master/docs/maintainer/context-management.md)
-for cache and admission semantics.
+For images, videos, structured chat history, and HTTP serving, see the
+[NInfer documentation](https://github.com/Neroued/ninfer/tree/master/docs).
 
 ## Supported use
 
@@ -156,11 +126,11 @@ The artifact supports:
 - text generation in thinking and non-thinking modes;
 - image, multi-image, video, and mixed multimodal messages;
 - MTP speculative decoding with draft windows from one to five;
-- BF16, INT8, FP8, NVFP4, and K8V4 KV cache;
+- BF16 and INT8 group-64 KV cache;
 - CUDA Graph decode and compatible-prefix reuse;
 - startup-bounded small-scale concurrent serving with true batched decode;
 - the NInfer CLI;
-- OpenAI Responses Core, OpenAI Chat Completions, and Anthropic Messages serving.
+- OpenAI Chat Completions and Anthropic Messages serving.
 
 ## Performance
 
@@ -168,7 +138,7 @@ The single-request serving measurements below were collected on an NVIDIA GeForc
 CUDA 13.1. Requests were submitted serially to a persistent `ninfer-serve` process with CUDA Graph
 enabled, a 1,024-token prefill chunk, INT8 group-64 KV cache, and prefix reuse disabled. Each
 single-request value is the arithmetic mean ± sample standard deviation over five fixed seeds;
-warm-up requests are excluded. These results use the `groupwise-int` recipe.
+warm-up requests are excluded. These results use `weights_id = groupwise-int`.
 
 ### Concurrent MTP=3 decode saturation
 
@@ -178,7 +148,7 @@ INT8 group-64 KV, CUDA Graphs, a 16,384-token per-request context limit, and pre
 Aggregate throughput includes only complete one-second intervals whose actual decode batch remains
 equal to C. Each row is one sustained wave.
 
-| C | Steady decode (tok/s) | Speedup vs. C1 | Wave makespan |
+| C | Steady aggregate decode tok/s | Speedup vs. C1 | Wave makespan |
 |---:|---:|---:|---:|
 | 1 | 185.8 | 1.00× | 44.23 s |
 | 2 | 247.0 | 1.33× | 66.67 s |
@@ -187,7 +157,7 @@ equal to C. Each row is one sustained wave.
 
 ### Long-context baseline (MTP disabled)
 
-| Prompt tokens | Prefill phase (tok/s) | Server TTFT (ms) | Decode phase (tok/s) |
+| Prompt tokens | Prefill tok/s | Server TTFT (ms) | Decode tok/s |
 |---:|---:|---:|---:|
 | 7,680 | 3,218.1 ± 4.3 | 2,392.4 ± 3.0 | 77.6 ± 0.1 |
 | 64,512 | 2,655.9 ± 2.9 | 24,335.7 ± 25.2 | 70.7 ± 0.1 |
@@ -198,7 +168,7 @@ equal to C. Each row is one sustained wave.
 
 Thinking was enabled and the output limit was 65,536 tokens.
 
-| AIME 2026 fixture | Completion tokens | Decode phase (tok/s) | MTP acceptance | MTP tokens/round |
+| AIME 2026 fixture | Completion tokens | Decode tok/s | MTP acceptance | MTP tokens/round |
 |---|---:|---:|---:|---:|
 | Problem 1 | 10,686.2 ± 553.8 | 175.4 ± 1.0 | 77.9% ± 0.9% | 3.34 ± 0.03 |
 | Problem 15 | 61,604.2 ± 5,677.9 | 161.9 ± 2.8 | 73.4% ± 1.7% | 3.20 ± 0.05 |
@@ -209,7 +179,7 @@ Thinking was enabled and the output limit was 65,536 tokens.
 Each category contains three fixtures and five seeds per fixture (15 samples). Thinking was
 disabled and the output limit was 4,096 tokens.
 
-| Category | Decode phase (tok/s) | MTP acceptance | MTP tokens/round |
+| Category | Decode tok/s | MTP acceptance | MTP tokens/round |
 |---|---:|---:|---:|
 | Code | 167.0 ± 5.4 | 72.3% ± 3.5% | 3.17 ± 0.11 |
 | Story | 112.6 ± 9.4 | 37.8% ± 5.9% | 2.13 ± 0.18 |
@@ -217,7 +187,7 @@ disabled and the output limit was 4,096 tokens.
 | Structured output | 193.0 ± 18.8 | 88.7% ± 11.7% | 3.66 ± 0.35 |
 
 See the
-[full methodology and results](https://github.com/Neroued/ninfer/blob/master/docs/performance/qwen3.6-27b.md),
+[full methodology and results](https://github.com/Neroued/ninfer/blob/master/docs/performance.md),
 including metric definitions and the exact reproduction command.
 
 ## Evaluation
@@ -237,11 +207,14 @@ These are single-sample results under the stated NInfer evaluation profile, not 
 
 ## Limits
 
-- This artifact targets one RTX 5090. Resident request capacity is configured at startup and
-  checked against the available resources.
-- KV and continuation state share the startup Context pool. Usable context depends on the
-  selected KV type, enabled components, concurrency and available memory.
-- NInfer returns generated tool calls to the client; it does not execute them.
+- The artifact is accepted only by NInfer revision `bd265a3` or later and the matching registered
+  target.
+- NInfer executes on one RTX 5090 and one CUDA device, with a startup-fixed capacity of 1–8 active
+  requests per Engine.
+- It does not provide large-scale or preemptive continuous batching, priority/QoS scheduling,
+  multi-GPU execution, CPU/GPU offload, or distributed serving.
+- Context allocation is subject to GPU memory and the selected KV-cache type.
+- NInfer does not execute generated tool calls.
 
 ## Provenance
 
@@ -249,14 +222,15 @@ These are single-sample results under the stated NInfer evaluation profile, not 
 |---|---|
 | Source repository | `Qwen/Qwen3.6-27B` |
 | Source revision | `6a9e13bd6fc8f0983b9b99948120bc37f49c13e9` |
-| Conversion recipe | `qwen3_6_27b` |
+| Conversion recipe | `qwen3_6_27b-v2` |
 | Converter repository | `https://github.com/Neroued/ninfer` |
-| Minimum runtime revision | `98dada0e03cb073fd07f905400b5904bc6e82759` |
+| Converter revision | `d6319426e5ef08fa95c36e75cb3ab8b18e5fb957` |
+| Minimum runtime revision | `bd265a36fe990475bae143d2073d6a6cf67d0da3` |
 
 The artifact identity, summarized object inventory, and conversion provenance are published in
 [`artifact-manifest.json`](https://huggingface.co/neroued/Qwen3.6-27B-NInfer/blob/main/artifact-manifest.json).
 The exact storage contract is maintained in the
-[v3 container reference](https://github.com/Neroued/ninfer/blob/master/docs/maintainer/weights-and-loading.md).
+[Qwen3.6-27B artifact reference](https://github.com/Neroued/ninfer/blob/master/docs/maintainer/qwen3.6-27b-artifact.md).
 
 ## License
 

@@ -1,163 +1,321 @@
-#include "product/config/options.h"
+#include "serve/serve_options.h"
 #include "serve/translate.h"
-#include "serve/openai_chat.h"
-#include "product/logging/configuration.h"
 
 #include <iostream>
-#include <limits>
-#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
 
 using namespace ninfer::serve;
-using ninfer::product::ServeOptions;
+
+int check(bool condition, const char* message) {
+    if (condition) { return 0; }
+    std::cerr << message << '\n';
+    return 1;
+}
 
 ServeOptions parse(std::vector<std::string> arguments) {
     std::vector<char*> argv;
-    for (auto& argument : arguments) argv.push_back(argument.data());
-    return ninfer::product::parse_serve_options(static_cast<int>(argv.size()), argv.data());
-}
-
-void require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
-
-template <class Function>
-void rejects(Function&& function) {
-    try {
-        function();
-    } catch (const std::invalid_argument&) { return; }
-    throw std::runtime_error("invalid server configuration was accepted");
-}
-
-void test_resources_and_units() {
-    const auto defaults = parse({"ninfer-serve", "model.ninfer"});
-    const auto& engine  = defaults.launch.engine;
-    require(engine.context_cache.enabled && !engine.context_cache.host_capacity_bytes &&
-                engine.memory_headroom_bytes == (512ULL << 20),
-            "server resource defaults were resolved before model preparation");
-    require(defaults.launch.generation.max_tokens == 8192 &&
-                !defaults.launch.generation.sampling.seed &&
-                !defaults.launch.generation.enable_thinking &&
-                defaults.launch.logging.stats_interval_ms == 5000,
-            "server defaults changed");
-    require(!defaults.model_id_override, "public model alias is unexpectedly set by default");
-    for (auto [quantity, bytes] : std::vector<std::pair<std::string, std::uint64_t>>{
-             {"0B", 0},
-             {"1.5 MiB", 1572864},
-             {"0.00000095367431640625MiB", 1},
-             {"18446744073709551615B", UINT64_MAX},
-             {"17592186044415.99999904632568359375MiB", UINT64_MAX}}) {
-        const auto parsed =
-            parse({"ninfer-serve", "model.ninfer", "--host-cache-capacity", quantity});
-        require(parsed.launch.engine.context_cache.host_capacity_bytes == bytes,
-                "capacity lost exact bytes");
-    }
-    const auto controls =
-        parse({"ninfer-serve", "--pending-timeout", "1.25s", "model.ninfer", "--stats-interval",
-               "0ms", "--media-cache-capacity", "0B", "--max-request-size", "1.5MiB",
-               "--max-concurrency", "128", "--media-preprocess-threads", "auto",
-               "--context-capacity", "auto", "--checkpoint-interval", "16384",
-               "--linear-state-dtype", "bf16"});
-    require(controls.launch.engine.pending_timeout_ms == 1250 &&
-                controls.launch.logging.stats_interval_ms == 0 &&
-                controls.max_request_bytes == 1572864 &&
-                controls.launch.engine.max_concurrency == 128 &&
-                controls.launch.engine.context_cache.checkpoint_interval == 16384 &&
-                controls.launch.engine.media_cache_bytes == 0 &&
-                controls.launch.engine.linear_state_dtype == ninfer::LinearStateDType::BFloat16 &&
-                controls.launch.engine.context_capacity.mode ==
-                    ninfer::ContextCapacityMode::Automatic,
-            "unit, zero or automatic controls changed");
-    for (const auto& suffix :
-         std::vector<std::vector<std::string>>{{"--host-cache-capacity", "18446744073709551616B"},
-                                               {"--context-capacity", "0B"},
-                                               {"--context-capacity", "0.1B"},
-                                               {"--host-cache-capacity", "0.1B"},
-                                               {"--host-cache-capacity", "-1MiB"},
-                                               {"--pending-timeout", "0ms"},
-                                               {"--pending-timeout", "0.1ms"},
-                                               {"--pending-timeout", "4294967296ms"},
-                                               {"--media-live-capacity", "0B"},
-                                               {"--max-concurrency", "0"},
-                                               {"--max-concurrency", "4294967296"},
-                                               {"--checkpoint-interval", "0"},
-                                               {"--port", "65536"},
-                                               {"--top-k", "21"},
-                                               {"--linear-state-dtype", "fp16"},
-                                               {"--media-preprocess-threads", "0"}}) {
-        std::vector<std::string> args{"ninfer-serve", "model.ninfer"};
-        args.insert(args.end(), suffix.begin(), suffix.end());
-        rejects([&] { parse(args); });
-    }
-}
-
-void test_request_defaults() {
-    const auto options =
-        parse({"ninfer-serve", "model.ninfer", "--temperature", "0", "--top-p", "0.9", "--seed",
-               "0", "--thinking-budget", "37", "--no-thinking", "--preserve-thinking"});
-    GenerationRequest request;
-    request.max_tokens = 1;
-    auto semantics     = collect_prompt_options(request, options);
-    auto execution     = to_request_options(request, options, true);
-    require(
-        execution.execution.sampling.temperature == 0 && execution.execution.sampling.seed == 0 &&
-            execution.execution.thinking.budget == 37 && !semantics.enable_thinking &&
-            semantics.defaults.enable_thinking == false && execution.execution.allow_prefix_reuse,
-        "startup defaults did not reach the request");
-    request.sampling.temperature = 1.1;
-    request.sampling.seed        = 42;
-    request.enable_thinking      = true;
-    request.preserve_thinking    = false;
-    semantics                    = collect_prompt_options(request, options);
-    execution                    = to_request_options(request, options, false);
-    require(execution.execution.sampling.temperature == 1.1F &&
-                execution.execution.sampling.seed == 42 &&
-                execution.execution.thinking.budget == 37 &&
-                !execution.execution.allow_prefix_reuse && semantics.preserve_thinking == false,
-            "explicit request fields did not override startup defaults");
-    request.thinking_budget = 9;
-    require(to_request_options(request, options, true).execution.thinking.budget == 9,
-            "request thinking budget did not override the default");
-    const auto large  = parse({"ninfer-serve", "model.ninfer", "--max-tokens", "4294967295"});
-    const auto parsed = parse_chat_completion_request(
-        RequestJson{{"model", "test"},
-                    {"messages", RequestJson::array({{{"role", "user"}, {"content", "x"}}})}},
-        {.default_max_tokens = large.launch.generation.max_tokens});
-    require(parsed.generation.max_tokens == UINT32_MAX,
-            "server output default overflowed at the protocol boundary");
-}
-
-void test_provenance() {
-    for (auto args : std::vector<std::vector<std::string>>{
-             {"ninfer-serve", "model.ninfer", "--api-key", "private-value"},
-             {"ninfer-serve", "--api-key=private-value", "model.ninfer"}}) {
-        const auto options = parse(args);
-        require(options.api_key == "private-value",
-                "authentication value was not retained for the server");
-        const auto view = ninfer::product::configuration_view(options);
-        for (const auto& argument : view.argv)
-            require(argument.find("private-value") == std::string::npos, "argv leaked the API key");
-        const auto rendered = ninfer::product::format_configuration(view);
-        require(rendered.find("private-value") == std::string::npos &&
-                    rendered.find("configured") != std::string::npos,
-                "startup display leaked or lost authentication state");
-    }
+    argv.reserve(arguments.size());
+    for (std::string& argument : arguments) { argv.push_back(argument.data()); }
+    return parse_serve_options(static_cast<int>(argv.size()), argv.data());
 }
 
 } // namespace
 
 int main() {
+    int failures = 0;
+
+    const ServeOptions defaults = parse({"ninfer-serve", "model.ninfer"});
+    failures += check(defaults.allow_prefix_reuse, "prefix reuse is not enabled by default");
+    failures += check(
+        defaults.prefix_checkpoint_policy == ninfer::PrefixCheckpointPolicy::StableTurn,
+        "prefix checkpoint policy is not stable-turn by default");
+    failures +=
+        check(!defaults.preserve_thinking, "thinking history is unexpectedly preserved by default");
+    failures += check(!defaults.enable_vision, "Vision is not disabled by default");
+    failures += check(defaults.request_log_jsonl.empty(),
+                      "request JSONL logging is not disabled by default");
+    failures += check(defaults.log_stats_interval_ms == 5000,
+                      "periodic throughput interval default mismatch");
+    failures += check(defaults.media_cache_bytes == ninfer::kDefaultMediaCacheBytes &&
+                          defaults.media_live_bytes == ninfer::kDefaultMediaLiveBytes &&
+                          defaults.media_preprocess_threads == 0,
+                      "media preparation resource defaults mismatch");
+    failures += check(defaults.kv_capacity.mode == ninfer::KvCapacityMode::Explicit &&
+                          defaults.kv_capacity.explicit_tokens == defaults.max_context,
+                      "default KV capacity does not follow max context");
+    failures += check(defaults.speculative.backend == ninfer::SpeculativeBackend::None,
+                      "speculative decoding is not disabled by default");
+    failures += check(defaults.response_store_max_records == kDefaultResponseStoreRecords &&
+                          defaults.response_store_max_bytes == kDefaultResponseStoreBytes,
+                      "Responses store defaults mismatch");
+    failures += check(!defaults.model_id_override.has_value(),
+                      "model id override is unexpectedly configured by default");
+    failures += check(
+        !defaults.sampling_overrides.temperature && !defaults.sampling_overrides.top_p &&
+            !defaults.sampling_overrides.top_k && !defaults.sampling_overrides.presence_penalty &&
+            !defaults.sampling_overrides.frequency_penalty,
+        "server defaults unexpectedly override registered model sampling");
+    failures += check(resolve_public_model_id(defaults, "artifact-model") == "artifact-model",
+                      "artifact model id was not selected by default");
+
+    const ServeOptions rolling_checkpoint =
+        parse({"ninfer-serve", "model.ninfer",
+               "--prefix-checkpoint-policy", "rolling-tool"});
+
+    failures += check(
+        rolling_checkpoint.prefix_checkpoint_policy ==
+            ninfer::PrefixCheckpointPolicy::RollingTool,
+        "--prefix-checkpoint-policy rolling-tool was not preserved");
+
+    bool invalid_checkpoint_policy_rejected = false;
+
     try {
-        test_resources_and_units();
-        test_request_defaults();
-        test_provenance();
-        std::cout << "ok\n";
-        return 0;
-    } catch (const std::exception& error) {
-        std::cerr << error.what() << '\n';
-        return 1;
+        (void)parse({"ninfer-serve", "model.ninfer",
+                     "--prefix-checkpoint-policy", "invalid"});
+    } catch (const std::invalid_argument&) {
+        invalid_checkpoint_policy_rejected = true;
     }
+
+    failures += check(
+        invalid_checkpoint_policy_rejected,
+        "invalid --prefix-checkpoint-policy was accepted");
+
+    const ServeOptions model_alias =
+        parse({"ninfer-serve", "model.ninfer", "--model-id", "deployment-alias"});
+    failures +=
+        check(model_alias.model_id_override == "deployment-alias" &&
+                  resolve_public_model_id(model_alias, "artifact-model") == "deployment-alias",
+              "explicit model id did not override the artifact identity");
+
+    const ServeOptions thinking_budget =
+        parse({"ninfer-serve",
+               "model.ninfer",
+               "--default-thinking-budget",
+               "2048"});
+
+    failures += check(
+        thinking_budget.default_thinking_budget == 2048,
+        "--default-thinking-budget did not preserve its value");
+
+    bool zero_thinking_budget_rejected = false;
+
+    try {
+        (void)parse({
+            "ninfer-serve",
+            "model.ninfer",
+            "--default-thinking-budget",
+            "0"
+        });
+    } catch (const std::invalid_argument&) {
+        zero_thinking_budget_rejected = true;
+    }
+
+    failures += check(
+        zero_thinking_budget_rejected,
+        "zero --default-thinking-budget was accepted");
+
+    bool empty_model_id_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--model-id", ""});
+    } catch (const std::invalid_argument&) { empty_model_id_rejected = true; }
+    failures += check(empty_model_id_rejected, "empty --model-id was accepted");
+
+    const ServeOptions dflash = parse({"ninfer-serve", "model.ninfer", "--spec", "dflash",
+                                       "--draft-tokens", "15", "--lm-head-draft"});
+    failures += check(dflash.speculative.backend == ninfer::SpeculativeBackend::DFlash,
+                      "--spec dflash did not select DFlash");
+    failures += check(dflash.speculative.draft_tokens == 15,
+                      "--draft-tokens did not preserve the DFlash window");
+    failures += check(dflash.speculative.proposal_head == ninfer::ProposalHead::Optimized,
+                      "--lm-head-draft did not select the optimized proposal head");
+
+    bool dflash_vision_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--spec", "dflash", "--draft-tokens", "15",
+                     "--vision"});
+    } catch (const std::invalid_argument&) { dflash_vision_rejected = true; }
+    failures += check(dflash_vision_rejected, "DFlash and Vision were accepted together");
+
+    // --vision-max-tokens parity: the same flag the standalone CLI now exposes must behave
+    // identically in the serve parser (parse, bounds, help text).
+    failures +=
+        check(defaults.vision_max_tokens == 0, "omitted --vision-max-tokens is not 0 by default");
+    const ServeOptions vision_capped =
+        parse({"ninfer-serve", "model.ninfer", "--vision", "--vision-max-tokens", "1024"});
+    failures += check(vision_capped.enable_vision,
+                      "--vision did not reach serving options in the Vision cap case");
+    failures += check(vision_capped.vision_max_tokens == 1024,
+                      "serve --vision-max-tokens did not record its value");
+    const ServeOptions vision_auto =
+        parse({"ninfer-serve", "model.ninfer", "--vision", "--vision-max-tokens", "0"});
+    failures +=
+        check(vision_auto.vision_max_tokens == 0,
+              "an explicit 0 serve Vision cap must preserve the automatic budget");
+    const ServeOptions vision_boundary =
+        parse({"ninfer-serve", "model.ninfer", "--vision-max-tokens", "32768"});
+    failures += check(vision_boundary.vision_max_tokens == 32768,
+                      "the 32768 Vision cap was rejected at its upper bound");
+    bool serve_bad_value_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--vision-max-tokens", "abc"});
+    } catch (const std::invalid_argument&) { serve_bad_value_rejected = true; }
+    failures += check(serve_bad_value_rejected,
+                      "a non-numeric --vision-max-tokens value was accepted");
+    failures += check(
+        serve_usage_text("ninfer-serve").find("--vision-max-tokens") != std::string::npos,
+        "serve help omits --vision-max-tokens");
+
+    bool implicit_backend_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--draft-tokens", "3"});
+    } catch (const std::invalid_argument&) { implicit_backend_rejected = true; }
+    failures += check(implicit_backend_rejected, "--draft-tokens selected a backend implicitly");
+
+    const ServeOptions configured = parse({"ninfer-serve",
+                                           "model.ninfer",
+                                           "--no-prefix-reuse",
+                                           "--vision",
+                                           "--max-concurrency",
+                                           "4",
+                                           "--max-pending-requests",
+                                           "12",
+                                           "--pending-timeout-ms",
+                                           "2500",
+                                           "--max-context",
+                                           "4096",
+                                           "--kv-capacity",
+                                           "8192",
+                                           "--log-stats-interval-ms",
+                                           "0",
+                                           "--preserve-thinking",
+                                           "--media-cache-mib",
+                                           "256",
+                                           "--media-live-mib",
+                                           "512",
+                                           "--media-preprocess-threads",
+                                           "6"});
+    failures += check(!configured.allow_prefix_reuse,
+                      "--no-prefix-reuse did not disable server prefix reuse");
+    failures += check(configured.enable_vision, "--vision did not enable Vision");
+    failures +=
+        check(configured.preserve_thinking, "--preserve-thinking did not reach serving options");
+    failures +=
+        check(configured.max_concurrency == 4, "--max-concurrency did not reach serving options");
+    failures += check(configured.max_context == 4096 &&
+                          configured.kv_capacity.mode == ninfer::KvCapacityMode::Explicit &&
+                          configured.kv_capacity.explicit_tokens == 8192,
+                      "context and KV capacity options were not kept distinct");
+    failures += check(configured.max_pending_requests == 12,
+                      "--max-pending-requests did not reach serving options");
+    failures += check(configured.pending_timeout_ms == 2500,
+                      "--pending-timeout-ms did not reach serving options");
+    failures += check(configured.log_stats_interval_ms == 0,
+                      "--log-stats-interval-ms did not disable periodic reporting");
+    failures += check(configured.media_cache_bytes == (256ULL << 20) &&
+                          configured.media_live_bytes == (512ULL << 20) &&
+                          configured.media_preprocess_threads == 6,
+                      "media preparation limits did not reach serving options");
+
+    const ServeOptions response_store =
+        parse({"ninfer-serve", "model.ninfer", "--response-store-max-records", "42",
+               "--response-store-max-mib", "8"});
+    failures += check(response_store.response_store_max_records == 42 &&
+                          response_store.response_store_max_bytes == (8ULL << 20),
+                      "Responses store limits did not reach serving options");
+
+    const ServeOptions sampling =
+        parse({"ninfer-serve", "model.ninfer", "--temperature", "0", "--top-p", "0.9", "--top-k",
+               "40", "--min-p", "0.1", "--presence-penalty", "1.25", "--frequency-penalty", "-0.5",
+               "--seed", "0"});
+    failures += check(sampling.sampling_overrides.temperature == 0.0F &&
+                          sampling.sampling_overrides.top_p == 0.9F &&
+                          sampling.sampling_overrides.top_k == 40 &&
+                          sampling.sampling_overrides.min_p == 0.1F &&
+                          sampling.sampling_overrides.presence_penalty == 1.25F &&
+                          sampling.sampling_overrides.frequency_penalty == -0.5F &&
+                          sampling.sampling_overrides.seed == 0,
+                      "server sampling flags did not preserve explicit values and zeros");
+
+    GenerationRequest request;
+    request.max_tokens = 1;
+    ninfer::PromptCapabilities prompt_capabilities;
+    prompt_capabilities.enable_thinking = true;
+    failures += check(to_request_options(request, defaults).execution.allow_prefix_reuse,
+                      "default server policy did not reach Engine options");
+    failures += check(!to_request_options(request, configured).execution.allow_prefix_reuse,
+                      "disabled server policy did not reach Engine options");
+    const ninfer::RequestOptions inherited_sampling = to_request_options(request, sampling);
+    failures += check(inherited_sampling.execution.sampling.temperature == 0.0F &&
+                          inherited_sampling.execution.sampling.top_p == 0.9F &&
+                          inherited_sampling.execution.sampling.seed == 0,
+                      "server sampling overrides did not reach Engine options");
+    request.sampling.temperature = 1.1;
+    failures += check(to_request_options(request, sampling).execution.sampling.temperature == 1.1F,
+                      "request sampling override did not win over the server override");
+    failures +=
+        check(resolve_prompt_semantics(request, configured, prompt_capabilities).preserve_thinking,
+              "server preserve-thinking default was not resolved");
+    request.preserve_thinking = false;
+    failures +=
+        check(!resolve_prompt_semantics(request, configured, prompt_capabilities).preserve_thinking,
+              "request preserve-thinking override did not win");
+
+    failures +=
+        check(serve_usage_text("ninfer-serve").find("--no-prefix-reuse") != std::string::npos,
+              "serve help omits --no-prefix-reuse");
+    failures +=
+        check(serve_usage_text("ninfer-serve").find("--preserve-thinking") != std::string::npos,
+              "serve help omits --preserve-thinking");
+    failures += check(serve_usage_text("ninfer-serve").find("--vision") != std::string::npos,
+                      "serve help omits --vision");
+    failures +=
+        check(serve_usage_text("ninfer-serve").find("--log-stats-interval-ms") != std::string::npos,
+              "serve help omits --log-stats-interval-ms");
+    failures += check(serve_usage_text("ninfer-serve").find("--media-preprocess-threads") !=
+                          std::string::npos,
+                      "serve help omits media preparation controls");
+    failures += check(serve_usage_text("ninfer-serve").find("--kv-capacity") != std::string::npos,
+                      "serve help omits --kv-capacity");
+    failures += check(serve_usage_text("ninfer-serve").find("--response-store-max-mib") !=
+                          std::string::npos,
+                      "serve help omits Responses store limits");
+    failures +=
+        check(serve_usage_text("ninfer-serve").find("identity.model_id") != std::string::npos,
+              "serve help omits the artifact-derived model id default");
+
+    const ServeOptions inherited =
+        parse({"ninfer-serve", "model.ninfer", "--max-context", "16384"});
+    failures += check(inherited.kv_capacity.mode == ninfer::KvCapacityMode::Explicit &&
+                          inherited.kv_capacity.explicit_tokens == 16384,
+                      "omitted --kv-capacity did not follow --max-context");
+
+    const ServeOptions automatic = parse({"ninfer-serve", "model.ninfer", "--kv-capacity", "auto"});
+    failures += check(automatic.kv_capacity.mode == ninfer::KvCapacityMode::Automatic &&
+                          automatic.kv_capacity.explicit_tokens == 0 &&
+                          automatic.kv_capacity.automatic_headroom_bytes ==
+                              ninfer::kDefaultKvCapacityHeadroomBytes,
+                      "--kv-capacity auto did not select automatic sizing");
+
+    const ServeOptions logged = parse({"ninfer-serve", "model.ninfer", "--request-log-jsonl",
+                                       "requests.jsonl", "--api-key", "do-not-log"});
+    failures += check(logged.request_log_jsonl == "requests.jsonl",
+                      "--request-log-jsonl did not preserve its path");
+    failures +=
+        check(serve_usage_text("ninfer-serve").find("--request-log-jsonl") != std::string::npos,
+              "serve help omits --request-log-jsonl");
+    bool secret_present    = false;
+    bool redaction_present = false;
+    for (const std::string& argument : logged.startup_argv) {
+        secret_present    = secret_present || argument == "do-not-log";
+        redaction_present = redaction_present || argument == "<redacted>";
+    }
+    failures += check(!secret_present, "startup argv retained the API key");
+    failures += check(redaction_present, "startup argv omitted the API-key redaction marker");
+
+    if (failures == 0) { std::cout << "ok\n"; }
+    return failures == 0 ? 0 : 1;
 }

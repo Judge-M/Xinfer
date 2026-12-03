@@ -403,6 +403,11 @@ bool DirectStorage14Engine::prepare_device_staging() {
     return impl_->ensure_device_alive() && impl_->ensure_staging_vram();
 }
 
+void DirectStorage14Engine::release_device_resources() noexcept {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    impl_->cleanup();
+}
+
 void DirectStorage14Engine::close_file(const std::filesystem::path& path) {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
     const auto it = impl_->open_files.find(path.wstring());
@@ -414,7 +419,15 @@ void DirectStorage14Engine::close_file(const std::filesystem::path& path) {
 
 bool DirectStorage14Engine::compress_zstd(std::span<const std::byte> src,
                                           std::vector<std::byte>& out_compressed) {
-    if (!impl_->zstd_codec || src.empty()) return false;
+    if (src.empty()) return false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+        if (!impl_->zstd_codec) {
+            (void)DStorageCreateCompressionCodec(DSTORAGE_COMPRESSION_FORMAT_ZSTD, 0,
+                                                 IID_PPV_ARGS(&impl_->zstd_codec));
+        }
+    }
+    if (!impl_->zstd_codec) return false;
     std::lock_guard<std::mutex> lock(impl_->codec_mutex);
     const std::size_t bound = impl_->zstd_codec->CompressBufferBound(src.size());
     out_compressed.resize(bound);
@@ -444,7 +457,7 @@ DirectStorageStatus DirectStorage14Engine::stream_to_device(
     std::span<const std::filesystem::path> files, std::span<const DirectStorageSegment> segments,
     cudaStream_t stream, const DirectStorageDeviceBatchConsumer& consumer) {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
-    if (!impl_->initialized.load(std::memory_order_acquire) || segments.empty() || files.empty()) {
+    if (segments.empty() || files.empty()) {
         return DirectStorageStatus::Unavailable;
     }
 

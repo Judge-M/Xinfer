@@ -1,11 +1,8 @@
 // Public embedding benchmark: normal IDs and mask-heavy draft blocks at explicit matrix extents.
-#include "core/weight.h"
-#include "core/buffer.h"
 #include "ninfer/ops/embedding.h"
 
 #include "core/device.h"
 #include "ninfer_bench_common.h"
-#include "common/gpu_activity.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -32,11 +29,9 @@ constexpr std::int32_t kVocab       = 248320;
 constexpr std::size_t kL2FlushBytes = 256ULL << 20;
 
 enum class Profile {
-    Bf16D2560,
-    Bf16D4096,
     Q6D5120,
-    Q8D5120,
-    Q8D2048,
+    W8D5120,
+    W8D2048,
     Fp8D5120,
 };
 
@@ -45,36 +40,28 @@ struct ProfileSpec {
     QType qtype;
     std::int32_t d;
     std::int32_t group;
-    std::int32_t vocab = kVocab;
 };
 
 constexpr ProfileSpec profile_spec(Profile profile) {
     switch (profile) {
-    case Profile::Bf16D2560:
-        return {"bf16-d2560", QType::BF16, 2560, 0};
-    case Profile::Bf16D4096:
-        return {"bf16-d4096", QType::BF16, 4096, 0, 154880};
     case Profile::Q6D5120:
-        return {"q6-d5120", QType::Q6_G64_FP16, 5120, 64};
-    case Profile::Q8D5120:
-        return {"q8-d5120", QType::Q8_G32_FP16, 5120, 32};
-    case Profile::Q8D2048:
-        return {"q8-d2048", QType::Q8_G32_FP16, 2048, 32};
+        return {"q6-d5120", QType::Q6G64_F16S, 5120, 64};
+    case Profile::W8D5120:
+        return {"w8-d5120", QType::W8G32_F16S, 5120, 32};
+    case Profile::W8D2048:
+        return {"w8-d2048", QType::W8G32_F16S, 2048, 32};
     case Profile::Fp8D5120:
-        return {"fp8-d5120", QType::FP8_E4M3FN_ROW_BF16, 5120, 5120};
+        return {"fp8-d5120", QType::FP8_E4M3FN_ROW_BF16S, 5120, 5120};
     }
     throw std::logic_error("unknown embedding profile");
 }
 
 Profile parse_profile(const char* raw) {
-    if (!std::strcmp(raw, "bf16-d2560")) return Profile::Bf16D2560;
-    if (!std::strcmp(raw, "bf16-d4096")) return Profile::Bf16D4096;
     if (!std::strcmp(raw, "q6-d5120")) return Profile::Q6D5120;
-    if (!std::strcmp(raw, "q8-d5120")) return Profile::Q8D5120;
-    if (!std::strcmp(raw, "q8-d2048")) return Profile::Q8D2048;
+    if (!std::strcmp(raw, "w8-d5120")) return Profile::W8D5120;
+    if (!std::strcmp(raw, "w8-d2048")) return Profile::W8D2048;
     if (!std::strcmp(raw, "fp8-d5120")) return Profile::Fp8D5120;
-    throw std::invalid_argument(
-        "--format must be bf16-d2560, bf16-d4096, q6-d5120, q8-d5120, q8-d2048, or fp8-d5120");
+    throw std::invalid_argument("--format must be q6-d5120, w8-d5120, w8-d2048, or fp8-d5120");
 }
 
 std::uint64_t align_up(std::uint64_t value, std::uint64_t alignment) {
@@ -93,63 +80,53 @@ struct PackedLayout {
 
 PackedLayout packed_layout(const ProfileSpec& spec) {
     PackedLayout layout;
-    layout.padded_d = static_cast<std::int32_t>(align_up(spec.d, 128));
-    if (spec.qtype == QType::BF16) {
-        layout.code_plane_bytes = std::uint64_t(spec.vocab) * spec.d * 2;
-        layout.payload_bytes    = layout.code_plane_bytes;
-        return layout;
-    }
+    layout.padded_d            = static_cast<std::int32_t>(align_up(spec.d, 128));
     const std::uint64_t groups = static_cast<std::uint64_t>(layout.padded_d / spec.group);
-    if (spec.qtype == QType::Q6_G64_FP16) {
-        layout.code_plane_bytes  = static_cast<std::uint64_t>(spec.vocab) * groups * 32;
+    if (spec.qtype == QType::Q6G64_F16S) {
+        layout.code_plane_bytes  = static_cast<std::uint64_t>(kVocab) * groups * 32;
         layout.high_plane_offset = align_up(layout.code_plane_bytes, 256);
-        layout.high_plane_bytes  = static_cast<std::uint64_t>(spec.vocab) * groups * 16;
+        layout.high_plane_bytes  = static_cast<std::uint64_t>(kVocab) * groups * 16;
         layout.scale_plane_offset =
             layout.high_plane_offset + align_up(layout.high_plane_bytes, 256);
-    } else if (spec.qtype == QType::Q8_G32_FP16) {
-        layout.code_plane_bytes = static_cast<std::uint64_t>(spec.vocab) * groups *
-                                  static_cast<std::uint64_t>(spec.group);
+    } else if (spec.qtype == QType::W8G32_F16S) {
+        layout.code_plane_bytes =
+            static_cast<std::uint64_t>(kVocab) * groups * static_cast<std::uint64_t>(spec.group);
         layout.scale_plane_offset = align_up(layout.code_plane_bytes, 256);
     } else {
-        layout.code_plane_bytes   = static_cast<std::uint64_t>(spec.vocab) * spec.d;
+        layout.code_plane_bytes   = static_cast<std::uint64_t>(kVocab) * spec.d;
         layout.scale_plane_offset = align_up(layout.code_plane_bytes, 256);
     }
-    layout.scale_plane_bytes = static_cast<std::uint64_t>(spec.vocab) * groups * 2;
+    layout.scale_plane_bytes = static_cast<std::uint64_t>(kVocab) * groups * 2;
     layout.payload_bytes     = layout.scale_plane_offset + layout.scale_plane_bytes;
     return layout;
 }
 
-Weight make_weight(const ProfileSpec& spec, const PackedLayout& layout, ConstMemorySpan payload) {
-    const auto* bytes = static_cast<const std::uint8_t*>(payload.data);
+Weight make_weight(const ProfileSpec& spec, const PackedLayout& layout, void* payload) {
+    auto* bytes = static_cast<std::uint8_t*>(payload);
     Weight table{};
-    table.device           = payload.device;
-    table.payload          = payload.data;
+    table.payload          = payload;
     table.payload_bytes    = layout.payload_bytes;
     table.high_plane_bytes = layout.high_plane_bytes;
     table.qtype            = spec.qtype;
     table.layout =
-        spec.qtype == QType::FP8_E4M3FN_ROW_BF16 ? QuantLayout::RowScale : QuantLayout::RowSplit;
-    table.scale_dtype     = spec.qtype == QType::FP8_E4M3FN_ROW_BF16 ? DType::BF16 : DType::FP16;
+        spec.qtype == QType::FP8_E4M3FN_ROW_BF16S ? QuantLayout::RowScale : QuantLayout::RowSplit;
+    table.scale_dtype     = spec.qtype == QType::FP8_E4M3FN_ROW_BF16S ? DType::BF16 : DType::FP16;
     table.group_size      = spec.group;
-    table.shape[0]        = spec.vocab;
+    table.shape[0]        = kVocab;
     table.shape[1]        = spec.d;
-    table.padded_shape[0] = spec.vocab;
+    table.padded_shape[0] = kVocab;
     table.padded_shape[1] = layout.padded_d;
     table.ndim            = 2;
-    table.qdata           = payload.data;
-    table.qhigh  = spec.qtype == QType::Q6_G64_FP16 ? bytes + layout.high_plane_offset : nullptr;
+    table.qdata           = payload;
+    table.qhigh  = spec.qtype == QType::Q6G64_F16S ? bytes + layout.high_plane_offset : nullptr;
     table.scales = bytes + layout.scale_plane_offset;
-    table.n      = spec.vocab;
+    table.n      = kVocab;
     table.k      = spec.d;
     table.group  = spec.group;
-    if (spec.qtype == QType::BF16) {
-        table.layout = QuantLayout::Contiguous;
-        table.scales = nullptr;
-    }
-    if (spec.qtype == QType::FP8_E4M3FN_ROW_BF16) {
-        table.scale_ne[0] = spec.vocab;
+    if (spec.qtype == QType::FP8_E4M3FN_ROW_BF16S) {
+        table.scale_ne[0] = kVocab;
         table.scale_nb[0] = 2;
-        table.scale_nb[1] = static_cast<std::int64_t>(spec.vocab) * 2;
+        table.scale_nb[1] = static_cast<std::int64_t>(kVocab) * 2;
         table.scale_nb[2] = table.scale_nb[1];
         table.scale_nb[3] = table.scale_nb[1];
     }
@@ -164,19 +141,17 @@ __device__ std::uint32_t fixture_hash(std::uint32_t x) {
     return x ^ (x >> 16);
 }
 
-// Q6 low/high planes, Q8, finite E4M3FN, and represented BF16 values.
+// Mode 0/1: Q6 low/high planes; 2: W8; 3: finite E4M3FN. All codes obey the numeric format.
 __global__ void initialize_codes(std::uint32_t* words, std::size_t size, int mode) {
     const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size) return;
-    const int bits   = mode == 0 ? 4 : mode == 1 ? 2 : mode == 4 ? 16 : 8;
+    const int bits   = mode == 0 ? 4 : mode == 1 ? 2 : 8;
     const int values = 32 / bits;
     unsigned packed  = 0;
     for (int j = 0; j < values; ++j) {
         const auto h = fixture_hash(static_cast<std::uint32_t>(i * values + j));
         unsigned code;
-        if (mode == 4) {
-            code = __bfloat16_as_ushort(__float2bfloat16_rn((int(h % 2048) - 1024) / 256.f));
-        } else if (mode < 2) {
+        if (mode < 2) {
             const int q = static_cast<int>(h % 63) - 31;
             code        = mode == 0 ? (q & 15) : ((q & 63) >> 4);
         } else if (mode == 2) {
@@ -201,11 +176,8 @@ __global__ void initialize_scales(std::uint16_t* scales, std::size_t count, bool
 
 void initialize_payload(const ProfileSpec& spec, const PackedLayout& layout,
                         DeviceBuffer& payload) {
-    auto* base      = static_cast<std::uint8_t*>(payload.data());
-    const int mode  = spec.qtype == QType::BF16          ? 4
-                      : spec.qtype == QType::Q6_G64_FP16 ? 0
-                      : spec.qtype == QType::Q8_G32_FP16 ? 2
-                                                         : 3;
+    auto* base      = static_cast<std::uint8_t*>(payload.p);
+    const int mode  = spec.qtype == QType::Q6G64_F16S ? 0 : spec.qtype == QType::W8G32_F16S ? 2 : 3;
     const auto fill = [&](std::size_t offset, std::size_t bytes, int selected) {
         const auto words = bytes / 4;
         initialize_codes<<<(words + 255) / 256, 256>>>(
@@ -215,9 +187,8 @@ void initialize_payload(const ProfileSpec& spec, const PackedLayout& layout,
     fill(0, layout.code_plane_bytes, mode);
     if (layout.high_plane_bytes) fill(layout.high_plane_offset, layout.high_plane_bytes, 1);
     const auto scales = layout.scale_plane_bytes / 2;
-    if (scales)
-        initialize_scales<<<(scales + 255) / 256, 256>>>(
-            reinterpret_cast<std::uint16_t*>(base + layout.scale_plane_offset), scales, mode == 3);
+    initialize_scales<<<(scales + 255) / 256, 256>>>(
+        reinterpret_cast<std::uint16_t*>(base + layout.scale_plane_offset), scales, mode == 3);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 }
@@ -226,7 +197,6 @@ struct Options {
     std::vector<Profile> profiles;
     std::vector<int> tokens;
     int warmup = 10, repeat = 100, graph_calls = 1, block_width = 8;
-    int reserve_tokens = 0, condition_us = 0;
     std::string execution = "graph", cache = "cold", pattern = "normal", csv;
     bool profile = false;
 };
@@ -262,12 +232,10 @@ Options parse_options(int argc, char** argv) {
         }
         if (arg == "--help") {
             std::puts(
-                "usage: ninfer_embedding_bench [--format "
-                "bf16-d2560|bf16-d4096|q6-d5120|q8-d5120|q8-d2048|fp8-d5120] "
-                "[--tokens T,...] [--id-pattern normal|repeated|masked] [--block-width 2..16] "
-                "[--execution "
+                "usage: ninfer_embedding_bench [--format q6-d5120|w8-d5120|w8-d2048|fp8-d5120] "
+                "[--tokens T,...] [--id-pattern normal|masked] [--block-width 2..16] [--execution "
                 "eager|graph] [--cache cold|warm] [--graph-calls 1..64] [--warmup N] [--repeat N] "
-                "[--reserve-tokens T] [--condition-us N] [--csv-out PATH] [--profile]");
+                "[--csv-out PATH] [--profile]");
             std::exit(0);
         }
         if (++i >= argc) throw std::invalid_argument("missing option value");
@@ -290,23 +258,18 @@ Options parse_options(int argc, char** argv) {
             o.warmup = parse_integer(value, 0, 10000);
         else if (arg == "--repeat")
             o.repeat = parse_integer(value, 1, 10000);
-        else if (arg == "--reserve-tokens")
-            o.reserve_tokens = parse_integer(value, 1, 262144);
-        else if (arg == "--condition-us")
-            o.condition_us = parse_integer(value, 0, 10000);
         else if (arg == "--csv-out")
             o.csv = value;
         else
             throw std::invalid_argument("unknown option " + arg);
     }
     if (o.profiles.empty())
-        o.profiles = {Profile::Bf16D2560, Profile::Q6D5120, Profile::Q8D5120, Profile::Q8D2048,
-                      Profile::Fp8D5120};
+        o.profiles = {Profile::Q6D5120, Profile::W8D5120, Profile::W8D2048, Profile::Fp8D5120};
     if (o.tokens.empty())
         for (int t = 1; t <= 128; ++t) o.tokens.push_back(t);
     if ((o.execution != "eager" && o.execution != "graph") ||
         (o.cache != "cold" && o.cache != "warm") ||
-        (o.pattern != "normal" && o.pattern != "masked" && o.pattern != "repeated"))
+        (o.pattern != "normal" && o.pattern != "masked"))
         throw std::invalid_argument("invalid execution or ID pattern");
     if (o.graph_calls > 1 && (o.execution != "graph" || o.profile))
         throw std::invalid_argument("bundles require Graph and no profiling");
@@ -316,106 +279,74 @@ Options parse_options(int argc, char** argv) {
 }
 
 double logical_bytes_per_column(const ProfileSpec& spec, const PackedLayout& layout) {
-    if (spec.qtype == QType::BF16) return spec.d * 4.0 + 4;
     const double encoded =
-        spec.qtype == QType::Q6_G64_FP16 ? layout.padded_d * 0.75 : layout.padded_d;
+        spec.qtype == QType::Q6G64_F16S ? layout.padded_d * 0.75 : layout.padded_d;
     return encoded + (layout.padded_d / spec.group) * 2 + spec.d * 2 + 4;
-}
-
-template <class Prepare>
-ColdTiming measure_graph_body_prepared(Prepare prepare, const TimedGraph& graph,
-                                       CudaExecutionView cuda, int warmup, int repeat) {
-    for (int i = 0; i < warmup; ++i) {
-        prepare(cuda);
-        graph.launch(cuda);
-    }
-    CUDA_CHECK(cudaStreamSynchronize(cuda.stream()));
-    std::vector<double> samples;
-    for (int i = 0; i < repeat; ++i) {
-        prepare(cuda);
-        samples.push_back(graph.launch_timed(cuda));
-    }
-    return summarize_timings(std::move(samples));
 }
 
 void run_profile(Profile profile, const Options& o, std::ofstream& csv) {
     const auto spec   = profile_spec(profile);
     const auto layout = packed_layout(spec);
-    DeviceBuffer payload(ninfer::bench::device_context().device(), layout.payload_bytes);
+    DeviceBuffer payload(layout.payload_bytes);
     initialize_payload(spec, layout, payload);
-    const auto weight = make_weight(spec, layout, payload.span());
-    const int max_t =
-        std::max(o.reserve_tokens, *std::max_element(o.tokens.begin(), o.tokens.end()));
+    const auto weight = make_weight(spec, layout, payload.p);
+    const int max_t   = *std::max_element(o.tokens.begin(), o.tokens.end());
     std::vector<int> host_ids(max_t);
-    const int mask = spec.d == 4096 ? 154856 : spec.d == 2048 ? 248077 : 248070;
+    const int mask = spec.d == 2048 ? 248077 : 248070;
     for (int i = 0; i < max_t; ++i) {
-        const int normal = (static_cast<std::int64_t>(i) * 9973 + 12345) %
-                           (spec.d == 4096 ? 154856 : std::min(spec.vocab, 248077));
-        host_ids[i] = o.pattern == "repeated"                      ? 12345
-                      : o.pattern == "masked" && i % o.block_width ? mask
-                                                                   : normal;
+        const int normal = (static_cast<std::int64_t>(i) * 9973 + 12345) % 248077;
+        host_ids[i]      = o.pattern == "masked" && i % o.block_width ? mask : normal;
     }
-    DeviceBuffer ids(ninfer::bench::device_context().device(), static_cast<std::size_t>(max_t) * 4);
-    DeviceBuffer output(ninfer::bench::device_context().device(),
-                        static_cast<std::size_t>(max_t) * spec.d * 2);
-    L2FlushBuffer flush(kL2FlushBytes);
-    ids.copy_from_host(host_ids.data(), ids.size());
-    auto& device = ninfer::bench::device_context();
+    DeviceBuffer ids(static_cast<std::size_t>(max_t) * 4),
+        output(static_cast<std::size_t>(max_t) * spec.d * 2), flush(kL2FlushBytes);
+    ids.copy_from_host(host_ids.data(), ids.bytes);
+    DeviceContext device;
     for (int t : o.tokens) {
-        Tensor input(ids.span(), DType::I32, {t}), out(output.span(), DType::BF16, {spec.d, t});
-        const auto launch = [&](CudaExecutionView cuda) {
-            ops::embedding(input, weight, out, cuda);
+        Tensor input(ids.p, DType::I32, {t}), out(output.p, DType::BF16, {spec.d, t});
+        const auto launch = [&](cudaStream_t stream) {
+            ops::embedding(input, weight, out, stream);
         };
         TimedGraph graph;
         if (o.execution == "graph") {
-            launch(device.execution_view());
-            CUDA_CHECK(cudaStreamSynchronize(device.stream()));
-            graph.capture(device.execution_view(), [&](CudaExecutionView cuda) {
-                for (int i = 0; i < o.graph_calls; ++i) launch(cuda);
+            launch(device.stream);
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
+            graph.capture(device.stream, [&](cudaStream_t stream) {
+                for (int i = 0; i < o.graph_calls; ++i) launch(stream);
             });
         }
         if (o.profile) {
             for (int i = 0; i < o.warmup; ++i) {
                 if (o.execution == "graph")
-                    graph.launch(device.execution_view());
+                    graph.launch(device.stream);
                 else
-                    launch(device.execution_view());
+                    launch(device.stream);
             }
-            condition_gpu(device.execution_view(), o.condition_us);
-            if (o.cache == "cold") flush_l2(flush, device.execution_view());
-            CUDA_CHECK(cudaStreamSynchronize(device.stream()));
+            if (o.cache == "cold") flush_l2(flush, device.stream);
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
             CUDA_CHECK(cudaProfilerStart());
             if (o.execution == "graph")
-                graph.launch(device.execution_view());
+                graph.launch(device.stream);
             else
-                launch(device.execution_view());
-            CUDA_CHECK(cudaStreamSynchronize(device.stream()));
+                launch(device.stream);
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
             CUDA_CHECK(cudaProfilerStop());
             return;
         }
-        const auto prepare = [&](CudaExecutionView cuda) { condition_gpu(cuda, o.condition_us); };
         ColdTiming result;
         if (o.execution == "graph")
             result = o.cache == "cold"
-                         ? measure_cold_graph_prepared(prepare, graph, flush,
-                                                       device.execution_view(), o.warmup, o.repeat)
-                         : measure_graph_body_prepared(prepare, graph, device.execution_view(),
-                                                       o.warmup, o.repeat);
+                         ? measure_cold_graph(graph, flush, device.stream, o.warmup, o.repeat)
+                         : measure_graph(graph, device.stream, o.warmup, o.repeat);
         else
             result = o.cache == "cold"
-                         ? measure_cold_launch_prepared(prepare, launch, flush,
-                                                        device.execution_view(), o.warmup, o.repeat)
-                         : measure_launch_prepared(prepare, launch, device.execution_view(),
-                                                   o.warmup, o.repeat);
+                         ? measure_cold_launch(launch, flush, device.stream, o.warmup, o.repeat)
+                         : measure_launch(launch, device.stream, o.warmup, o.repeat);
         result.median_us /= o.graph_calls;
         result.min_us /= o.graph_calls;
         result.p95_us /= o.graph_calls;
         const auto unique          = std::set<int>(host_ids.begin(), host_ids.begin() + t).size();
         const auto nodes           = o.execution == "graph" ? graph.nodes() : 0;
         const double logical_bytes = logical_bytes_per_column(spec, layout) * t;
-        const double unique_bytes =
-            (logical_bytes_per_column(spec, layout) - spec.d * 2 - 4) * unique +
-            double(t) * (spec.d * 2 + 4);
         std::printf("embedding %s T=%d ids=%s W=%d unique=%zu execution=%s cache=%s nodes=%zu "
                     "calls=%d scratch=0 median=%.3f min=%.3f p95=%.3f us\n",
                     spec.name, t, o.pattern.c_str(), o.block_width, unique, o.execution.c_str(),
@@ -425,8 +356,7 @@ void run_profile(Profile profile, const Options& o, std::ofstream& csv) {
             csv << spec.name << ',' << t << ',' << o.pattern << ',' << o.block_width << ',' << mask
                 << ',' << unique << ',' << o.execution << ',' << o.cache << ',' << nodes << ','
                 << o.graph_calls << ",0," << logical_bytes << ',' << result.median_us << ','
-                << result.min_us << ',' << result.p95_us << ',' << unique_bytes << ','
-                << unique_bytes / (kRoofline.memory_gbs * 1000.) << '\n';
+                << result.min_us << ',' << result.p95_us << '\n';
     }
 }
 } // namespace
@@ -444,8 +374,7 @@ int main(int argc, char** argv) {
             csv.open(o.csv);
             if (!csv) throw std::runtime_error("cannot open CSV output");
             csv << "format,T,id_pattern,block_width,mask_id,unique_ids,execution,cache,graph_nodes,"
-                   "graph_calls,workspace_bytes,logical_bytes,median_us,min_us,p95_us,unique_bytes,"
-                   "bandwidth_reference_us\n";
+                   "graph_calls,workspace_bytes,logical_bytes,median_us,min_us,p95_us\n";
         }
         for (const auto profile : o.profiles) run_profile(profile, o, csv);
         return 0;

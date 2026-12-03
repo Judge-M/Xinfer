@@ -1,8 +1,5 @@
 #pragma once
 
-#include "ninfer/deployment.h"
-#include "ninfer/observability/snapshot.h"
-
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -21,32 +18,39 @@ namespace ninfer {
 
 using TokenId = std::int32_t;
 
-inline constexpr std::size_t kMaximumContextCacheSessionKeyBytes = 256;
-inline constexpr std::size_t kMaximumExplicitPromptCacheMarkers  = 4;
+inline constexpr std::uint32_t kMaximumConcurrency = 8;
 // Aggregate encoded image/video payload retained by one prompt, independent of item count.
 inline constexpr std::size_t kMaximumPromptMediaBytes = 256ULL << 20;
 inline constexpr std::size_t kDefaultMediaCacheBytes  = 1ULL << 30;
 inline constexpr std::size_t kDefaultMediaLiveBytes   = 2ULL << 30;
 
-
-enum class EnginePurpose : std::uint8_t {
-    Generation,
-    CausalScoring,
+enum class KvCacheStorage : std::uint8_t {
+    BFloat16,
+    Int8Group64,
+    Int4Group64,
 };
 
+enum class KvCapacityMode : std::uint8_t {
+    Explicit,
+    Automatic,
+};
 
-inline constexpr std::size_t kDefaultMemoryHeadroomBytes = 512ULL << 20;
+inline constexpr std::size_t kDefaultKvCapacityHeadroomBytes = 1024ULL * 1024ULL * 1024ULL;
 
-struct ContextCapacityPolicy {
-    ContextCapacityMode mode   = ContextCapacityMode::Automatic;
-    std::size_t explicit_bytes = 0;
+struct KvCapacityPolicy {
+    KvCapacityMode mode                  = KvCapacityMode::Explicit;
+    std::uint32_t explicit_tokens        = 2048;
+    std::size_t automatic_headroom_bytes = 0;
 
-    [[nodiscard]] static constexpr ContextCapacityPolicy
-    explicit_capacity(std::size_t bytes) noexcept {
-        return ContextCapacityPolicy{ContextCapacityMode::Explicit, bytes};
+    [[nodiscard]] static constexpr KvCapacityPolicy
+    explicit_capacity(std::uint32_t tokens) noexcept {
+        return KvCapacityPolicy{KvCapacityMode::Explicit, tokens, 0};
     }
 
-    [[nodiscard]] static constexpr ContextCapacityPolicy automatic() noexcept { return {}; }
+    [[nodiscard]] static constexpr KvCapacityPolicy
+    automatic(std::size_t headroom_bytes = kDefaultKvCapacityHeadroomBytes) noexcept {
+        return KvCapacityPolicy{KvCapacityMode::Automatic, 0, headroom_bytes};
+    }
 };
 
 enum class ProposalHead : std::uint8_t {
@@ -54,151 +58,69 @@ enum class ProposalHead : std::uint8_t {
     Optimized,
 };
 
-enum class SpeculativeLengthPolicy : std::uint8_t {
-    Adaptive,
-    Fixed,
+enum class SpeculativeBackend : std::uint8_t {
+    None,
+    Mtp,
+    DFlash,
+    DFlash2,
 };
-static_assert(SpeculativeLengthPolicy{} == SpeculativeLengthPolicy::Adaptive);
 
 struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
-    // Startup-fixed K: MTP 1..5; DFlash and DFlash2 1..15; DSpark 1..7 (query width K+1).
+    // Startup-fixed K: MTP 1..5; DFlash 1..15; legacy-runtime DFlash2 exactly 7.
+    // Query width is K+1.
     std::uint32_t draft_tokens = 0;
     ProposalHead proposal_head = ProposalHead::Full;
-    SpeculativeLengthPolicy length_policy = SpeculativeLengthPolicy::Adaptive;
 };
 
-enum class StartupPhase : std::uint8_t {
-    EngineStartup,
-    CudaInitialize,
-    ArtifactInspect,
-    TargetPlan,
-    WeightsMaterialize,
-    WeightsStagingPin,
-    TargetFinalize,
-    FrontendInitialize,
-    ProgramInitialize,
-    HostContextPin,
-    CudaGraphPrepare,
-    CudaGraphCalibration,
-    CommunicationInitialize,
-    CommunicationWarmup,
-    RuntimeMemoryCheck,
-    RuntimeRelease,
-    SpeculativeCalibration,
-    EngineFinalize,
+struct LoadProgress {
+    std::function<void(std::string_view phase, std::uint64_t done, std::uint64_t total)> callback;
 };
 
-enum class StartupStatus : std::uint8_t {
-    Begin,
-    Progress,
-    Complete,
-    Failed,
-};
-
-enum class StartupProgressUnit : std::uint8_t {
-    None,
-    Bytes,
-};
-
-struct StartupOrigin {
-    std::uint32_t rank = 0, node = 0;
-    friend bool operator==(const StartupOrigin&, const StartupOrigin&) = default;
-};
-
-struct StartupEvent {
-    StartupPhase phase                = StartupPhase::EngineStartup;
-    StartupStatus status              = StartupStatus::Begin;
-    StartupProgressUnit progress_unit = StartupProgressUnit::None;
-    std::uint64_t current             = 0;
-    std::uint64_t total               = 0;
-    std::uint64_t elapsed_ns          = 0;
-    std::optional<StartupOrigin> origin;
-    std::uint32_t attempt    = 0;
-    std::uint64_t invocation = 0;
-};
-
-struct StartupObserver {
-    // Startup diagnostics never participate in Engine control flow. Callback exceptions are
-    // ignored by the publishing boundary so a logging failure cannot invalidate model startup.
-    std::function<void(const StartupEvent& event)> callback;
-};
-
-struct ContextCacheOptions {
-    // Controls cross-request history reads and writes. Request pause/replay resources remain
-    // available when history is disabled.
-    bool enabled = true;
-    // Shared Host quota for StateImages, KV, pause snapshots and in-flight destinations.
-    // RTX 5090 defaults to 8 GiB plus eight model StateImages; DGX Spark resolves this to zero.
-    // This does not bound total process RAM.
-    // Engine::options() returns the resolved Host capacity after construction.
-    std::optional<std::size_t> host_capacity_bytes;
-    // Target spacing for optional intermediate prefill checkpoints.
-    std::uint32_t checkpoint_interval = 8192;
-    // Optional L3 NVMe Disk KV Cache directory (empty disables disk KV persistence/spill).
-    std::filesystem::path disk_path;
-    // Maximum Disk KV Cache capacity in bytes (0 defaults to 64 GiB when disk_path is set).
-    std::size_t disk_capacity_bytes = 0;
-    // Use Microsoft DirectStorage 1.4.0 GPU Zstd decompression for Disk KV restores.
-    bool disk_direct_storage = true;
-    // Zstd-compress Disk KV pages and StateImages via DirectStorage 1.4.0 codec.
-    bool disk_zstd = true;
-};
-
-struct ContextCostOptions {
-    // Empty selects generic defaults plus any matching values compiled into the binary. A
-    // nonempty runtime preset independently overrides its matching machine transfer and
-    // artifact-prefill components; absent entries retain the preceding numerical layer.
-    std::filesystem::path preset_path;
-};
-
-struct MoeOptions {
-    // Descending cache priority: a permutation of all logical expert IDs per Main layer.
-    // Dense layers have empty rows. nullopt uses the model's calibrated default when available,
-    // otherwise ID order. Capacity determines each prefix.
-    std::optional<std::vector<std::vector<std::uint32_t>>> expert_priority;
-    // Zero selects physical cores while reserving a control-thread core when available.
-    std::uint32_t cpu_workers = 0;
-};
-
-struct ObservabilityOptions {
-    bool gpu_timing = false;
+enum class PrefixCheckpointPolicy : std::uint8_t {
+    StableTurn,
+    RollingTool,
 };
 
 struct EngineOptions {
-    ObservabilityOptions observability;
-    std::optional<DeploymentOptions> deployment;
     std::filesystem::path artifact_path;
-    std::filesystem::path chat_template_path;
-    // Optional directory for DirectStorage 1.4.0 Zstd-compressed weight cache (.ds14zst).
-    std::filesystem::path weight_zstd_cache_path;
-    std::size_t grammar_cache_bytes = 256ULL * 1024 * 1024;
-    EnginePurpose purpose           = EnginePurpose::Generation;
-    int device                      = 0;
-    std::uint32_t max_context       = 8192; // Logical ceiling of one request or score window.
-    ContextCapacityPolicy context_capacity;
-    // Per-rank planning allowance that startup allocations may consume. Zero adds no allowance.
-    std::size_t memory_headroom_bytes  = kDefaultMemoryHeadroomBytes;
+    int device                         = 0;
+    std::uint32_t max_context          = 2048; // Exact logical ceiling of each request.
+    KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(2048);
     std::uint32_t max_concurrency      = 1;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
-    // Zero uses 4096 for Qwen4Exp, GLM5Next, or CPU expert offload, otherwise 1024.
-    std::uint32_t prefill_chunk = 0;
-    MoeOptions moe;
-    KvCacheStorage kv_cache             = KvCacheStorage::BFloat16;
-    KvCacheStorage swa_kv_cache         = KvCacheStorage::BFloat16;
-    LinearStateDType linear_state_dtype = LinearStateDType::Float32;
+    std::uint32_t prefill_chunk        = 1024;
+    KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
     SpeculativeOptions speculative;
+    PrefixCheckpointPolicy prefix_checkpoint_policy = PrefixCheckpointPolicy::StableTurn;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes  = kDefaultMediaLiveBytes;
+    // Zero keeps the historical behavior: Vision may consume up to min(max_context, 32768)
+    // merged tokens. A nonzero value independently caps Vision preprocessing/workspace without
+    // reducing the text context/KV capacity.
+    std::uint32_t vision_max_tokens = 0;
     // Zero selects a bounded worker count from the detected host concurrency.
     std::uint32_t media_preprocess_threads = 0;
     bool enable_vision                     = false;
-    std::size_t vision_memory_budget_bytes = 1ULL << 30;
+    // When set, the token embedding table is resident in pinned host RAM and the embedding gather
+    // reads the needed rows over PCIe (UVA). Works with every execution route, including the
+    // speculative backends.
+    bool embedding_host                    = false;
     bool use_cuda_graph                    = true;
-    ContextCacheOptions context_cache;
-    ContextCostOptions context_cost;
-    StartupObserver startup_observer;
+    LoadProgress load_progress;
+
+    // Optional DirectStorage 1.4.0 weight Zstd cache directory and persistent NVMe L3 KV tier.
+    std::optional<std::filesystem::path> weight_zstd_cache_dir;
+    std::optional<std::filesystem::path> disk_kv_path;
+    std::size_t disk_kv_capacity_bytes = 16ULL << 30;
+    bool disk_kv_directstorage         = true;
+    bool disk_kv_zstd                  = true;
+};
+
+enum class SamplingMode : std::uint8_t {
+    Thinking,
+    NonThinking,
 };
 
 // Immutable model-owned values used when a request does not override a sampling field. Seed is
@@ -215,6 +137,10 @@ struct SamplingPreset {
 struct ModelSamplingDefaults {
     SamplingPreset thinking;
     SamplingPreset non_thinking;
+
+    [[nodiscard]] constexpr const SamplingPreset& for_mode(SamplingMode mode) const noexcept {
+        return mode == SamplingMode::Thinking ? thinking : non_thinking;
+    }
 };
 
 // Public request-side overrides. std::nullopt means "use the registered model/mode default";
@@ -232,7 +158,7 @@ struct SamplingOverrides {
 // Complete parameters after Engine resolution. Target runtimes consume only this type.
 struct ResolvedSamplingParameters {
     float temperature       = 0.0F;
-    std::int32_t top_k      = 20;
+    std::int32_t top_k      = 0;
     float top_p             = 1.0F;
     float min_p             = 0.0F;
     float presence_penalty  = 0.0F;
@@ -258,76 +184,18 @@ struct StopPolicy {
     bool publish_stop_token     = false;
 };
 
-struct ThinkingControlOptions {
-    // Positive maximum accepted model-origin tokens while the model thinking phase remains open.
-    // Omitted means unlimited. Injected target-control tokens consume the total output budget but
-    // not this model-origin budget.
-    std::optional<std::uint32_t> budget;
-};
-
 struct ExecutionOptions {
     SamplingOverrides sampling;
     std::uint32_t requested_output_tokens = 0;
     bool allow_prefix_reuse               = true;
-    ThinkingControlOptions thinking;
 };
 
 struct OutputOptions {
     bool raw                     = false;
     bool preserve_special_tokens = false;
-    // Presentation constraint supplied by the protocol adapter. It bounds the model's emitted
-    // function-name grammar; it does not require the name to match a currently declared tool.
-    std::uint32_t tool_name_max_length = 128;
-};
-
-enum class OutputConstraintKind : std::uint8_t { Grammar, JsonObject, JsonSchema, Choice, Regex };
-
-// Constrains generated content; Chat reasoning retains the model's framing. Source is owning
-// GBNF, JSON Schema or regex text. Choice owns literal alternatives; JsonObject has no payload.
-struct OutputConstraint {
-    OutputConstraintKind kind = OutputConstraintKind::Grammar;
-    std::string source;
-    std::vector<std::string> choices;
-
-    [[nodiscard]] static OutputConstraint grammar(std::string source) {
-        return {OutputConstraintKind::Grammar, std::move(source), {}};
-    }
-
-    [[nodiscard]] static OutputConstraint json_object() {
-        return {OutputConstraintKind::JsonObject, {}, {}};
-    }
-
-    [[nodiscard]] static OutputConstraint json_schema(std::string source) {
-        return {OutputConstraintKind::JsonSchema, std::move(source), {}};
-    }
-
-    [[nodiscard]] static OutputConstraint choice(std::vector<std::string> values) {
-        return {OutputConstraintKind::Choice, {}, std::move(values)};
-    }
-
-    [[nodiscard]] static OutputConstraint regex(std::string pattern) {
-        return {OutputConstraintKind::Regex, std::move(pattern), {}};
-    }
-
-    bool operator==(const OutputConstraint&) const = default;
-};
-
-enum class ToolChoiceMode : std::uint8_t { Auto, None, Required };
-// Basic protects every tool call. Automatic applies constraints only for strict tools or an
-// explicit selection/count policy.
-enum class ToolConstraintMode : std::uint8_t { Automatic, Basic };
-
-// Declarations belong to PromptOptions. Selection and cardinality affect this generation only.
-struct ToolChoice {
-    ToolChoiceMode mode = ToolChoiceMode::Auto;
-    std::optional<std::vector<std::string>> allowed_names;
-    bool parallel                  = true;
-    ToolConstraintMode constraints = ToolConstraintMode::Basic;
 };
 
 struct RequestOptions {
-    std::optional<OutputConstraint> constraint;
-    ToolChoice tool_choice;
     ExecutionOptions execution;
     StopPolicy stop;
     OutputOptions output;
@@ -338,69 +206,17 @@ enum class MediaKind : std::uint8_t {
     Video,
 };
 
-enum class ImageResizePolicy : std::uint8_t {
-    Downsize,
-    RejectOversized,
-};
-
 struct OwnedMedia {
     MediaKind kind = MediaKind::Image;
     std::vector<std::uint8_t> bytes;
     std::string media_type;
     std::string source_name;
-    ImageResizePolicy image_resize_policy = ImageResizePolicy::Downsize;
 };
 
 struct ToolCall {
     std::string id;
     std::string name;
     std::string arguments_json;
-};
-
-enum class ToolCallStatus : std::uint8_t { InProgress, Complete, Incomplete };
-
-// Model-origin structured output. Incomplete arguments are an unmodified JSON prefix, not an
-// executable call. Protocol adapters own wire identifiers and their incomplete-result projection.
-struct GeneratedToolCall {
-    std::string name;
-    std::string arguments_json;
-    ToolCallStatus status = ToolCallStatus::Complete;
-
-    bool operator==(const GeneratedToolCall&) const = default;
-};
-
-// Free generation can return an unrecognized tool header as text. Once a declared function has
-// started, malformed output is a request error; previously published arguments are never retracted.
-enum class ToolCallParseFallbackReason : std::uint8_t {
-    None,
-    MalformedStructure,
-    InvalidToolName,
-    UndeclaredTool,
-};
-
-[[nodiscard]] inline constexpr const char*
-tool_call_parse_fallback_reason_name(ToolCallParseFallbackReason reason) noexcept {
-    switch (reason) {
-    case ToolCallParseFallbackReason::None:
-        return "none";
-    case ToolCallParseFallbackReason::MalformedStructure:
-        return "malformed_structure";
-    case ToolCallParseFallbackReason::InvalidToolName:
-        return "invalid_tool_name";
-    case ToolCallParseFallbackReason::UndeclaredTool:
-        return "undeclared_tool";
-    }
-    return "malformed_structure";
-}
-
-struct ToolCallParseDiagnostics {
-    bool marker_seen                            = false;
-    std::uint32_t structured_call_count         = 0;
-    std::uint32_t schema_mismatch_arguments     = 0;
-    ToolCallParseFallbackReason fallback_reason = ToolCallParseFallbackReason::None;
-
-    [[nodiscard]] friend constexpr bool
-    operator==(const ToolCallParseDiagnostics&, const ToolCallParseDiagnostics&) noexcept = default;
 };
 
 // Wire-independent conversation authority. Protocol adapters preserve these roles and their
@@ -430,182 +246,74 @@ struct ChatMessage {
     std::string reasoning_content;
     std::vector<ToolCall> tool_calls;
     std::string tool_call_id;
-    bool tool_result_is_error = false;
 };
 
 enum class ReasoningEffort : std::uint8_t {
-    None,
-    Minimal,
     Low,
     Medium,
-    High,
     XHigh,
-    Max,
 };
 
-[[nodiscard]] constexpr std::string_view reasoning_effort_name(ReasoningEffort effort) noexcept {
-    switch (effort) {
-    case ReasoningEffort::None:
-        return "none";
-    case ReasoningEffort::Minimal:
-        return "minimal";
-    case ReasoningEffort::Low:
-        return "low";
-    case ReasoningEffort::Medium:
-        return "medium";
-    case ReasoningEffort::High:
-        return "high";
-    case ReasoningEffort::XHigh:
-        return "xhigh";
-    case ReasoningEffort::Max:
-        return "max";
+struct ReasoningEffortCapabilities {
+    bool low    = false;
+    bool medium = false;
+    bool xhigh  = false;
+    std::optional<ReasoningEffort> default_effort;
+
+    [[nodiscard]] constexpr bool supports(ReasoningEffort effort) const noexcept {
+        switch (effort) {
+        case ReasoningEffort::Low:
+            return low;
+        case ReasoningEffort::Medium:
+            return medium;
+        case ReasoningEffort::XHigh:
+            return xhigh;
+        }
+        return false;
     }
-    return {};
-}
-
-enum class PromptContinuationMode : std::uint8_t {
-    NewAssistantTurn,
-    ContinueFinalAssistant,
 };
 
-struct PromptDefaults {
-    std::optional<bool> enable_thinking;
-    std::optional<bool> preserve_thinking;
+struct PromptCapabilities {
+    bool enable_thinking = false;
+    ReasoningEffortCapabilities reasoning_effort;
 };
 
 struct PromptOptions {
-    PromptContinuationMode continuation = PromptContinuationMode::NewAssistantTurn;
-    std::optional<bool> enable_thinking;
+    bool add_generation_prompt = true;
+    bool enable_thinking       = true;
     std::optional<ReasoningEffort> reasoning_effort;
-    std::optional<bool> preserve_thinking;
-    // JSON object of template parameters. Unset typed fields leave template defaults intact.
-    std::string chat_template_kwargs_json;
-    bool add_vision_id = false;
+    std::optional<std::uint32_t> reasoning_budget;
+    bool preserve_thinking = false;
+    bool add_vision_id     = false;
     std::vector<std::string> tool_jsons;
-    PromptDefaults defaults;
-};
-
-enum class PromptCacheMarkerKind : std::uint8_t {
-    SharedStablePrefix,
-    PrivateLongAnchor,
-};
-
-enum class SharedCandidateEvidence : std::uint8_t {
-    None               = 0,
-    ExplicitBoundary   = 1U << 0U,
-    RequestedAutomatic = 1U << 1U,
-    DefaultAutomatic   = 1U << 2U,
-    EngineStructural   = 1U << 3U,
-};
-
-[[nodiscard]] constexpr SharedCandidateEvidence operator|(SharedCandidateEvidence left,
-                                                          SharedCandidateEvidence right) noexcept {
-    return static_cast<SharedCandidateEvidence>(static_cast<std::uint8_t>(left) |
-                                                static_cast<std::uint8_t>(right));
-}
-
-constexpr SharedCandidateEvidence& operator|=(SharedCandidateEvidence& left,
-                                              SharedCandidateEvidence right) noexcept {
-    left = left | right;
-    return left;
-}
-
-[[nodiscard]] constexpr bool has_shared_candidate_evidence(SharedCandidateEvidence value,
-                                                           SharedCandidateEvidence evidence) {
-    return (static_cast<std::uint8_t>(value) & static_cast<std::uint8_t>(evidence)) != 0;
-}
-
-enum class PromptCacheMarkerLocation : std::uint8_t {
-    MessageBoundary,
-    MessagePartBoundary,
-    MessageContentBoundary,
-    LeadingInstructionBoundary,
-    ToolBoundary,
-};
-
-struct PromptCacheMarker {
-    std::uint32_t after_message_count  = 0;
-    PromptCacheMarkerKind kind         = PromptCacheMarkerKind::SharedStablePrefix;
-    SharedCandidateEvidence evidence   = SharedCandidateEvidence::ExplicitBoundary;
-    PromptCacheMarkerLocation location = PromptCacheMarkerLocation::MessageBoundary;
-    // Byte count within the untrimmed leading System/Developer message.
-    std::uint32_t leading_instruction_bytes = 0;
-    std::uint32_t after_tool_count          = 0;
-    // For MessagePartBoundary, after_message_count identifies the containing message using a
-    // one-based count and this value identifies the number of serialized parts within it.
-    std::uint32_t after_message_part_count = 0;
-    // MessageContentBoundary addresses the complete semantic prefix of an assistant message.
-    std::uint32_t after_tool_call_count = 0;
-    std::uint32_t reasoning_bytes       = 0;
-
-    [[nodiscard]] friend constexpr bool operator==(PromptCacheMarker,
-                                                   PromptCacheMarker) noexcept = default;
-};
-
-struct ContextCacheHints {
-    std::optional<std::string> session_key;
-    std::vector<PromptCacheMarker> markers;
-    // Protocols with their own automatic/explicit write policy disable the Engine's structural
-    // candidates. Exact reads from already-published shared prefixes remain enabled.
-    bool allow_engine_automatic_shared_prefixes = true;
-    // Advance the named session lineage when session_key is present. This does not require an
-    // anonymous content-matched source to be retained.
-    bool update_session_index = true;
 };
 
 struct PromptInput {
     std::vector<ChatMessage> messages;
     PromptOptions options;
-    ContextCacheHints context_cache;
 };
 
 enum class RequestErrorKind : std::uint8_t {
-    ConflictingPromptOptions,
-    UnsupportedPromptContinuation,
-    UnsupportedOutputCombination,
-    InvalidToolConstraint,
-    InvalidToolOutput,
-    InvalidGrammar,
-    InvalidChoice,
-    InvalidRegex,
-    InvalidJsonSchema,
-    UnsupportedJsonSchema,
-    UnsatisfiableJsonSchema,
-    ConstraintDeadEnd,
     ContextLengthExceeded,
-    ThinkingBudgetCapacityInsufficient,
     MediaBudgetExceeded,
-    InvalidMedia,
     Overloaded,
     QueueTimeout,
     Cancelled,
     Unavailable,
 };
 
-enum class RequestErrorSource : std::uint8_t { OutputConstraint, Tools };
-
 class RequestError final : public std::invalid_argument {
 public:
-    RequestError(RequestErrorKind kind, std::string message, std::string pointer = {},
-                 RequestErrorSource source = RequestErrorSource::OutputConstraint)
-        : std::invalid_argument(std::move(message)), kind_(kind), pointer_(std::move(pointer)),
-          source_(source) {}
+    RequestError(RequestErrorKind kind, std::string message)
+        : std::invalid_argument(std::move(message)), kind_(kind) {}
 
     [[nodiscard]] RequestErrorKind kind() const noexcept { return kind_; }
 
-    [[nodiscard]] RequestErrorSource source() const noexcept { return source_; }
-
-    [[nodiscard]] const std::string& pointer() const noexcept { return pointer_; }
-
 private:
     RequestErrorKind kind_;
-    std::string pointer_;
-    RequestErrorSource source_;
 };
 
 struct PromptSummary {
-    bool starts_in_reasoning    = false;
-    bool thinking_enabled       = false;
     std::uint32_t prompt_tokens = 0;
     bool has_media              = false;
 };
@@ -627,6 +335,23 @@ struct PromptPreparationStats {
     std::size_t reused_patch_bytes       = 0;
 };
 
+struct MediaCacheSummary {
+    std::size_t capacity_bytes       = 0;
+    std::size_t live_capacity_bytes  = 0;
+    std::size_t retained_bytes       = 0;
+    std::size_t live_bytes           = 0;
+    std::size_t entries              = 0;
+    std::size_t inflight             = 0;
+    std::size_t queued_tasks         = 0;
+    std::size_t active_tasks         = 0;
+    std::uint32_t preprocess_threads = 0;
+    std::uint64_t hits               = 0;
+    std::uint64_t misses             = 0;
+    std::uint64_t singleflight_waits = 0;
+    std::uint64_t evictions          = 0;
+    std::uint64_t oversize_bypasses  = 0;
+};
+
 enum class FinishReason : std::uint8_t {
     None,
     OutputLimit,
@@ -641,119 +366,10 @@ struct OutputDelta {
     std::string text;
 };
 
-struct ToolCallStart {
-    std::uint32_t index = 0;
-    std::string name;
-};
-
-struct ToolArgumentsDelta {
-    std::uint32_t index = 0;
-    std::string text;
-    // A complete parameter value has been decoded. Protocols requesting buffered parameters can
-    // flush here without parsing or interpreting the model's private framing themselves.
-    bool parameter_complete = false;
-};
-
-struct ToolCallEnd {
-    std::uint32_t index   = 0;
-    ToolCallStatus status = ToolCallStatus::Complete;
-};
-
-using OutputEvent = std::variant<OutputDelta, ToolCallStart, ToolArgumentsDelta, ToolCallEnd>;
-
-// Exact prompt accounting selected at admission. Streaming consumers receive this once before any
-// OutputEvent, after the prefix choice and materialization reservation are committed and before
-// transfer/prefill execution.
-struct GenerationStart {
-    PromptSummary prompt;
-    std::uint32_t reused_prompt_tokens = 0;
-};
-
-// Cumulative prompt frontier published only after the corresponding Program work has completed.
-// The Engine owns the request-relative clock and accounting; protocol adapters choose names and
-// units for the wire representation.
-struct PromptProgress {
-    std::uint32_t total_prompt_tokens     = 0;
-    std::uint32_t reused_prompt_tokens    = 0;
-    std::uint32_t processed_prompt_tokens = 0;
-    std::uint64_t elapsed_ns              = 0;
-};
-
-// Cumulative timing snapshot at one stable output-commit boundary. Generated tokens count model
-// and Engine-injected tokens accepted into the sequence, independently of whether the Frontend has
-// enough visible bytes to publish an OutputEvent for that boundary.
-struct GenerationTimingObservation {
-    std::uint32_t generated_tokens      = 0;
-    std::uint64_t prompt_elapsed_ns     = 0;
-    std::uint64_t generation_elapsed_ns = 0;
-};
-
 class OutputSink {
 public:
-    virtual ~OutputSink()                                   = default;
-    virtual void start(GenerationStart start)               = 0;
-    virtual void progress(PromptProgress progress)          = 0;
-    virtual void timing(GenerationTimingObservation timing) = 0;
-    virtual void publish(OutputEvent event)                 = 0;
-};
-
-enum class OutputConsumerMode : std::uint8_t {
-    Aggregate,
-    Streaming,
-};
-
-enum class GenerationSchedulingTransition : std::uint8_t {
-    PauseStarted,
-    Paused,
-    RestoreStarted,
-    Restored,
-    ReplayComplete,
-    RecoveryComplete,
-    SnapshotRevoked,
-    Terminal,
-};
-
-// Sparse lifecycle observations captured by the Engine worker and delivered by wait() on the
-// consumer thread. Counter deltas between boundaries, less the request's own deltas, measure
-// other requests' completed work during recovery. Decode includes forced control tokens.
-struct GenerationSchedulingObservation {
-    GenerationSchedulingTransition transition = GenerationSchedulingTransition::PauseStarted;
-    GenerationRecoveryRoute route             = GenerationRecoveryRoute::None;
-    RequestPhase phase                        = RequestPhase::Waiting;
-    std::uint64_t engine_request_id           = 0;
-    std::uint64_t steady_ns                   = 0;
-    std::uint64_t elapsed_ns                  = 0;
-    std::uint64_t preemption_index            = 0;
-    std::uint64_t global_prefill_tokens       = 0;
-    std::uint64_t global_decode_tokens        = 0;
-    std::uint64_t global_replayed_tokens      = 0;
-    std::uint64_t request_prefill_tokens      = 0;
-    std::uint64_t request_decode_tokens       = 0;
-    std::uint64_t request_replayed_tokens     = 0;
-};
-
-using GenerationSchedulingObserver = std::function<void(const GenerationSchedulingObservation&)>;
-
-// Emitted once on the first accepted model/control token, delivered by wait() in either consumer
-// mode. Submission elapsed includes queueing and binding; preparation is reported separately.
-struct GenerationFirstTokenObservation {
-    double prepare_seconds              = 0.0;
-    double elapsed_since_submit_seconds = 0.0;
-    double queue_wait_seconds           = 0.0;
-};
-
-using GenerationFirstTokenObserver = std::function<void(const GenerationFirstTokenObservation&)>;
-
-// Observation affects only request publication. It never changes model execution, output
-// semantics, scheduling, or cache selection. Live output timings and prompt progress require a
-// Streaming consumer. Request wall/execution statistics are always collected.
-struct GenerationObservationOptions {
-    bool constraint_timings = false;
-    bool live_timings       = false;
-    bool prompt_progress    = false;
-    // Optional for either consumer mode. No scheduling events are retained when unset.
-    GenerationSchedulingObserver scheduling;
-    GenerationFirstTokenObserver first_token;
+    virtual ~OutputSink()                   = default;
+    virtual void publish(OutputDelta delta) = 0;
 };
 
 class CancellationView {
@@ -774,26 +390,31 @@ struct PreparationControl {
     CancellationView cancellation;
 };
 
-struct RequestStats {
-    // Unique within this Engine instance; diagnostic correlation only.
-    std::uint64_t engine_request_id    = 0;
-    std::uint32_t reused_prompt_tokens = 0;
-    // Completed initial prefill, excluding cached tokens and separately counted replay work.
-    std::uint32_t computed_prefill_tokens = 0;
-    PrefixReusePath prefix_reuse_path     = PrefixReusePath::Root;
-    GenerationTimings timings;
-    RequestExecutionStatistics executions;
-    // Entry B-1 records this request's full step exposure at actual decode batch B.
-    // Summing a complete cohort duplicates each such step B times.
-    std::vector<ExecutionExposure> decode_by_batch;
-    GpuIntervalCounters max_rank_gpu{};
-    GenerationEngineTiming engine_timing;
-    GenerationSchedulingStats scheduling;
-    GenerationAdmissionStats admission;
-    std::optional<GenerationFirstOutputTiming> first_output_timing;
-    SpeculativeStats speculative;
-    ThinkingBudgetStats thinking;
-    std::optional<ConstraintObservation> constraint;
+struct GenerationTimings {
+    double prepare_seconds     = 0.0;
+    double first_token_seconds = 0.0;
+    double vision_seconds      = 0.0;
+    double prefill_seconds     = 0.0;
+    double decode_seconds      = 0.0;
+    double total_seconds       = 0.0;
+};
+
+struct SpeculativeStats {
+    SpeculativeBackend backend    = SpeculativeBackend::None;
+    bool enabled                  = false;
+    std::uint32_t draft_window    = 0;
+    std::uint64_t rounds          = 0;
+    std::uint64_t drafted_tokens  = 0;
+    std::uint64_t accepted_tokens = 0;
+    std::uint64_t fallback_steps  = 0;
+    std::vector<std::uint64_t> accepted_per_position;
+};
+
+enum class PrefixReusePath : std::uint8_t {
+    FullReset,
+    AppendAtFrontier,
+    RestoreTurnCheckpoint,
+    RestoreResponseCheckpoint,
 };
 
 struct GenerationResult {
@@ -801,12 +422,313 @@ struct GenerationResult {
     std::vector<TokenId> generated_token_ids;
     std::string content;
     std::string reasoning;
-    std::vector<GeneratedToolCall> tool_calls;
-    ToolCallParseDiagnostics tool_call_parse;
-    std::uint32_t reasoning_tokens = 0;
-    FinishReason finish_reason     = FinishReason::None;
-    std::optional<std::string> matched_stop_string;
-    RequestStats stats;
+    std::uint32_t reasoning_tokens     = 0;
+    FinishReason finish_reason         = FinishReason::None;
+    std::uint32_t reused_prompt_tokens = 0;
+    PrefixReusePath prefix_reuse_path  = PrefixReusePath::FullReset;
+    GenerationTimings timings;
+    SpeculativeStats speculative;
+};
+
+// Finite constrained-decision contract.
+
+enum class DecisionFieldType : std::uint8_t {
+    Boolean,
+    Enum,
+};
+
+// Convenience product-facing finite-choice input.
+//
+// Boolean fields use the canonical semantic/model-facing values "false" and
+// "true" and therefore do not require caller-provided choices.
+//
+// Enum values are both caller-visible semantic values and model-facing
+// candidate text. The Engine tokenizes each complete suffix + candidate path
+// and may lower the field to either a depth-1 choice or a multi-token trie.
+// Use StructuredDecisionSchema + DecisionModelPresentation when semantic values
+// and model-facing candidate text must differ or dependencies are required.
+struct DecisionFieldInput {
+    std::string name;
+    DecisionFieldType type = DecisionFieldType::Enum;
+    std::string suffix;
+    std::vector<std::string> values;
+};
+
+// Model-agnostic semantic execution values.
+//
+// Semantic meaning is intentionally independent from model-facing text,
+// tokenization and output serialization.
+enum class SemanticValueKind : std::uint8_t {
+    Boolean,
+    Integer,
+    Number,
+    String,
+};
+
+class SemanticValue final {
+public:
+    [[nodiscard]] static SemanticValue boolean(bool value) noexcept;
+    [[nodiscard]] static SemanticValue integer(std::int64_t value) noexcept;
+    [[nodiscard]] static SemanticValue number(double value);
+    [[nodiscard]] static SemanticValue string(std::string value);
+
+    [[nodiscard]] SemanticValueKind kind() const noexcept;
+
+    [[nodiscard]] bool boolean_value() const;
+    [[nodiscard]] std::int64_t integer_value() const;
+    [[nodiscard]] double number_value() const;
+    [[nodiscard]] const std::string& string_value() const;
+
+    friend bool operator==(const SemanticValue& lhs,
+                           const SemanticValue& rhs) noexcept;
+
+private:
+    using Storage =
+        std::variant<bool, std::int64_t, double, std::string>;
+
+    explicit SemanticValue(Storage value);
+
+    Storage value_;
+};
+
+struct SemanticNodeId {
+    std::uint32_t value = 0;
+
+    [[nodiscard]] constexpr bool valid() const noexcept {
+        return value != 0;
+    }
+
+    friend constexpr bool operator==(SemanticNodeId,
+                                     SemanticNodeId) noexcept = default;
+};
+
+// Semantic finite domain. Backend limits such as K <= 16, executable-prefix
+// requirements, and target-runtime constraints deliberately do not belong to
+// this type.
+struct FiniteChoice {
+    std::string label;
+    std::vector<SemanticValue> choices;
+};
+
+// Model-facing representation of one finite semantic node. These strings are
+// presentation metadata rather than semantic values or output serialization.
+struct FiniteChoicePresentation {
+    std::string continuation_prefix;
+    std::vector<std::string> candidate_texts;
+};
+
+// Model-facing realization of one semantic dependency edge.
+//
+// This is presentation metadata rather than semantic meaning and contains
+// no tokenizer/backend state.
+struct DependencyConditioningPresentation {
+    std::vector<std::string> selected_choice_texts;
+};
+
+// Opaque semantic graph. The current compiled backend supports independent
+// FiniteChoice nodes plus one-root direct fan-out dependencies. The semantic
+// graph itself validates acyclic dependency edges independently of those
+// backend topology limits.
+class StructuredDecisionSchema {
+public:
+    StructuredDecisionSchema();
+    ~StructuredDecisionSchema();
+
+    StructuredDecisionSchema(const StructuredDecisionSchema&);
+    StructuredDecisionSchema&
+    operator=(const StructuredDecisionSchema&);
+
+    StructuredDecisionSchema(StructuredDecisionSchema&&) noexcept;
+    StructuredDecisionSchema&
+    operator=(StructuredDecisionSchema&&) noexcept;
+
+    [[nodiscard]] SemanticNodeId
+    add_finite_choice(FiniteChoice choice);
+
+    void add_dependency(
+        SemanticNodeId parent,
+        SemanticNodeId child);
+
+    [[nodiscard]] bool empty() const noexcept;
+    [[nodiscard]] std::size_t node_count() const noexcept;
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+
+    friend class Engine;
+};
+
+// Model presentation is kept separate from the semantic graph so one semantic
+// contract can later be compiled for different model/chat-template surfaces.
+class DecisionModelPresentation {
+public:
+    DecisionModelPresentation();
+    ~DecisionModelPresentation();
+
+    DecisionModelPresentation(const DecisionModelPresentation&);
+    DecisionModelPresentation&
+    operator=(const DecisionModelPresentation&);
+
+    DecisionModelPresentation(DecisionModelPresentation&&) noexcept;
+    DecisionModelPresentation&
+    operator=(DecisionModelPresentation&&) noexcept;
+
+    void set_finite_choice(
+        SemanticNodeId node,
+        FiniteChoicePresentation presentation);
+
+    void set_dependency_conditioning(
+        SemanticNodeId parent,
+        SemanticNodeId child,
+        DependencyConditioningPresentation presentation);
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+
+    friend class Engine;
+};
+
+// Low-level/already-tokenized depth-1 finite-choice form consumed by the
+// executor. This remains public for parity tests, diagnostics, and callers that
+// already own token IDs; multi-token trie lowering is private to compiled
+// semantic plans.
+//
+// candidate_values is optional for raw-token callers. When populated it maps
+// winner_index back to a caller-visible value.
+struct DecisionFieldSpec {
+    std::string name;
+    std::vector<TokenId> suffix_tokens;
+    std::vector<TokenId> candidate_tokens;
+
+    DecisionFieldType type = DecisionFieldType::Enum;
+    std::vector<std::string> candidate_values;
+};
+
+struct DecisionFieldResult {
+    std::string name;
+
+    DecisionFieldType type = DecisionFieldType::Enum;
+    std::vector<std::string> candidate_values;
+    std::string selected_value;
+
+    // Depth-1 candidate token IDs. Empty for a multi-token trie result.
+    std::vector<TokenId> candidate_tokens;
+    // Complete model-facing continuation path for each semantic candidate when
+    // the compiled backend uses a multi-token finite-choice trie. Empty for a
+    // depth-1 result.
+    std::vector<std::vector<TokenId>> candidate_token_paths;
+    // Constrained semantic routing distribution Q. These values are not
+    // original-LM full candidate-string likelihood and are not calibrated
+    // probabilities of correctness or external outcomes.
+    std::vector<float> routing_probabilities;
+    std::int32_t winner_index = -1;
+    // Authoritative only for depth-1 results. Multi-token trie results use -1
+    // because no singular token identifies the selected semantic candidate.
+    TokenId winner_token      = -1;
+
+    std::uint32_t frontier      = 0;
+    // Logical deterministic extension required by the field. For a D1 trie
+    // this is the maximum full ambiguity-probe suffix length.
+    std::uint32_t suffix_tokens = 0;
+    // Actual deterministic traversal attributed to this field. It may be
+    // smaller than suffix_tokens when a sibling wave shares a prefix, or
+    // larger for a D1 trie because it sums independently replayed ambiguity
+    // probe suffixes.
+    std::uint32_t executed_suffix_tokens = 0;
+
+    double capture_seconds = 0.0;
+    double suffix_seconds  = 0.0;
+    double score_seconds   = 0.0;
+    double restore_seconds = 0.0;
+};
+
+struct DecisionCapacitySummary {
+    // Whether the Engine is configured with a backend that can execute the
+    // constrained-decision API.
+    bool executable = false;
+
+    // Temporary device workspace available to one decision scorer.
+    std::size_t scorer_workspace_capacity_bytes = 0;
+
+    // Largest candidate-token domain which fits the scorer workspace and
+    // int32 tensor representation. Legal distinct model token IDs may impose
+    // a smaller semantic limit.
+    std::size_t scorer_workspace_max_candidates = 0;
+};
+
+struct DecisionResult {
+    PromptSummary prompt;
+    std::vector<DecisionFieldResult> fields;
+
+    std::uint32_t reused_prompt_tokens = 0;
+    PrefixReusePath prefix_reuse_path  = PrefixReusePath::FullReset;
+
+    double prepare_seconds = 0.0;
+    double total_seconds   = 0.0;
+};
+
+struct ArenaMemorySummary {
+    std::size_t capacity_bytes  = 0;
+    std::size_t used_bytes      = 0;
+    std::size_t peak_used_bytes = 0;
+};
+
+struct MemorySummary {
+    int device                                = 0;
+    std::uint32_t max_context                 = 0;
+    KvCapacityMode kv_capacity_mode           = KvCapacityMode::Explicit;
+    std::uint32_t kv_capacity                 = 0; // Resolved page-aligned Main KV capacity.
+    std::uint32_t kv_capacity_page_groups     = 0;
+    std::uint32_t kv_capacity_max_page_groups = 0;
+    KvCacheStorage kv_cache                   = KvCacheStorage::BFloat16;
+    ArenaMemorySummary weights;
+    ArenaMemorySummary sequence;
+    ArenaMemorySummary workspace;
+    ArenaMemorySummary request_transient;
+    std::size_t minimum_runtime_reservation_bytes = 0;
+    std::size_t kv_capacity_increment_bytes       = 0;
+    std::size_t runtime_reservation_bytes         = 0;
+    std::size_t available_after_weights_bytes     = 0;
+    std::size_t available_after_startup_bytes     = 0;
+    std::size_t kv_capacity_headroom_bytes        = 0;
+    std::size_t planned_slack_bytes               = 0;
+    std::size_t workspace_logical_peak_bytes      = 0;
+    std::size_t cuda_graph_allowance_bytes        = 0;
+    std::size_t cuda_graph_observed_bytes         = 0;
+    std::size_t kv_payload_bytes                  = 0;
+};
+
+// Monotonic execution counters plus one boundary-consistent scheduler snapshot. Consumers derive
+// interval throughput by subtracting two snapshots and dividing by their own monotonic wall time.
+struct RuntimeStats {
+    // Actual prompt tokens evaluated by prefill; resident prefix hits are excluded.
+    std::uint64_t computed_prefill_tokens = 0;
+    // Tokens committed by decode rounds; the first token emitted by prefill is excluded.
+    std::uint64_t committed_decode_tokens = 0;
+    // Decode batch executions and the sum of their batch sizes.
+    std::uint64_t decode_rounds         = 0;
+    std::uint64_t decode_row_rounds     = 0;
+    std::uint32_t running_requests      = 0;
+    std::uint32_t prefilling_requests   = 0;
+    std::uint32_t decode_ready_requests = 0;
+    std::uint32_t waiting_requests      = 0;
+};
+
+struct LoadSummary {
+    std::string target;
+    std::string model_id;
+    std::string weights_id;
+    double load_seconds                = 0.0;
+    double upload_seconds              = 0.0;
+    std::uint64_t artifact_bytes_read  = 0;
+    std::uint64_t host_to_device_bytes = 0;
+    std::uint64_t peak_staging_bytes   = 0;
+    std::size_t tensor_count           = 0;
+    std::size_t resource_count         = 0;
+    // Host-resident token-embedding weight bytes (nonzero only under --embedding-host).
+    std::uint64_t embed_host_weight_bytes = 0;
 };
 
 } // namespace ninfer

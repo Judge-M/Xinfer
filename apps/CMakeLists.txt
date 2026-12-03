@@ -1,31 +1,21 @@
-add_executable(ninfer cli/main.cpp)
-ninfer_internal_includes(ninfer)
+add_executable(ninfer
+  cli/main.cpp
+  cli/options.cpp)
+target_include_directories(ninfer PRIVATE
+  ${PROJECT_SOURCE_DIR}/include
+  ${PROJECT_SOURCE_DIR}/src
+  ${PROJECT_SOURCE_DIR}/third_party)
 target_link_libraries(ninfer PRIVATE
   ninfer_engine
-  ninfer_product_config
-  ninfer_product_logging
+  ninfer_product_load_progress
   ninfer_product_prompt_input)
-
-if(NINFER_ENABLE_DISTRIBUTED)
-  add_executable(ninfer-worker worker/main.cpp)
-  ninfer_internal_includes(ninfer-worker)
-  target_link_libraries(ninfer-worker PRIVATE ninfer_engine ninfer_runtime_distributed)
-endif()
+ninfer_stage_runtime_dlls(ninfer)
 
 add_executable(ninfer-serve serve/main.cpp)
-ninfer_internal_includes(ninfer-serve)
-target_link_libraries(ninfer-serve PRIVATE ninfer_serve ninfer_product_logging)
-
-add_executable(ninfer-perplexity
-  perplexity/main.cpp
-  perplexity/options.cpp
-  perplexity/report.cpp
-  perplexity/corpus.cpp
-  perplexity/evaluation.cpp)
-ninfer_internal_includes(ninfer-perplexity)
-target_link_libraries(ninfer-perplexity PRIVATE
-  ninfer_engine ninfer_product_config ninfer_product_logging ninfer::json)
-
-ninfer_stage_runtime_dlls(ninfer)
+target_include_directories(ninfer-serve PRIVATE
+  ${PROJECT_SOURCE_DIR}/include
+  ${PROJECT_SOURCE_DIR}/src
+  ${PROJECT_SOURCE_DIR}/third_party
+  ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
+target_link_libraries(ninfer-serve PRIVATE ninfer_serve ninfer_product_load_progress)
 ninfer_stage_runtime_dlls(ninfer-serve)
-ninfer_stage_runtime_dlls(ninfer-perplexity)

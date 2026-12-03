@@ -22,10 +22,8 @@ std::size_t dtype_size(DType dtype) {
         return 2;
     case DType::FP8_E4M3FN:
         return 1;
-    case DType::U32:
-        return 4;
-    case DType::U64:
-        return 8;
+    case DType::Q2KV:
+        return 1;
     }
     throw std::invalid_argument("invalid DType");
 }

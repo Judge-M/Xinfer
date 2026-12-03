@@ -8,7 +8,7 @@
     "content": [
       {
         "type": "image",
-        "image": "../media/natural_scene.png"
+        "image": "examples/cli/media/natural_scene.png"
       },
       {
         "type": "text",
@@ -25,7 +25,7 @@
     "content": [
       {
         "type": "video",
-        "video": "../media/temporal_events.mp4"
+        "video": "examples/cli/media/temporal_events.mp4"
       },
       {
         "type": "text",

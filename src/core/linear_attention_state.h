@@ -1,70 +1,76 @@
 #pragma once
 
-#include "core/state_image.h"
-#include "ninfer/linear_state_format.h"
+#include "core/layout.h"
+#include "core/tensor.h"
+
+#include <cuda_runtime_api.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
 
 namespace ninfer {
 
-[[nodiscard]] constexpr DType to_dtype(LinearStateDType dtype) {
-    switch (dtype) {
-    case LinearStateDType::Float32:
-        return DType::FP32;
-    case LinearStateDType::BFloat16:
-        return DType::BF16;
-    }
-    throw std::invalid_argument("unknown linear-state dtype");
-}
-
-struct LinearAttentionStateSpec {
+struct LinearAttentionStatePoolSpec {
     std::uint32_t layers        = 0;
     std::int32_t conv_channels  = 0;
     std::int32_t conv_width     = 0;
     std::int32_t value_heads    = 0;
     std::int32_t value_head_dim = 0;
     std::int32_t key_head_dim   = 0;
+    std::int32_t slot_count     = 1;
     DType conv_dtype            = DType::BF16;
-    DType recurrent_dtype       = DType::FP32;
 };
 
-struct LinearAttentionStateLayout {
-    LinearAttentionStateSpec spec;
-    StateField conv;
-    StateField recurrent;
+struct LinearAttentionStatePoolLayout {
+    LinearAttentionStatePoolSpec spec;
+    std::vector<LayoutRegion> conv;
+    std::vector<LayoutRegion> recurrent;
 };
 
 struct LinearAttentionStateAllLayersView {
-    StateFieldView conv;
-    StateFieldView recurrent;
-    LinearAttentionStateSpec spec;
+    Tensor conv_layer0;
+    Tensor recurrent_layer0;
+    std::int64_t conv_layer_stride_bytes      = 0;
+    std::int64_t recurrent_layer_stride_bytes = 0;
+    LinearAttentionStatePoolSpec spec;
 };
 
-struct LinearAttentionStateLayerView {
-    StateFieldView conv;
-    StateFieldView recurrent;
-};
+[[nodiscard]] LinearAttentionStatePoolLayout
+plan_linear_attention_state_pool(LayoutBuilder& builder, const LinearAttentionStatePoolSpec& spec);
 
-[[nodiscard]] LinearAttentionStateLayout
-plan_linear_attention_state(StateImageBuilder& builder, const LinearAttentionStateSpec& spec);
+/**
+ * Fixed-capacity physical storage for model-level Linear Attention state images.
+ *
+ * One logical slot selects the same frontier across every layer's convolution and recurrent
+ * component. The pool owns no slot roles, validity, request metadata, allocation policy, or CUDA
+ * stream. Construction binds caller-owned backing without mutating it.
+ */
+struct LinearAttentionStatePool {
+    std::vector<Tensor> conv;
+    std::vector<Tensor> recurrent;
+    LinearAttentionStatePoolSpec spec;
 
-class LinearAttentionStateView {
-public:
-    LinearAttentionStateView(const StateImageStorage& storage,
-                             const LinearAttentionStateLayout& layout);
+    LinearAttentionStatePool() = default;
+    LinearAttentionStatePool(DeviceSpan backing, const LinearAttentionStatePoolLayout& layout);
 
-    [[nodiscard]] const LinearAttentionStateSpec& spec() const noexcept { return view_.spec; }
+    [[nodiscard]] std::uint32_t layer_count() const noexcept;
+    [[nodiscard]] std::int32_t slot_count() const noexcept;
+    [[nodiscard]] std::int64_t conv_slot_stride_elements() const noexcept;
+    [[nodiscard]] std::int64_t recurrent_slot_stride_elements() const noexcept;
+    [[nodiscard]] LinearAttentionStateAllLayersView all_layers_view() const;
+    [[nodiscard]] Tensor conv_slot(std::uint32_t layer, std::int32_t slot) const;
+    [[nodiscard]] Tensor recurrent_slot(std::uint32_t layer, std::int32_t slot) const;
 
-    [[nodiscard]] std::uint32_t layer_count() const noexcept { return view_.spec.layers; }
+    [[nodiscard]] std::size_t slot_bytes() const;
 
-    [[nodiscard]] LinearAttentionStateLayerView layer_view(std::uint32_t layer,
-                                                           const Tensor& byte_offsets) const;
-    [[nodiscard]] LinearAttentionStateAllLayersView
-    all_layers_view(const Tensor& byte_offsets = {}) const;
+    void copy_slot_to_host(std::int32_t src, void* host,
+                           cudaStream_t stream = nullptr) const;
+    void copy_slot_from_host(const void* host, std::int32_t dst,
+                             cudaStream_t stream = nullptr);
 
-    [[nodiscard]] Tensor conv_tensor(std::uint32_t layer, std::int64_t byte_offset) const;
-    [[nodiscard]] Tensor recurrent_tensor(std::uint32_t layer, std::int64_t byte_offset) const;
-
-private:
-    LinearAttentionStateAllLayersView view_;
+    void copy_slot(std::int32_t src, std::int32_t dst, cudaStream_t stream = nullptr);
+    void zero_slot(std::int32_t slot, cudaStream_t stream = nullptr);
 };
 
 } // namespace ninfer

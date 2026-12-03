@@ -1,382 +1,128 @@
-# NInfer (Windows RTX 5080 + DirectStorage 1.4.0)
+# ninfer-windows-ds14
 
-> Native C++/CUDA inference for **Windows RTX 5080 (`sm_120a`)**, RTX 5090, and DGX Spark, with **Microsoft DirectStorage 1.4.0** GPU Zstd weight streaming and persistent L3 NVMe Disk KV caching.
+Windows x64 + DirectStorage 1.4.0 fork of **NInfer** targeted at the **NVIDIA RTX 5080 (16 GB, Blackwell / CUDA 13.5)**, supporting the 16 GB `groupwise-int-5080` profiles for both **Qwen3.6-27B** and **Qwen3.8-27B**.
 
-This fork adapts upstream [Neroued/ninfer](https://github.com/Neroued/ninfer) to native Windows x64 (`MSVC` + `CUDA 13.5` `sm_120a`) for the **NVIDIA GeForce RTX 5080 (16 GiB VRAM)** and adds end-to-end **DirectStorage 1.4.0 (`DSTORAGE_SDK_VERSION == 400`)** NVMe-to-VRAM streaming and GPU Zstd decompression.
+> [!NOTE]
+> Benchmarks and performance numbers are intentionally omitted from this README because upstream results are not from this fork. For upstream benchmarks, evaluations, and full model-family documentation, see the original repository: **[Neroued/ninfer](https://github.com/Neroued/ninfer)**.
 
-NInfer runs text and image/video generation through a local CLI or OpenAI- and
-Anthropic-compatible HTTP APIs. It supports single-device execution (including quantized KV and CPU expert offload on 16 GiB RTX 5080 / 32 GiB RTX 5090) and model-parallel execution
-across two DGX Sparks, with CUDA Graph decode, speculative decoding, and shared-prefix caching.
-One Engine serves one model with a configurable resident-request capacity. Startup checks the
-resources required by that capacity; decode batches use the requests currently ready to run.
+## What this fork adds
 
-## DirectStorage 1.4.0 Highlights (Windows / RTX 5080)
+- **Windows x64 + MSVC + CUDA 13.5 (`sm_120a`) port**: CMake presets (`rtx5080-win-release`, `rtx5080-win-dev`), helper scripts (`scripts/win-configure.cmd`, `scripts/win-build.cmd`), Win32 `MappedFile` with shareable handles (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`), and vcpkg dependencies (`ffmpeg`, `curl`, `utf8proc`, `zstd`).
+- **DirectStorage 1.4.0 integration** (`third_party/directstorage-1.4.0/`):
+  - NVMe-to-GPU weight streaming into CUDA device arenas with automatic WDDM budget handling on Windows.
+  - Optional GPU-decompressed Zstd weight caching (`--weight-zstd-cache` / `NINFER_WEIGHT_ZSTD_CACHE`).
+  - Persistent L3 NVMe DirectStorage KV + GDN linear-attention state checkpointing across requests and process restarts (`--disk-kv-path`, `--disk-kv-capacity`, `--disk-kv-directstorage`, `--disk-kv-zstd`).
+- **RTX 5080 16 GB support for both Qwen 27B generations**:
+  - **Qwen3.8-27B** (`model-id: qwen3.8-27b`, `weights-id: groupwise-int-5080`) with mixed Q3/Q4/Q5 groupwise quantization, HostMapped embeddings (`--embedding-host`), Q4 group64 KV cache (`--kv-dtype q4`), Vision, MTP, and DFlash2 support.
+  - **Qwen3.6-27B** (`model-id: qwen3.6-27b`, `weights-id: groupwise-int-5080`) using a matching 16 GB mixed Q3/Q4/Q5 groupwise profile in both the C++ runtime and Python converter (`--profile groupwise-int-5080`), alongside the upstream `groupwise-int` profile.
 
-- **NVMe-to-VRAM Zstd Weight Streaming (`--weight-zstd-cache`, `NINFER_WEIGHT_ZSTD_CACHE`)**: Builds 16 MiB Zstd-compressed chunks (`.ds14zst`) on first model load using DirectStorage 1.4.0's Zstd codec and streams them directly into CUDA VRAM via `DirectStorage14Engine` + a persistent 64 MiB D3D12-CUDA interop staging buffer and external semaphore sync.
-- **Persistent L3 NVMe Disk KV & State Cache (`--disk-kv-path`)**: Extends `qwen3_5` prefix/checkpoint persistence to NVMe SSD (`DiskKVStore`, `DiskKVBridge`, and `.dckpt` checkpoint manifests) so 16 GiB RTX 5080 deployments retain long-context prefixes across RAM eviction and process restarts, restoring Zstd-compressed KV pages and linear/SSM state snapshots directly to GPU VRAM via DirectStorage 1.4.0.
-- **Windows Host Async I/O (`DirectReadQueue`)**: Replaces Linux `io_uring` with `IDStorageQueue4` via `IDStorageFactory1::CreateQueue1` (`DSTORAGE_CONFIGURATION2`).
-- **MSVC + Blackwell `sm_120a` TMA Support**: Stages over-aligned `CUtensorMap` descriptors in device memory (`NINFER_TMA_STAGED_DESCRIPTORS=1`) so upstream `rtx5090` (`sm_120a`) Blackwell kernels compile cleanly with MSVC 19.44 + CUDA 13.5 for RTX 5080.
+## Prerequisites (Windows x64)
 
-## Supported models and deployments
+- NVIDIA RTX 5080 (16 GB, Blackwell / `sm_120a`) with an up-to-date NVIDIA Game Ready / Studio driver
+- **CUDA Toolkit 13.5**
+- **Visual Studio 2022** (or Build Tools 2022) with Desktop development with C++
+- **CMake 3.28+**, **Ninja**, and **vcpkg** (with `VCPKG_ROOT` configured or manifest mode enabled)
+- DirectStorage 1.4.0 SDK binaries (bundled under `third_party/directstorage-1.4.0/`)
 
-| Model | Architecture | Deployment | Speculative backends |
-|---|---|---|---|
-| Qwen3.6-27B / Qwen3.8-27B | Qwen3.5 Dense | RTX 5080 (16 GiB, quantized weights/KV) / RTX 5090 | MTP; DFlash2 for Qwen3.8-27B with companion weights |
-| Qwen3.6-35B-A3B | Qwen3.5 MoE | RTX 5080 / RTX 5090, resident or CPU expert offload | MTP or DFlash with companion weights |
-| Qwen3.8-Flash-Next | Qwen4Exp | RTX 5080 / RTX 5090 with CPU expert offload; one or two Sparks | MTP |
-| GLM-5.3-Flash | GLM5Next | Two Sparks | MTP or DFlash2 with companion weights |
-| Inkling-2-Mini | Inkling2 | RTX 5080 / RTX 5090 | DSpark |
+## Building on Windows
 
-> Note: On 16 GiB **RTX 5080**, choose artifacts and `--kv-dtype` (`fp8`, `nvfp4`, or `k8v4`) / `--max-context` budgets that fit within 16 GiB VRAM (plus `--disk-kv-path` for persistent L3 prefix reuse). Both RTX 5080 and RTX 5090 target Blackwell `sm_120a` (`NINFER_TARGET=rtx5090`).
+Configure and build using the included scripts or CMake presets:
 
-All rows support text, Vision (image-only on Inkling-2-Mini), tools, constrained output, and offline perplexity scoring.
-Vision and speculative decoding require the corresponding components in the artifact and must be
-enabled at startup. Scoring loads Text only. CPU expert offload applies to the RTX 5090 target;
-Spark execution keeps selected weights on the GPU. Flash Next offload also needs substantial system
-RAM for expert weights; see the [CLI guide](docs/cli.md#cpu-expert-offload).
+```cmd
+scripts\win-configure.cmd
+scripts\win-build.cmd --target ninfer ninfer-serve ninfer_ds14_test ninfer_device_test
+```
 
-Dual-Spark Flash Next uses TP2, optionally with EP2. GLM uses TP2 plus attention DP2, optionally
-with EP2. The [deployment guide](docs/startup-configuration.md#distributed-deployment) explains
-these settings and worker startup. [Example configurations](examples/configs/) cover the common
-deployments, including Vision, FP8 KV, speculative decoding, and the optimized draft head.
+Or directly via CMake presets (`rtx5080-win-release` or `rtx5080-win-dev`):
 
-## Build
-
-### Windows (RTX 5080 / Blackwell `sm_120a` + DirectStorage 1.4.0)
-
-Prerequisites on Windows x64:
-- Visual Studio 2022 Build Tools (MSVC C++20) + Windows 11 SDK
-- CUDA Toolkit 13.x (`sm_120a`), CMake 3.28+, Ninja
-- vcpkg packages (`x64-windows` manifest in `vcpkg.json`: `curl`, `libjpeg-turbo`, `ffmpeg[zlib]`, `zlib`, `pkgconf`)
-- DirectStorage 1.4.0 SDK (vendored under `third_party/directstorage-1.4.0/`)
-
-```powershell
-git clone https://github.com/Judge-M/ninfer-windows-ds14.git
-cd ninfer-windows-ds14
-vcpkg install --triplet x64-windows
-
-# From an x64 Native Tools (vcvars64) prompt:
+```cmd
 cmake --preset rtx5080-win-dev
-cmake --build build/rtx5080-win-dev --target ninfer ninfer-serve ninfer-perplexity ninfer_ds14_test
-
-# Verify DirectStorage 1.4.0 GPU Zstd weight cache + L3 Disk KV on your GPU:
-.\build\rtx5080-win-dev\bin\ninfer_ds14_test.exe
+cmake --build --preset rtx5080-win-dev --target ninfer ninfer-serve ninfer_ds14_test
 ```
 
-Product binaries are output to `build\rtx5080-win-dev\bin\` (`ninfer.exe`, `ninfer-serve.exe`, `ninfer-perplexity.exe`) with `dstorage.dll`, `dstoragecore.dll`, and vcpkg runtime DLLs automatically staged next to the executables. Use `rtx5080-win-release` to build without test targets.
+Built applications (`ninfer.exe`, `ninfer-serve.exe`) and staged runtime DLLs (`dstorage.dll`, `dstoragecore.dll`, etc.) are placed under `build\rtx5080-win-dev\apps\` (or `build\rtx5080-win-release\apps\`), and test binaries under `build\rtx5080-win-dev\tests\`.
 
-### Linux (RTX 5090 and DGX Spark)
+Verify DirectStorage 1.4.0 and CUDA device tests:
 
-Build natively on Linux: x86-64 / `sm_120a` for RTX 5090, AArch64 / `sm_121a` for DGX Spark.
-Dependencies are a CUDA toolkit supporting the target, CMake 3.28+, a C++20 host compiler,
-Ninja, `pkg-config`, libjpeg development headers, FFmpeg development libraries
-(`libavformat`, `libavcodec`, `libavutil`, `libswscale`), `hwloc >= 2.5`, `liburing >= 2.5`,
-and `libcurl >= 7.85`. CUDA 13.4 is the development toolkit; CMake checks the requested architecture.
-
-```bash
-git clone https://github.com/Neroued/ninfer.git
-cd ninfer
-cmake --preset rtx5090-release
-cmake --build build/rtx5090-release -j
+```cmd
+build\rtx5080-win-dev\tests\ninfer_ds14_test.exe
+build\rtx5080-win-dev\tests\ninfer_device_test.exe
 ```
 
-For a single Spark, use `dgx-spark-release` and `build/dgx-spark-release`.
-For two Sparks, install NCCL and libibverbs development headers and libraries
-(`libibverbs-dev` on Debian/Ubuntu), then build on **both nodes**:
+## Supported RTX 5080 27B Artifacts
 
-```bash
-cmake --preset dgx-spark-release -DNINFER_ENABLE_DISTRIBUTED=ON
-cmake --build build/dgx-spark-release -j
+Both Qwen3.6-27B and Qwen3.8-27B use the `groupwise-int-5080` mixed Q3/Q4/Q5 groupwise weight layout designed for 16 GB GPUs.
+
+### Converting Qwen3.6-27B for RTX 5080
+
+```cmd
+python -m tools.convert.qwen3_6_27b.convert ^
+  --model C:\path\to\Qwen3.6-27B ^
+  --out C:\path\to\qwen3_6_27b_5080.ninfer ^
+  --profile groupwise-int-5080
 ```
 
-Communication is selected during preparation. Two-rank Spark groups prefer the Native RDMA
-backend; NCCL remains available for other supported routes. See the
-[deployment guide](docs/startup-configuration.md#distributed-deployment) for network selection.
+(`--profile groupwise-int-5080` is the default; pass `--profile groupwise-int` to build the larger standard groupwise profile.)
 
-Product binaries are `apps/ninfer`, `apps/ninfer-serve`, `apps/ninfer-perplexity`, and, with
-distributed execution enabled, `apps/ninfer-worker`. Run them from the build tree; keep its `lib/`
-directory alongside `apps/` when moving outputs. There is no installed C++ SDK.
+### Converting Qwen3.8-27B for RTX 5080
 
-Product presets omit tests and benchmarks. The `rtx5090-dev` / `dgx-spark-dev` presets enable
-both; the corresponding `-ops` presets build only the lower-level libraries and their checks.
-See [build organization](docs/maintainer/build-system.md) for development options.
-
-## Get weights
-
-The Engine reads v3 `.ninfer` artifacts containing weights, configuration, tokenizer, chat template,
-and component resources. These official downloads are available:
-
-| Model | Weights | Artifact | Download and model card |
-|---|---|---|---|
-| Qwen3.6-27B | `groupwise-int` | `qwen3_6_27b.ninfer` | [Qwen3.6-27B](https://huggingface.co/neroued/Qwen3.6-27B-NInfer) |
-| Qwen3.6-27B | `nvfp4` | `qwen3_6_27b_nvfp4.ninfer` | [Qwen3.6-27B NVFP4](https://huggingface.co/neroued/Qwen3.6-27B-nvfp4-NInfer) |
-| Qwen3.8-27B | `groupwise-int` | `qwen3_8_27b.ninfer` | [Qwen3.8-27B](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) |
-| Qwen3.8-27B | `nvfp4` | `qwen3_8_27b_nvfp4.ninfer` | [Qwen3.8-27B NVFP4](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer) |
-| Qwen3.6-35B-A3B | `groupwise-int` | `qwen3_6_35b_a3b.ninfer` | [Qwen3.6-35B-A3B](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) |
-| Qwen3.8-Flash-Next | Mixed NVFP4/Q8/NF4 | `qwen3_8_flash_next.ninfer` + 3 parts | [Qwen3.8-Flash-Next](https://huggingface.co/neroued/Qwen3.8-Flash-Next-NInfer) |
-| GLM-5.3-Flash | Mixed NVFP4/Q8 | `glm5_3_flash.ninfer` + 5 parts | [GLM-5.3-Flash](https://huggingface.co/neroued/GLM-5.3-Flash-NInfer) |
-| Inkling-2-Mini | Native NVFP4_MUL/MXFP8 | `inkling2_mini.ninfer` | [Inkling-2-Mini](https://huggingface.co/neroued/Inkling-2-Mini-NInfer) |
-
-```bash
-hf download neroued/Qwen3.8-27B-nvfp4-NInfer \
-  qwen3_8_27b_nvfp4.ninfer --local-dir models
-
-hf download neroued/Inkling-2-Mini-NInfer \
-  inkling2_mini.ninfer --local-dir models
+```cmd
+python -m tools.convert.qwen3_8_27b.convert ^
+  --model C:\path\to\Qwen3.8-27B ^
+  --dflash2-model C:\path\to\Qwen3.8-27B-DFlash2 ^
+  --out C:\path\to\qwen3_8_27b_5080.ninfer
 ```
 
-Download Flash Next or GLM with all their storage parts:
+## Running on RTX 5080 (16 GB)
 
-```bash
-hf download neroued/Qwen3.8-Flash-Next-NInfer \
-  --include 'qwen3_8_flash_next.ninfer*' \
-  --local-dir models/Qwen3.8-Flash-Next-NInfer
+### CLI (`ninfer.exe`)
 
-hf download neroued/GLM-5.3-Flash-NInfer \
-  --include 'glm5_3_flash.ninfer*' \
-  --local-dir models/GLM-5.3-Flash-NInfer
+```cmd
+build\rtx5080-win-dev\apps\ninfer.exe C:\path\to\qwen3_8_27b_5080.ninfer ^
+  --prompt "Explain DirectStorage 1.4.0 GPU decompression." ^
+  --max-context 16384 ^
+  --kv-capacity 16384 ^
+  --kv-dtype q4 ^
+  --embedding-host ^
+  --disk-kv-path C:\path\to\kv-cache ^
+  --disk-kv-capacity 8192
 ```
 
-Flash Next uses 101.00 GiB across four files; GLM uses 178.33 GiB across six. Keep every part beside
-the entry file and pass only the entry path to NInfer. For two Sparks, place the complete set on each
-node; rank-specific slicing happens during loading. The model cards describe their mixed precision,
-components and deployment options.
+### OpenAI-compatible Server (`ninfer-serve.exe`)
 
-For custom weights, including GLM FP4 Local and additional companion components, follow
-[weight conversion](docs/weight-conversion.md). The download table describes the
-published artifacts recorded by their model cards. Older v2 files can be
-[upgraded locally](docs/weight-conversion.md#upgrade-an-existing-v2-artifact).
+For 16 GB RTX 5080 serving (either `qwen3_6_27b_5080.ninfer` or `qwen3_8_27b_5080.ninfer`):
 
-## Run
-
-### Windows (RTX 5080 + DirectStorage 1.4.0)
-
-Run one request with Zstd weight caching and persistent L3 NVMe Disk KV:
-
-```powershell
-.\build\rtx5080-win-dev\bin\ninfer.exe models\qwen3_8_27b_nvfp4.ninfer `
-  --prompt "Explain prefill and decode briefly." `
-  --max-context 8192 --max-tokens 1024 --kv-dtype fp8 `
-  --weight-zstd-cache C:\AI\ninfer-wcache `
-  --disk-kv-path C:\AI\ninfer-disk-kv --disk-kv-capacity 64GiB
+```cmd
+build\rtx5080-win-dev\apps\ninfer-serve.exe C:\path\to\model.ninfer ^
+  --host 127.0.0.1 ^
+  --port 8080 ^
+  --max-context 131072 ^
+  --kv-capacity 131072 ^
+  --prefill-chunk 896 ^
+  --kv-dtype q4 ^
+  --spec mtp ^
+  --draft-tokens 3 ^
+  --embedding-host ^
+  --max-concurrency 1 ^
+  --prefix-checkpoint-policy rolling-tool ^
+  --disk-kv-path C:\path\to\kv-cache ^
+  --disk-kv-capacity 16384 ^
+  --vision ^
+  --vision-max-tokens 2048
 ```
 
-Serve OpenAI/Anthropic-compatible APIs with DirectStorage 1.4.0 enabled:
+> [!IMPORTANT]
+> On Windows, desktop applications (DWM compositor, browsers, etc.) share VRAM on the primary display GPU. Full 128K (`--max-context 131072 --kv-capacity 131072`) on a 16 GB RTX 5080 leaves minimal free VRAM headroom; if your display GPU is also running desktop workloads, reduce `--max-context` / `--kv-capacity`, use `--kv-capacity auto`, or disable `--vision` / `--spec dflash2` as needed.
 
-```powershell
-.\build\rtx5080-win-dev\bin\ninfer-serve.exe models\qwen3_8_27b_nvfp4.ninfer `
-  --max-context 16384 --kv-dtype fp8 `
-  --weight-zstd-cache C:\AI\ninfer-wcache `
-  --disk-kv-path C:\AI\ninfer-disk-kv --disk-kv-capacity 64GiB `
-  --disk-kv-directstorage --disk-kv-zstd
-```
+### DirectStorage 1.4.0 CLI & Server Options
 
-### Linux
+- `--weight-zstd-cache <DIR>`: Enable or read a GPU-decompressed Zstd weight cache built from the `.ninfer` artifact (`NINFER_WEIGHT_ZSTD_CACHE`).
+- `--disk-kv-path <DIR>`: Directory for the persistent L3 NVMe KV + GDN linear-state cache (defaults to an adjacent cache directory when omitted).
+- `--disk-kv-capacity <MIB>`: Maximum L3 disk KV store size in MiB (default `16384`).
+- `--disk-kv-directstorage` / `--no-disk-kv-directstorage`: Enable or disable DirectStorage I/O for L3 disk KV restores.
+- `--disk-kv-zstd` / `--no-disk-kv-zstd`: Enable or disable Zstd GPU decompression for L3 disk KV restores.
 
-Run one request on RTX 5090:
+## Upstream & Attribution
 
-```bash
-./build/rtx5090-release/apps/ninfer models/qwen3_8_27b_nvfp4.ninfer \
-  --prompt "Explain prefill and decode briefly." \
-  --max-context 8192 --max-tokens 1024 --kv-dtype fp8
-```
-
-Answer content goes to stdout; reasoning, startup information and the result report go to stderr.
-Use `--messages FILE` and `--vision` for image/video input. See the [CLI guide](docs/cli.md).
-
-For a persistent service, edit a deployment example and launch it:
-
-```bash
-cp examples/configs/rtx5090-qwen3_8-27b-nvfp4.toml ninfer.local.toml
-# Edit model.path for your artifact.
-./build/rtx5090-release/apps/ninfer-serve --config ninfer.local.toml
-```
-
-The example enables Vision, FP8 KV, MTP3 and the optimized draft head. It sets a per-request
-context limit of 240,000 tokens; the actual shared KV/State capacity depends on available memory.
-The startup log reports the Context pool size and an estimated token capacity.
-
-```bash
-curl http://127.0.0.1:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"qwen3.8-27b","messages":[{"role":"user","content":"Hello!"}],"max_tokens":1024}'
-```
-
-The server defaults to loopback. For LAN access, set `server.host = "0.0.0.0"` and configure
-`server.api_key` as needed. The [Serve guide](docs/serving.md) covers endpoints, tools,
-structured output, streaming, metrics, and request logs.
-
-Both programs accept `--config FILE`; explicit command-line values override it. The root
-[ninfer.example.toml](ninfer.example.toml) lists every field, while
-[deployment examples](examples/configs/) provide focused starting points.
-[Startup configuration](docs/startup-configuration.md) explains defaults, resource controls,
-and distributed launch. Personal TOML files are ignored by Git.
-
-## Context and prefix reuse
-
-`max_context` limits a request's input plus generated tokens. `context_capacity` controls a separate,
-startup-sized byte pool on each rank, shared by growing KV histories and continuation state.
-With `auto`, the pool uses the available budget after weights and execution resources are planned.
-It is not multiplied by concurrency, and a logical context limit does not guarantee that every
-active request can simultaneously reach that length.
-
-Serve retains exact text and multimodal prefixes, including the state needed to continue them.
-Memory pressure can reclaim cached prefixes or pause active requests for later restoration/replay.
-RTX 5090 can also retain context in pinned Host memory; Spark uses Device context storage.
-See [resource controls](docs/startup-configuration.md#context-and-memory) for tuning.
-
-## Performance
-
-The [performance index](docs/performance.md) links to recorded RTX 5090 and DGX Spark measurements,
-their configurations, and [measurement rules](docs/performance/methodology.md). The tables below
-are excerpts from the model result pages.
-
-### DGX Spark: Qwen3.8-Flash-Next
-
-[Measured November 15–16, 2026](docs/performance/qwen3.8-flash-next.md): NVFP4 experts, FP8 KV,
-MTP3 with optimized head, CUDA Graphs, and a 4,096-token prefill chunk. Dual Spark uses TP2,
-including expert TP, and Native communication. Saturation uses the JSONL fixture with an
-8,192-token output budget; cells show steady decode tok/s and draft-token acceptance.
-
-| Deployment | C=1 tok/s / accept | C=2 tok/s / accept | C=4 tok/s / accept | C=8 tok/s / accept | C=16 tok/s / accept | C=32 tok/s / accept |
-|---|---:|---:|---:|---:|---:|---:|
-| Single Spark | 70.0 / 99.5% | 107.9 / 99.5% | 160.1 / 99.3% | 226.4 / 99.3% | 328.5 / 99.1% | — |
-| Dual Spark, TP2 | 109.5 / 99.6% | 177.1 / 99.3% | 281.0 / 99.6% | 399.6 / 99.4% | 581.6 / 99.5% | 811.9 / 99.1% |
-
-MTP3 single-request phase means, in tok/s:
-
-| Deployment | 7,680-token prefill | 260,096-token prefill | Structured decode |
-|---|---:|---:|---:|
-| Single Spark | 3,219.2 | 2,975.0 | 66.8 |
-| Dual Spark, TP2 | 4,783.1 | 4,303.8 | 107.2 |
-
-The [full report](docs/performance/qwen3.8-flash-next.md) includes decode step latency, MTP0/MTP3
-context profiles, scenario statistics, and the 75-request corpus at C=1/2/4/8.
-
-### RTX 5090
-
-These campaigns used FP8 E4M3 row-256 KV for Qwen3.8 and INT8 group-64 KV for Qwen3.6.
-Their model pages retain the measured engine versions, cache formats, and resource settings.
-
-#### Concurrent MTP3 decode
-
-Saturated decode used CUDA Graphs, MTP3, and one 8,192-token generation per active
-request. Throughput uses aggregate committed decode tokens from complete intervals whose actual
-decode batch equaled the configured concurrency. Acceptance covers the complete request wave;
-these rates are steady decode (tok/s).
-
-| Model profile | C=1 tok/s / accept | C=2 tok/s / accept | C=4 tok/s / accept | C=8 tok/s / accept |
-|---|---:|---:|---:|---:|
-| [Qwen3.6-27B](docs/performance/qwen3.6-27b.md#decode-saturation) `groupwise-int` | 185.8 / 68.2% | 247.0 / 69.0% | 309.5 / 68.4% | 535.0 / 68.3% |
-| [Qwen3.6-27B](docs/performance/qwen3.6-27b.md#decode-saturation) `nvfp4` | 202.4 / 69.3% | 399.7 / 71.4% | 699.7 / 69.3% | 1,146.9 / 68.6% |
-| [Qwen3.6-35B-A3B](docs/performance/qwen3.6-35b-a3b.md#decode-saturation) `groupwise-int` | 642.5 / 68.6% | 907.2 / 66.3% | 1,213.5 / 69.6% | 1,380.7 / 68.0% |
-| [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#decode-saturation) `groupwise-int` | 136.5 / 44.4% | 253.3 / 45.2% | 398.1 / 46.1% | 582.4 / 46.4% |
-| [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#decode-saturation) `nvfp4` | 147.7 / 46.2% | 291.0 / 48.7% | 522.2 / 45.8% | 922.4 / 46.1% |
-
-#### Single-request serving
-
-The serial serving corpus used CUDA Graphs, a 1,024-token prefill chunk, and five
-fixed seeds after warm-up. The table keeps one short-prefill, one extreme-prefill, and one
-structured-output MTP3 point for each published profile; the full context and scenario matrices are
-linked from each model below.
-
-| Model profile | 7,680-token prefill | 260,096-token prefill | Structured MTP3 decode |
-|---|---:|---:|---:|
-| [Qwen3.6-35B-A3B](docs/performance/qwen3.6-35b-a3b.md#single-request-speculative-decode) `groupwise-int` | 17,705.4 tok/s | 5,247.0 tok/s | 779.6 tok/s |
-| [Qwen3.6-27B](docs/performance/qwen3.6-27b.md#single-request-speculative-decode) `groupwise-int` | 3,218.1 tok/s | 1,614.8 tok/s | 193.0 tok/s |
-| [Qwen3.6-27B](docs/performance/qwen3.6-27b.md#single-request-speculative-decode) `nvfp4` | 11,191.5 tok/s | 2,510.6 tok/s | 252.2 tok/s |
-| [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#single-request-speculative-decode) `groupwise-int` | 3,331.9 tok/s | 2,139.4 tok/s | 214.7 tok/s |
-| [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#single-request-speculative-decode) `nvfp4` | 12,819.1 tok/s | 4,016.4 tok/s | 231.7 tok/s |
-
-#### Inkling-2-Mini (DSpark K=7)
-
-[Measured November 27, 2026](docs/performance/inkling2-mini.md): calibrated native NVFP4_MUL /
-MXFP8 experts, FP8 full-attention KV, BF16 SWA KV, DSpark `K=7` (adaptive, full head), CUDA
-Graphs, and a 4,096-token prefill chunk. Copy-edit decode saturation (`8,192`-token budget) scales
-from **568.8 tok/s at C=1** to **4,360.8 tok/s at C=16** (94.1%–94.6% acceptance, 7.67× scaling),
-with a supplementary `--swa-kv-dtype fp8` C=32 wave sustaining **6,439.6 tok/s** across 28 active
-streams (peak 1s **6,804.0 tok/s**). Single-request Long NIAH prefill reaches **27,526.6 tok/s**
-at 8,142 tokens and **10,945.2 tok/s** at 275,395 tokens, while DSpark `K=7` decode reaches
-**388.5–286.4 tok/s** (2.00×–2.36× over MTP0). On the 75-request fixed corpus, serving throughput
-scales from **352.0 tok/s at C=1** to **1,224.5 tok/s at C=8** (3.16× makespan speedup).
-
-## Evaluation
-
-The 27B/35B capability scores below were measured through NInfer's OpenAI-compatible serving route with thinking
-enabled, MTP3, and EvalScope 1.9.0 (0-shot, rule scoring, one sample per problem):
-
-| Model profile | AIME 2025 | AIME 2026 | GPQA-Diamond | ERQA | RealWorldQA |
-|---|---:|---:|---:|---:|---:|
-| [Qwen3.6-27B groupwise-int](model-cards/Qwen3.6-27B-NInfer/README.md) | 86.67% | 93.33% | 86.87% | — | — |
-| [Qwen3.6-27B NVFP4](model-cards/Qwen3.6-27B-nvfp4-NInfer/README.md) | 93.33% | 93.33% | 84.34% | — | — |
-| [Qwen3.6-35B-A3B groupwise-int](model-cards/Qwen3.6-35B-A3B-NInfer/README.md) | 90.00% | 90.00% | 85.35% | — | — |
-| [Qwen3.8-27B groupwise-int](model-cards/Qwen3.8-27B-NInfer/README.md) | 96.67% | 96.67% | 87.37% | 66.25% | 82.22% |
-| [Qwen3.8-27B NVFP4](model-cards/Qwen3.8-27B-nvfp4-NInfer/README.md) | 96.67% | 96.67% | 90.40% | 66.25% | 83.53% |
-
-The Qwen3.6 rows used temperature 0.6 and presence penalty 1.0; the Qwen3.8 rows used temperature
-1.0 and presence penalty 0.0. Multimodal evaluation used `--vision` and an 81,920-token context
-limit. Text evaluation used 262,144 tokens except Qwen3.8-27B NVFP4, which used 252,928 tokens to
-fit the RTX 5090 after weights. Each score is one sample per problem; model cards contain the
-correct/total counts and evaluation notes.
-
-[Flash Next](model-cards/Qwen3.8-Flash-Next-NInfer/README.md#evaluation) was evaluated separately on
-two Sparks with TP2/EP2, BF16 KV, Vision, MTP3, optimized draft head and EvalScope 1.10.0:
-
-| Benchmark | Accuracy | Correct / scored samples | Repeats per question |
-|---|---:|---:|---:|
-| GPQA-Diamond | 91.79% | 727 / 792 | 4 |
-| AIME 2026 | 97.78% | 88 / 90 | 3 |
-| ERQA | 68.00% | 272 / 400 | 1 |
-| RealWorldQA | 85.75% | 656 / 765 | 1 |
-| MMMU-Pro, standard 10 options | 80.81% | 1,398 / 1,730 | 1 |
-
-These are mean sample accuracies, not pass@k. The card records the generation settings and includes
-the truncated/unparsed samples in the totals. Vision scores retain the original campaign's decoder
-and scoring behavior.
-
-[Inkling-2-Mini](model-cards/Inkling-2-Mini-NInfer/README.md#evaluation) was evaluated on one RTX
-5090 with FP8 full-attention KV, BF16 SWA KV, CUDA Graphs and EvalScope 1.10.0 (0-shot, rule
-scoring, one sample per question):
-
-| Benchmark | Metric | Score | Scored / slice | Configuration |
-|---|---|---:|---:|---|
-| IFBench | Prompt-level strict (loose) | 71.33% (76.00%) | 300 / 300 | DSpark K=7, C=8, 131K ctx, `xhigh` |
-| GPQA-Diamond | Accuracy | 87.88% | 174 / 198 | DSpark K=7, C=8, 196K ctx, `high` |
-| MMMU-Pro, standard 10 options | Accuracy | 75.66% | 1,309 / 1,730 | Vision + DSpark K=7, C=8, 163K ctx, `high` |
-| OpenAI MRCR, 8-needle 262K–524K | Overall MRCR score | 51.52% | 99 / 99 | MTP0, C=1, 589K ctx, `high` |
-
-The [Inkling-2-Mini model card](model-cards/Inkling-2-Mini-NInfer/README.md#evaluation) records
-all generation parameters, budgets, and retained context-truncated or unparsed samples.
-
-## Docker
-
-The included Dockerfile builds the RTX 5090 CLI and server. It requires the NVIDIA Container Toolkit
-on the host:
-
-```bash
-docker build --tag ninfer:local .
-docker run --rm --gpus '"device=0"' --publish 8080:8080 \
-  --volume "$PWD/models:/models:ro" ninfer:local \
-  ninfer-serve /models/qwen3_8_27b_nvfp4.ninfer \
-  --host 0.0.0.0 --max-context 8192 --kv-dtype fp8
-```
-
-## Documentation
-
-- [Deployment configurations](examples/configs/) and [startup parameters](docs/startup-configuration.md)
-- [CLI](docs/cli.md), [HTTP serving](docs/serving.md), and [perplexity](docs/perplexity.md)
-- [Monitoring API](docs/serving.md#monitoring-api) and [Dashboard](dashboard/README.md)
-- [Weight conversion](docs/weight-conversion.md)
-- [Recorded performance](docs/performance.md), [benchmarks](bench/README.md), and [evaluation](eval/README.md)
-- [Documentation index](docs/README.md) and [contributing](CONTRIBUTING.md)
-
-## License
-
-NInfer is licensed under the [Apache License 2.0](LICENSE).
-
-The 27B, 35B-A3B and Inkling-2-Mini artifact sources use Apache-2.0, as recorded in their model cards.
-Flash Next combines the [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE)
-source with [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/)
-weights. GLM's source weights use [MIT](https://huggingface.co/zai-org/GLM-5.3-Flash/blob/main/LICENSE).
-Model licenses are separate from NInfer's software license. Vendored dependencies retain their own
-license files under `third_party/`.
+- Upstream NInfer repository (benchmarks, evaluation details, and multi-architecture support): **[https://github.com/Neroued/ninfer](https://github.com/Neroued/ninfer)**
+- Preserve upstream copyright, license notices, and Qwen model licenses when redistributing source, binaries, or converted artifacts.

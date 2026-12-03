@@ -4,8 +4,6 @@
 
 #include <chrono>
 #include <memory>
-#include <string_view>
-#include <vector>
 
 namespace ninfer {
 
@@ -45,16 +43,7 @@ public:
 
     [[nodiscard]] explicit operator bool() const noexcept;
     [[nodiscard]] const ResolvedSamplingParameters& resolved_sampling() const noexcept;
-    // Zero for an empty handle or an immediate zero-output result with no scheduled request.
-    [[nodiscard]] std::uint64_t request_id() const noexcept;
 
-    // Waits for initial admission or successful completion without execution. Errors and
-    // cancellation are reported before returning. Does not consume output or the handle;
-    // wait() still delivers the stream start and result. Calls on one handle must be serial.
-    void wait_for_admission(const CancellationView& cancellation = {});
-
-    // A terminal result or request error is visible after logical scheduling membership is
-    // released and the corresponding Engine snapshot is published.
     GenerationResult wait(OutputSink* sink = nullptr, const CancellationView& cancellation = {});
 
 private:
@@ -65,8 +54,53 @@ private:
     friend class Engine;
 };
 
-struct MeasurementOptions {
-    bool profile = false;
+class DecisionHandle {
+public:
+    DecisionHandle() noexcept;
+    ~DecisionHandle();
+
+    DecisionHandle(DecisionHandle&&) noexcept;
+    DecisionHandle& operator=(DecisionHandle&&) noexcept;
+
+    DecisionHandle(const DecisionHandle&)            = delete;
+    DecisionHandle& operator=(const DecisionHandle&) = delete;
+
+    [[nodiscard]] explicit operator bool() const noexcept;
+
+    DecisionResult wait(const CancellationView& cancellation = {});
+
+private:
+    class Impl;
+    explicit DecisionHandle(std::unique_ptr<Impl> impl) noexcept;
+    std::unique_ptr<Impl> impl_;
+
+    friend class Engine;
+};
+
+class CompiledDecisionPlan {
+public:
+    CompiledDecisionPlan() noexcept;
+    ~CompiledDecisionPlan();
+
+    CompiledDecisionPlan(const CompiledDecisionPlan&) noexcept;
+    CompiledDecisionPlan& operator=(const CompiledDecisionPlan&) noexcept;
+
+    CompiledDecisionPlan(CompiledDecisionPlan&&) noexcept;
+    CompiledDecisionPlan& operator=(CompiledDecisionPlan&&) noexcept;
+
+    [[nodiscard]] explicit operator bool() const noexcept;
+    [[nodiscard]] bool empty() const noexcept;
+    [[nodiscard]] std::size_t field_count() const noexcept;
+
+private:
+    class Impl;
+
+    explicit CompiledDecisionPlan(
+        std::shared_ptr<const Impl> impl) noexcept;
+
+    std::shared_ptr<const Impl> impl_;
+
+    friend class Engine;
 };
 
 class Engine {
@@ -83,55 +117,81 @@ public:
     [[nodiscard]] PreparedPrompt prepare(PromptInput input,
                                          const PreparationControl& control = {}) const;
 
-    // Raw token input is retained for repeatable correctness and performance measurement.
+    // Raw token input is retained for parity tools and repeatable performance measurement.
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
                                                 bool allow_prefix_identity = true) const;
 
-    // Artifact-tokenizer raw-text encoding. No chat template or implicit special token is added.
-    [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view text) const;
-
-    // Returns log p(tokens[i] | tokens[0..i)) for i in [first_target,tokens.size()).
-    [[nodiscard]] std::vector<float> score_tokens(std::vector<TokenId> tokens,
-                                                  std::uint32_t first_target);
-
     [[nodiscard]] std::uint32_t count_tokens(PromptInput input,
                                              const PreparationControl& control = {}) const;
+    [[nodiscard]] PromptCapabilities prompt_capabilities() const;
     [[nodiscard]] ModelSamplingDefaults sampling_defaults() const;
 
-    // Establishes queue membership synchronously with a fixed output consumer mode. Destroying an
-    // unconsumed handle cancels its request; wait() owns result consumption and may run
-    // independently from GPU execution. Streaming mode requires a non-null sink in wait() and
-    // publishes one exact GenerationStart before output deltas; Aggregate mode requires a null
-    // sink. Observation options request protocol-neutral publication facts without changing the
-    // execution request.
+    // Establishes queue membership synchronously. Destroying an unconsumed handle cancels its
+    // request; wait() owns result consumption and may run independently from GPU execution.
     [[nodiscard]] GenerationHandle
     submit(PreparedPrompt prompt, RequestOptions options,
-           OutputConsumerMode consumer_mode                       = OutputConsumerMode::Aggregate,
-           GenerationObservationOptions observation               = {},
            std::chrono::steady_clock::time_point pending_deadline = {});
 
     GenerationResult generate(PreparedPrompt prompt, RequestOptions options,
                               OutputSink* sink                     = nullptr,
                               const CancellationView& cancellation = {});
 
+    // Compile model-agnostic decision semantics once against the active
+    // target/tokenizer. The resulting plan is immutable, cheap to copy and
+    // reusable across requests handled by this exact Engine instance.
+    //
+    // Current finite-decision execution requires
+    // EngineOptions::speculative.backend == SpeculativeBackend::None.
+    [[nodiscard]] CompiledDecisionPlan
+    compile_decision_plan(
+        const StructuredDecisionSchema& schema,
+        const DecisionModelPresentation& presentation) const;
+
+    // Execute an already-compiled structured decision plan.
+    [[nodiscard]] DecisionHandle
+    submit_decision(
+        PreparedPrompt prompt,
+        const CompiledDecisionPlan& plan,
+        std::chrono::steady_clock::time_point pending_deadline = {});
+
+    DecisionResult
+    decide(
+        PreparedPrompt prompt,
+        const CompiledDecisionPlan& plan,
+        const CancellationView& cancellation = {});
+
+    // Convenience typed finite-choice path. Boolean fields use canonical
+    // false/true candidates; Enum values are both semantic values and
+    // model-facing candidate text. Whole-path tokenization may lower a field
+    // to a depth-1 choice or a multi-token trie.
+    [[nodiscard]] DecisionHandle
+    submit_decision(PreparedPrompt prompt, std::vector<DecisionFieldInput> fields,
+                    std::chrono::steady_clock::time_point pending_deadline = {});
+
+    DecisionResult decide(PreparedPrompt prompt, std::vector<DecisionFieldInput> fields,
+                          const CancellationView& cancellation = {});
+
+    // Raw depth-1 token path retained for parity tests, diagnostics and
+    // lower-level callers that already own token IDs. Product code should
+    // prefer DecisionFieldInput or a compiled semantic plan.
+    [[nodiscard]] DecisionHandle
+    submit_decision(PreparedPrompt prompt, std::vector<DecisionFieldSpec> fields,
+                    std::chrono::steady_clock::time_point pending_deadline = {});
+
+    DecisionResult decide(PreparedPrompt prompt, std::vector<DecisionFieldSpec> fields,
+                          const CancellationView& cancellation = {});
+
     [[nodiscard]] const EngineOptions& options() const;
-    [[nodiscard]] const EngineDescription& description() const;
-    [[nodiscard]] const StartupReport& startup_report() const;
-    [[nodiscard]] EngineSnapshot snapshot(SnapshotOptions options = {}) const;
-    [[nodiscard]] bool is_available() const;
+    [[nodiscard]] LoadSummary load_summary() const;
 
-    // Idempotent, thread-safe stop request. Rejects new work immediately. The worker
-    // terminates generation requests after draining their device consumers; accepted
-    // scoring work finishes before stopping. Handles remain valid for collecting results.
-    void request_stop() noexcept;
+    // Concrete finite-decision scorer resource envelope for this Engine.
+    // This is a workspace bound, not an arbitrary product-level K constant.
+    [[nodiscard]] DecisionCapacitySummary decision_capacity() const;
 
-    // Synchronous boundaries on the execution thread. Previously submitted requests and their
-    // cleanup complete before the boundary; concurrent submissions wait until it finishes.
-    // Begin resets window peaks and optionally starts the profiler on every execution rank.
-    // End includes final retirement and returns the completed window's resource observations.
-    [[nodiscard]] EngineSnapshot begin_measurement(MeasurementOptions options = {});
-    [[nodiscard]] EngineSnapshot end_measurement();
-    void reset_measurement_peaks();
+    [[nodiscard]] MemorySummary memory_summary() const;
+    [[nodiscard]] RuntimeStats runtime_stats() const;
+    [[nodiscard]] MediaCacheSummary media_cache_summary() const;
+    void reset_memory_peaks() noexcept;
 
 private:
     class Impl;
