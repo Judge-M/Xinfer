@@ -57,6 +57,7 @@ if ($GuiExe -and (Test-Path $GuiExe)) {
 }
 
 Copy-Item -Recurse -Force (Join-Path $RepoRoot "tools") (Join-Path $OutDir "tools")
+Get-ChildItem -Path (Join-Path $OutDir "tools") -Directory -Recurse -Filter "__pycache__" | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path (Join-Path $OutDir "examples\configs") | Out-Null
 Copy-Item (Join-Path $RepoRoot "examples\configs\*") (Join-Path $OutDir "examples\configs") -Force
 Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $OutDir "README.md") -Force

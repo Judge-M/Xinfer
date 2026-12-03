@@ -76,9 +76,13 @@ jobs:
 
       - name: Build Inno Setup Installer (Xinfer-win-x64-setup.exe)
         run: |
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
+          $iscc = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
             choco install innosetup -y
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           }
           & $iscc "/DAppVersion=0.1.0" "/DStageDir=..\dist\xinfer-win-x64" "/DOutputDir=..\dist" installer\xinfer.iss
 
