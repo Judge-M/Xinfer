@@ -1,22 +1,33 @@
-# NInfer
+# NInfer (Windows RTX 5080 + DirectStorage 1.4.0)
 
-> Native C++/CUDA inference for selected models on RTX 5090 and DGX Spark.
+> Native C++/CUDA inference for **Windows RTX 5080 (`sm_120a`)**, RTX 5090, and DGX Spark, with **Microsoft DirectStorage 1.4.0** GPU Zstd weight streaming and persistent L3 NVMe Disk KV caching.
+
+This fork adapts upstream [Neroued/ninfer](https://github.com/Neroued/ninfer) to native Windows x64 (`MSVC` + `CUDA 13.5` `sm_120a`) for the **NVIDIA GeForce RTX 5080 (16 GiB VRAM)** and adds end-to-end **DirectStorage 1.4.0 (`DSTORAGE_SDK_VERSION == 400`)** NVMe-to-VRAM streaming and GPU Zstd decompression.
 
 NInfer runs text and image/video generation through a local CLI or OpenAI- and
-Anthropic-compatible HTTP APIs. It supports single-device execution and model-parallel execution
+Anthropic-compatible HTTP APIs. It supports single-device execution (including quantized KV and CPU expert offload on 16 GiB RTX 5080 / 32 GiB RTX 5090) and model-parallel execution
 across two DGX Sparks, with CUDA Graph decode, speculative decoding, and shared-prefix caching.
 One Engine serves one model with a configurable resident-request capacity. Startup checks the
 resources required by that capacity; decode batches use the requests currently ready to run.
+
+## DirectStorage 1.4.0 Highlights (Windows / RTX 5080)
+
+- **NVMe-to-VRAM Zstd Weight Streaming (`--weight-zstd-cache`, `NINFER_WEIGHT_ZSTD_CACHE`)**: Builds 16 MiB Zstd-compressed chunks (`.ds14zst`) on first model load using DirectStorage 1.4.0's Zstd codec and streams them directly into CUDA VRAM via `DirectStorage14Engine` + a persistent 64 MiB D3D12-CUDA interop staging buffer and external semaphore sync.
+- **Persistent L3 NVMe Disk KV & State Cache (`--disk-kv-path`)**: Extends `qwen3_5` prefix/checkpoint persistence to NVMe SSD (`DiskKVStore`, `DiskKVBridge`, and `.dckpt` checkpoint manifests) so 16 GiB RTX 5080 deployments retain long-context prefixes across RAM eviction and process restarts, restoring Zstd-compressed KV pages and linear/SSM state snapshots directly to GPU VRAM via DirectStorage 1.4.0.
+- **Windows Host Async I/O (`DirectReadQueue`)**: Replaces Linux `io_uring` with `IDStorageQueue4` via `IDStorageFactory1::CreateQueue1` (`DSTORAGE_CONFIGURATION2`).
+- **MSVC + Blackwell `sm_120a` TMA Support**: Stages over-aligned `CUtensorMap` descriptors in device memory (`NINFER_TMA_STAGED_DESCRIPTORS=1`) so upstream `rtx5090` (`sm_120a`) Blackwell kernels compile cleanly with MSVC 19.44 + CUDA 13.5 for RTX 5080.
 
 ## Supported models and deployments
 
 | Model | Architecture | Deployment | Speculative backends |
 |---|---|---|---|
-| Qwen3.6-27B / Qwen3.8-27B | Qwen3.5 Dense | RTX 5090 | MTP; DFlash2 for Qwen3.8-27B with companion weights |
-| Qwen3.6-35B-A3B | Qwen3.5 MoE | RTX 5090, resident or CPU expert offload | MTP or DFlash with companion weights |
-| Qwen3.8-Flash-Next | Qwen4Exp | RTX 5090 with CPU expert offload; one or two Sparks | MTP |
+| Qwen3.6-27B / Qwen3.8-27B | Qwen3.5 Dense | RTX 5080 (16 GiB, quantized weights/KV) / RTX 5090 | MTP; DFlash2 for Qwen3.8-27B with companion weights |
+| Qwen3.6-35B-A3B | Qwen3.5 MoE | RTX 5080 / RTX 5090, resident or CPU expert offload | MTP or DFlash with companion weights |
+| Qwen3.8-Flash-Next | Qwen4Exp | RTX 5080 / RTX 5090 with CPU expert offload; one or two Sparks | MTP |
 | GLM-5.3-Flash | GLM5Next | Two Sparks | MTP or DFlash2 with companion weights |
-| Inkling-2-Mini | Inkling2 | RTX 5090 | DSpark |
+| Inkling-2-Mini | Inkling2 | RTX 5080 / RTX 5090 | DSpark |
+
+> Note: On 16 GiB **RTX 5080**, choose artifacts and `--kv-dtype` (`fp8`, `nvfp4`, or `k8v4`) / `--max-context` budgets that fit within 16 GiB VRAM (plus `--disk-kv-path` for persistent L3 prefix reuse). Both RTX 5080 and RTX 5090 target Blackwell `sm_120a` (`NINFER_TARGET=rtx5090`).
 
 All rows support text, Vision (image-only on Inkling-2-Mini), tools, constrained output, and offline perplexity scoring.
 Vision and speculative decoding require the corresponding components in the artifact and must be
@@ -30,6 +41,31 @@ these settings and worker startup. [Example configurations](examples/configs/) c
 deployments, including Vision, FP8 KV, speculative decoding, and the optimized draft head.
 
 ## Build
+
+### Windows (RTX 5080 / Blackwell `sm_120a` + DirectStorage 1.4.0)
+
+Prerequisites on Windows x64:
+- Visual Studio 2022 Build Tools (MSVC C++20) + Windows 11 SDK
+- CUDA Toolkit 13.x (`sm_120a`), CMake 3.28+, Ninja
+- vcpkg packages (`x64-windows` manifest in `vcpkg.json`: `curl`, `libjpeg-turbo`, `ffmpeg[zlib]`, `zlib`, `pkgconf`)
+- DirectStorage 1.4.0 SDK (vendored under `third_party/directstorage-1.4.0/`)
+
+```powershell
+git clone https://github.com/Judge-M/ninfer-windows-ds14.git
+cd ninfer-windows-ds14
+vcpkg install --triplet x64-windows
+
+# From an x64 Native Tools (vcvars64) prompt:
+cmake --preset rtx5080-win-dev
+cmake --build build/rtx5080-win-dev --target ninfer ninfer-serve ninfer-perplexity ninfer_ds14_test
+
+# Verify DirectStorage 1.4.0 GPU Zstd weight cache + L3 Disk KV on your GPU:
+.\build\rtx5080-win-dev\bin\ninfer_ds14_test.exe
+```
+
+Product binaries are output to `build\rtx5080-win-dev\bin\` (`ninfer.exe`, `ninfer-serve.exe`, `ninfer-perplexity.exe`) with `dstorage.dll`, `dstoragecore.dll`, and vcpkg runtime DLLs automatically staged next to the executables. Use `rtx5080-win-release` to build without test targets.
+
+### Linux (RTX 5090 and DGX Spark)
 
 Build natively on Linux: x86-64 / `sm_120a` for RTX 5090, AArch64 / `sm_121a` for DGX Spark.
 Dependencies are a CUDA toolkit supporting the target, CMake 3.28+, a C++20 host compiler,
@@ -112,6 +148,30 @@ published artifacts recorded by their model cards. Older v2 files can be
 [upgraded locally](docs/weight-conversion.md#upgrade-an-existing-v2-artifact).
 
 ## Run
+
+### Windows (RTX 5080 + DirectStorage 1.4.0)
+
+Run one request with Zstd weight caching and persistent L3 NVMe Disk KV:
+
+```powershell
+.\build\rtx5080-win-dev\bin\ninfer.exe models\qwen3_8_27b_nvfp4.ninfer `
+  --prompt "Explain prefill and decode briefly." `
+  --max-context 8192 --max-tokens 1024 --kv-dtype fp8 `
+  --weight-zstd-cache C:\AI\ninfer-wcache `
+  --disk-kv-path C:\AI\ninfer-disk-kv --disk-kv-capacity 64GiB
+```
+
+Serve OpenAI/Anthropic-compatible APIs with DirectStorage 1.4.0 enabled:
+
+```powershell
+.\build\rtx5080-win-dev\bin\ninfer-serve.exe models\qwen3_8_27b_nvfp4.ninfer `
+  --max-context 16384 --kv-dtype fp8 `
+  --weight-zstd-cache C:\AI\ninfer-wcache `
+  --disk-kv-path C:\AI\ninfer-disk-kv --disk-kv-capacity 64GiB `
+  --disk-kv-directstorage --disk-kv-zstd
+```
+
+### Linux
 
 Run one request on RTX 5090:
 
