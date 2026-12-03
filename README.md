@@ -87,6 +87,7 @@ For two-node DGX Spark distributed execution, pass `-DNINFER_ENABLE_DISTRIBUTED=
 
 ## Models, Conversion & Upgrading v2 Artifacts
 
+<a id="get-weights"></a>
 ### Pre-Converted v3 Artifacts (Upstream Hugging Face)
 
 Pass only the main `.ninfer` entry file to NInfer (keep any `.part-*` files in the same folder):
@@ -103,6 +104,45 @@ Pass only the main `.ninfer` entry file to NInfer (keep any `.part-*` files in t
 | Inkling-2-Mini | Native NVFP4_MUL/MXFP8 | `inkling2_mini.ninfer` | [Inkling-2-Mini-NInfer](https://huggingface.co/neroued/Inkling-2-Mini-NInfer) |
 
 > On a **16 GiB GPU**, use the **`qwen3_6_27b_5080`** / **`qwen3_8_27b_5080`** recipes below for 27B dense models, or download **`qwen3_6_35b_a3b.ninfer`** (`hf download neroued/Qwen3.6-35B-A3B-NInfer --include "qwen3_6_35b_a3b.ninfer*" --local-dir C:\AI\models`) to run the 35B MoE via CPU offload + DirectStorage.
+
+### Uncensored / Low-Refusal Variants (Community Abliterated & Heretic)
+
+In addition to the standard upstream checkpoints above, NInfer's converter works directly with architecture-matching community abliterated / "heretic" Hugging Face Safetensors releases (GGUF/MLX builds are **not** converter inputs—use the Safetensors / NVFP4 repositories below):
+
+| Base Model | Community Uncensored Source (Hugging Face) | NInfer Recipe | 16 GiB Blackwell + 32 GiB RAM / Notes |
+|---|---|---|---|
+| **Qwen3.8-27B** | [huihui-ai/Huihui-Qwen3.8-27B-abliterated](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated) | `qwen3_8_27b_5080` | **Fits 16 GiB VRAM** (`~11.6 GiB` w/ `--embedding-host`; MTP & Vision intact) |
+| **Qwen3.6-27B** | [llmfan46/Qwen3.6-27B-uncensored-heretic-v2](https://huggingface.co/llmfan46/Qwen3.6-27B-uncensored-heretic-v2) | `qwen3_6_27b_5080` | **Fits 16 GiB VRAM** (`~11.6 GiB` w/ `--embedding-host`; MPOA abliteration) |
+| **Qwen3.6-35B-A3B** | [huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated](https://huggingface.co/huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated) (or [llmfan46/Qwen3.6-35B-A3B-uncensored-heretic](https://huggingface.co/llmfan46/Qwen3.6-35B-A3B-uncensored-heretic)) | `qwen3_6_35b_a3b` | **Runs on 16 GiB VRAM + 32 GiB RAM** via `HostExperts` + DirectStorage L3 KV |
+| **Inkling-2-Mini** | [huihui-ai/Huihui-Inkling-2-Mini-abliterated](https://huggingface.co/huihui-ai/Huihui-Inkling-2-Mini-abliterated) (or [OpenUncensored/Inkling-2-Mini-Uncensored](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored)) | `inkling2` | Native expert formats (`nvfp4_mul`/`mxfp8`) fit 16 GiB VRAM; BF16-repacked variants require larger RAM/VRAM |
+| **Qwen3.8-Flash-Next** | [windowsxp811203/Qwen3.8-Flash-Next-Abliterated](https://huggingface.co/windowsxp811203/Qwen3.8-Flash-Next-Abliterated) + NVIDIA ModelOpt NVFP4 experts | `qwen3_8_flash_next` | Requires BF16 base + `--source nvidia=PATH` (ModelOpt NVFP4 experts) and **>64 GiB RAM** / DGX Spark |
+| **GLM-5.3-Flash** | Abliteration subspace edits applied to ModelOpt NVFP4 / FP4-Local checkpoints (e.g., [mrfakename/GLM-5.3-Flash-abliterated-GGUF](https://huggingface.co/mrfakename/GLM-5.3-Flash-abliterated-GGUF) `abliteration-edit.npz`) | `glm5next` / `glm5next_fp4_local` | Two DGX Sparks target; NInfer requires ModelOpt NVFP4 or native FP4-Local Safetensors |
+
+Example downloading & converting an uncensored model (`Huihui-Qwen3.6-35B-A3B-abliterated` or `Huihui-Qwen3.8-27B-abliterated`):
+
+```powershell
+# Dense 27B uncensored for 16 GiB Blackwell GPUs:
+hf download huihui-ai/Huihui-Qwen3.8-27B-abliterated --local-dir C:\AI\models\huihui-qwen3.8-27b
+python -m tools.convert `
+  --model C:\AI\models\huihui-qwen3.8-27b `
+  --recipe qwen3_8_27b_5080 `
+  --components text,vision,mtp `
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja `
+  --proposal --name qwen3.8-27b `
+  --out C:\AI\models\qwen3_8_27b_uncensored_v3.ninfer
+
+# 35B MoE uncensored for 16 GiB Blackwell + 32 GiB RAM (HostExperts + DirectStorage):
+hf download huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated --local-dir C:\AI\models\huihui-qwen3.6-35b-a3b
+python -m tools.convert `
+  --model C:\AI\models\huihui-qwen3.6-35b-a3b `
+  --recipe qwen3_6_35b_a3b `
+  --components text,mtp `
+  --resource chat_template.jinja=tools/chat_templates/qwen3_6.jinja `
+  --proposal --name qwen3.6-35b-a3b `
+  --out C:\AI\models\qwen3_6_35b_a3b_uncensored_v3.ninfer
+```
+
+> Pass `--components text` if a community checkpoint omits Vision or MTP weights.
 
 ### Converting for 16 GiB Blackwell GPUs (`python -m tools.convert`)
 
@@ -208,6 +248,23 @@ See [docs/serving.md](docs/serving.md) for full request schemas, authentication 
 ## Benchmarks & Upstream Reference
 
 Upstream RTX 5090 and DGX Spark throughput, latency, and accuracy benchmarks are omitted here because they were not measured on this Windows 16 GiB Blackwell / 32 GiB RAM fork. Refer to upstream **[Neroued/ninfer](https://github.com/Neroued/ninfer)** (and [docs/performance.md](docs/performance.md)) for upstream workstation/Spark numbers.
+
+---
+
+## Disclaimer: Uncensored & Low-Refusal Models (Pros & Cons)
+
+> **Disclaimer**: NInfer is an inference engine only and is not affiliated with third-party abliterated, "heretic," or uncensored model releases. Downloading and running low-refusal or uncensored checkpoints is at your sole discretion and risk. You are responsible for complying with applicable laws, upstream model licenses and Acceptable Use Policies, and for adding appropriate input/output guardrails, authentication (`--api-key`), and execution sandboxing if exposed to untrusted prompts, external documents, or tool-calling agents.
+
+**Pros:**
+- **Fewer False Refusals on Benign Dual-Use Work**: Reduces over-active moralizing or false-positive blocks on authorized security research, defensive malware/exploit analysis, historical or medical topics, red-teaming evaluations, and creative writing.
+- **Full Local Control & Privacy**: Keeps sensitive proprietary code, medical/legal notes, or unfiltered research completely local on your Windows PC with zero cloud moderation logging or external telemetry.
+- **Stronger Instruction & Role Compliance**: Follows explicit formatting, system prompts, and custom policy personas without boilerplate preambles.
+
+**Cons & Trade-Offs:**
+- **No Built-In Safety Net**: Because refusal directions have been orthogonalized/removed, the model will attempt to answer harmful, illegal, or unsafe requests verbatim unless external filtering is applied.
+- **Subtle Capability & Reasoning Drift**: Aggressive abliteration—especially when paired with lower-bit `Q3`/`Q4` quantization—can slightly degrade math, complex coding, calibration (higher confidence on hallucinations), or long-context coherence compared to the unablated base model.
+- **Higher Agentic & Prompt-Injection Risk**: When wired to local tools (shell, filesystem, browser, HTTP MCPs), low-refusal models are significantly more susceptible to following untrusted instructions embedded in web pages, files, or tool outputs.
+- **Inconsistent Community Packaging**: Community fine-tunes sometimes alter `chat_template.jinja`, break special reasoning tags, or omit MTP/Vision heads—verify outputs carefully before relying on them in production workflows.
 
 ---
 
