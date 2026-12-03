@@ -1,0 +1,31 @@
+# xinfer-swap.example.toml — On-demand multi-model switching for 16 GB Blackwell + 32 GB RAM PCs.
+# Run: xinfer-swap --config examples\configs\xinfer-swap.example.toml
+# Clients (Cursor, Claude Code, Open WebUI, Xinfer Desktop) point at http://127.0.0.1:8080/v1
+# and send "model": "qwen3.8-27b-uncensored" or "model": "qwen3.6-35b-a3b".
+
+[server]
+host = "127.0.0.1"
+port = 8080
+ttl_seconds = 900 # Auto-unload idle model after 15 minutes to free VRAM/RAM (0 disables)
+models_dir = "C:\\AI\\models"
+wcache_dir = "C:\\AI\\xinfer-wcache"
+disk_kv_dir = "C:\\AI\\xinfer-disk-kv"
+
+[models."qwen3.8-27b"]
+model_path = "C:\\AI\\models\\qwen3_8_27b_5080_v3.ninfer"
+config_path = "examples\\configs\\rtx5080-qwen3_8-27b-5080.toml"
+preset = "16GB Blackwell Dense 27B"
+aliases = ["qwen3.8", "qwen27b"]
+uncensored = false
+
+[models."qwen3.8-27b-uncensored"]
+model_path = "C:\\AI\\models\\qwen3_8_27b_uncensored_v3.ninfer"
+config_path = "examples\\configs\\rtx5080-qwen3_8-27b-5080.toml"
+preset = "16GB Blackwell Dense 27B (Abliterated)"
+uncensored = true
+
+[models."qwen3.6-35b-a3b"]
+model_path = "C:\\AI\\models\\qwen3_6_35b_a3b.ninfer"
+config_path = "examples\\configs\\rtx5080-qwen3_6-35b-a3b-moe.toml"
+preset = "16GB + 32GB MoE Offload"
+uncensored = false

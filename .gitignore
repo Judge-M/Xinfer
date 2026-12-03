@@ -78,3 +78,10 @@ profiles/
 *.toml
 !/ninfer.example.toml
 !/examples/configs/*.toml
+!/desktop/src-tauri/Cargo.toml
+
+# Desktop GUI & Installer staging
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+/dist/

@@ -271,7 +271,7 @@ int main(int argc, char** argv) {
     }
 
     ninfer::product::LoggingRuntime logging(
-        {.logger_name  = "ninfer",
+        {.logger_name  = "xinfer",
          .level        = cli.launch.logging.level,
          .presentation = ninfer::product::LogPresentation::Tool});
     const std::shared_ptr<spdlog::logger> logger = logging.logger();

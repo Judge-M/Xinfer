@@ -8,6 +8,7 @@ in the [weight table](../../README.md#get-weights). Flash Next and GLM require e
 
 | Configuration | Hardware | Per-request context limit | Active requests | Speculation |
 |---|---|---:|---:|---|
+| [Xinfer Multi-Model Switcher](xinfer-swap.example.toml) | Windows Gaming PC (16GB/12GB Blackwell + 32GB RAM) | Per-model | On-demand swap | Auto-managed |
 | [Qwen3.8-27B (16GB Blackwell)](rtx5080-qwen3_8-27b-5080.toml) | RTX 5080 / 5070 Ti / 5060 Ti 16GB + 32GB RAM | 65,536 | 1 | MTP3 |
 | [Qwen3.6-35B-A3B MoE Offload](rtx5080-qwen3_6-35b-a3b-moe.toml) | RTX 5080 / 5070 Ti / 5060 Ti 16GB + 32GB RAM | 32,768 | 1 | MTP3 |
 | [Qwen3.6-35B-A3B](rtx5090-qwen3_6-35b-a3b.toml) | RTX 5090 | 262,144 | 8 | MTP3 |
@@ -39,19 +40,25 @@ with the required components. The DFlash2 example requires the companion weights
 Conversion recipes and component selection are in the
 [conversion guide](../../docs/weight-conversion.md#glm-53-flash).
 
-## One device
+## One device (Windows Gaming PCs & Single-GPU)
 
-Copy an example to the repository root and edit `model.path`:
+Run multiple models behind one OpenAI/Anthropic endpoint with `xinfer-swap`:
 
-```bash
-cp examples/configs/rtx5090-qwen3_8-27b-nvfp4.toml ninfer.local.toml
-./build/rtx5090-release/apps/ninfer-serve --config ninfer.local.toml
+```powershell
+.\build\rtx5080-win-dev\bin\xinfer-swap.exe --config examples\configs\xinfer-swap.example.toml
 ```
 
-Use `build/dgx-spark-release/apps/` on Spark. For a single CLI request, use the same configuration:
+Or copy a single-model example to `xinfer.local.toml`, edit `model.path`, and launch `xinfer-serve`:
 
-```bash
-./build/rtx5090-release/apps/ninfer --config ninfer.local.toml \
+```powershell
+copy examples\configs\rtx5080-qwen3_8-27b-5080.toml xinfer.local.toml
+.\build\rtx5080-win-dev\bin\xinfer-serve.exe --config xinfer.local.toml
+```
+
+Use `xinfer.exe` with the same config for one-shot CLI generation:
+
+```powershell
+.\build\rtx5080-win-dev\bin\xinfer.exe --config xinfer.local.toml `
   --prompt "Explain speculative decoding." --max-tokens 2048
 ```
 

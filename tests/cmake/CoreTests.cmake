@@ -62,6 +62,7 @@ if(WIN32)
   if(NINFER_DIRECTSTORAGE)
     ninfer_add_test(ninfer_ds14_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../io/test_direct_storage_14.cpp"
       LIBRARIES ninfer_artifact ninfer_core)
+    set_target_properties(ninfer_ds14_test PROPERTIES OUTPUT_NAME xinfer_ds14_test)
     set_tests_properties(ninfer_ds14_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
   endif()
 else()

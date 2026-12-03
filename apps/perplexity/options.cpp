@@ -62,7 +62,7 @@ Options parse_options(int argc, char** argv) {
 }
 
 std::string usage_text() {
-    return product::startup_usage_text("ninfer-perplexity", product::EntryPoint::Perplexity) + R"(
+    return product::startup_usage_text("xinfer-perplexity", product::EntryPoint::Perplexity) + R"(
 perplexity:
   --corpus FILE / --text FILE
       Select a corpus manifest or one UTF-8 file. Exactly one is required.

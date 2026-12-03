@@ -190,7 +190,7 @@ int main(int argc, char** argv) {
     try {
         options = ninfer::perplexity::parse_options(argc, argv);
     } catch (const std::exception& error) {
-        std::cerr << "ninfer-perplexity: " << error.what() << '\n';
+        std::cerr << "xinfer-perplexity: " << error.what() << '\n';
         std::cerr << ninfer::perplexity::usage_text();
         return 1;
     }
@@ -200,7 +200,7 @@ int main(int argc, char** argv) {
     }
 
     ninfer::product::LoggingRuntime logging(
-        {.logger_name  = "ninfer-perplexity",
+        {.logger_name  = "xinfer-perplexity",
          .level        = options.launch.logging.level,
          .presentation = ninfer::product::LogPresentation::Tool});
     const std::shared_ptr<spdlog::logger> logger = logging.logger();

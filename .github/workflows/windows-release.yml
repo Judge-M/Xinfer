@@ -1,0 +1,99 @@
+name: Windows Release Build & Installer
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    env:
+      VCPKG_ROOT: C:\vcpkg
+      VCPKG_BINARY_SOURCES: "clear;nuget,GitHub,readwrite"
+
+    steps:
+      - name: Checkout Xinfer
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: "12.9.1"
+
+      - name: Setup Ninja & CMake
+        uses: lukka/get-cmake@latest
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Configure C++/CUDA Engine & CLI/Swap Tools
+        run: |
+          cmake -S . -B build/rtx5080-win-dev -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DNINFER_TARGET=rtx5090 `
+            -DNINFER_DIRECTSTORAGE=ON `
+            -DNINFER_BUILD_ENGINE=ON `
+            -DNINFER_BUILD_APPS=ON `
+            -DBUILD_TESTING=ON `
+            -DNINFER_BUILD_BENCHMARKS=OFF `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake"
+
+      - name: Build Xinfer Binaries & Tests
+        run: |
+          cmake --build build/rtx5080-win-dev --target xinfer xinfer-serve xinfer-swap xinfer-perplexity xinfer_swap_test ninfer_ds14_test --parallel
+
+      - name: Run CPU-Safe Swap & DirectStorage Tests
+        run: |
+          .\build\rtx5080-win-dev\bin\xinfer_swap_test.exe
+
+      - name: Build Xinfer Desktop GUI (Tauri v2)
+        working-directory: desktop
+        run: |
+          npm install
+          npx tauri build --no-bundle
+
+      - name: Stage Windows Release Folder
+        run: |
+          pwsh -File scripts/stage-release.ps1 -BinDir build/rtx5080-win-dev/bin -GuiExe desktop/src-tauri/target/release/xinfer-desktop.exe
+
+      - name: Create Portable Zip
+        run: |
+          Compress-Archive -Path dist/xinfer-win-x64/* -DestinationPath dist/Xinfer-win-x64-portable.zip -Force
+
+      - name: Build Inno Setup Installer (Xinfer-win-x64-setup.exe)
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y
+          }
+          & $iscc "/DAppVersion=0.1.0" "/DStageDir=..\dist\xinfer-win-x64" "/DOutputDir=..\dist" installer\xinfer.iss
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Xinfer-win-x64
+          path: |
+            dist/Xinfer-win-x64-setup.exe
+            dist/Xinfer-win-x64-portable.zip
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/Xinfer-win-x64-setup.exe
+            dist/Xinfer-win-x64-portable.zip

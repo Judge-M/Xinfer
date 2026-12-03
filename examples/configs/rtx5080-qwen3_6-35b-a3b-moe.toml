@@ -7,7 +7,7 @@
 [model]
 path = "C:\\AI\\models\\qwen3_6_35b_a3b.ninfer"
 vision = false
-weight_zstd_cache = "C:\\AI\\ninfer-wcache"
+weight_zstd_cache = "C:\\AI\\xinfer-wcache"
 
 [engine]
 max_context = 32768
@@ -20,7 +20,7 @@ cuda_graph = true
 
 [context_cache]
 prefix_reuse = true
-disk_path = "C:\\AI\\ninfer-disk-kv"
+disk_path = "C:\\AI\\xinfer-disk-kv"
 disk_capacity = "32GiB"
 disk_direct_storage = true
 disk_zstd = true

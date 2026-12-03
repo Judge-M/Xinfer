@@ -32,12 +32,12 @@ int main(int argc, char** argv) {
     try {
         options = ninfer::product::parse_serve_options(argc, argv);
     } catch (const std::invalid_argument& exception) {
-        std::cerr << "ninfer-serve: " << exception.what() << '\n';
+        std::cerr << "xinfer-serve: " << exception.what() << '\n';
         std::cerr << ninfer::product::startup_usage_text(argv[0],
                                                          ninfer::product::EntryPoint::Serve);
         return 1;
     } catch (const std::exception& exception) {
-        std::cerr << "ninfer-serve: " << exception.what() << '\n';
+        std::cerr << "xinfer-serve: " << exception.what() << '\n';
         return 1;
     }
     if (options.help_requested) {
@@ -47,7 +47,7 @@ int main(int argc, char** argv) {
     }
 
     ninfer::product::LoggingRuntime logging(
-        {.logger_name  = "ninfer-serve",
+        {.logger_name  = "xinfer-serve",
          .level        = options.launch.logging.level,
          .presentation = ninfer::product::LogPresentation::Service});
     const std::shared_ptr<spdlog::logger> logger = logging.logger();
