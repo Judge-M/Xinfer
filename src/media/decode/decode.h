@@ -13,6 +13,7 @@ namespace ninfer::media::decode {
 
 enum class ErrorKind {
     BudgetExceeded,
+    InvalidInput,
 };
 
 class Error final : public std::runtime_error {
@@ -41,6 +42,23 @@ struct Image {
     std::vector<std::uint8_t> rgb;
 };
 
+struct ImageInfo {
+    int width  = 0;
+    int height = 0;
+};
+
+enum class AlphaComposite : std::uint8_t {
+    Drop,
+    White,
+    Checkerboard8x8,
+};
+
+struct ImageDecodeOptions {
+    AlphaComposite alpha        = AlphaComposite::Drop;
+    bool apply_exif_orientation = true;
+    bool repair_jpeg_eoi        = false;
+};
+
 struct Video {
     int width        = 0;
     int height       = 0;
@@ -51,8 +69,39 @@ struct Video {
     std::vector<Image> frames;
 };
 
-Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy);
-Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
-                   int min_frames, int max_frames);
+struct VideoInfo {
+    int width          = 0;
+    int height         = 0;
+    int total_frames   = 0;
+    int sampled_frames = 0;
+    double fps         = 0.0;
+    double duration    = 0.0;
+    std::vector<int> indices;
+};
+
+struct VideoSource {
+    int total_frames           = 0;
+    double fps                 = 0.0;
+    double duration            = 0.0;
+    std::uint64_t coded_pixels = 0;
+};
+
+// A model selects unique source frames. A truncated tail is permitted only after minimum_frames.
+// Repetition and temporal padding belong to the model processor.
+struct VideoSelection {
+    VideoSource source;
+    std::vector<int> indices;
+    int minimum_frames = 1;
+};
+
+ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& policy,
+                        const ImageDecodeOptions& options = {});
+VideoSource probe_video(std::span<const std::uint8_t> bytes, const Policy& policy);
+VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& policy,
+                        const VideoSelection& selection);
+Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy,
+                   const ImageDecodeOptions& options = {});
+Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy,
+                   const VideoSelection& selection);
 
 } // namespace ninfer::media::decode

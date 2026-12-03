@@ -85,8 +85,8 @@ public:
     // Pre-allocates the persistent D3D12-CUDA VRAM staging buffer before KV capacity planning.
     bool prepare_device_staging();
 
-    // Releases D3D12 / DirectStorage device resources (e.g., right after weight materialization)
-    // so KV cache planning sees full GPU VRAM headroom. Subsequent device calls re-initialize lazily.
+    // Releases the D3D12-CUDA VRAM staging allocation and cached model file handles once weight
+    // streaming finishes so KV cache and CUDA Graphs can reclaim that VRAM.
     void release_device_resources() noexcept;
 
     // Closes any cached DirectStorage file handle for `path` (e.g., before updating a DiskKV file).

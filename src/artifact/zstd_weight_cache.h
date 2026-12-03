@@ -1,6 +1,7 @@
 #pragma once
 
-#include "artifact/reader.h"
+#include "artifact/formats.h"
+#include "artifact/framing.h"
 #include "core/io/direct_storage_14.h"
 
 #include <cstddef>

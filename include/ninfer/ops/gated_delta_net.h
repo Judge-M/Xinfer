@@ -1,9 +1,13 @@
 #pragma once
 
-#include "core/arena.h"
-#include "core/tensor.h"
+#include "ninfer/ops/ragged.h"
 
-#include <cuda_runtime.h>
+#include "core/arena.h"
+#include "core/device.h"
+#include "core/gdn_replay_records.h"
+#include "core/tensor.h"
+#include "core/record_view.h"
+
 
 #include <cstddef>
 #include <cstdint>
@@ -18,7 +22,6 @@ namespace ninfer::ops {
  */
 [[nodiscard]] std::size_t gated_delta_net_workspace_capacity_bytes(std::int32_t qk_heads,
                                                                    std::int32_t value_heads,
-                                                                   bool normalize_qk,
                                                                    std::int32_t min_tokens,
                                                                    std::int32_t max_tokens);
 
@@ -33,15 +36,14 @@ namespace ninfer::ops {
  *   ideal[:,h,t] = scale * S_h * q[:,qh,t].
  *
  * Shapes/dtypes are contiguous q/k BF16 [128,Hqk,T], v/out BF16 [128,Hv,T], g/beta FP32 [Hv,T],
- * and state FP32 [128,128,Hv], where Hqk>=1, Hv>=Hqk, and Hv%Hqk==0. `scale` is 1/sqrt(128). When
- * `normalize_qk` is true, the recurrent implementation consumes raw q/k and applies
+ * and state FP32 or BF16 [128,128,Hv], where Hqk>=1, Hv>=Hqk, and Hv%Hqk==0. `scale` is
+ * 1/sqrt(128). When `normalize_qk` is true, the Op consumes raw q/k and applies
  * x / sqrt(sum(x^2) + 1e-6) independently to every 128-element row before using it. When false,
- * q/k are consumed as supplied. The oracle evaluates the complete recurrence and `ideal` naively
- * in FP64 from the represented inputs and FP32 initial state. The BF16 out is promoted and
- * compared directly with that result; output storage rounding belongs to the Op's numerical
- * criterion, not the oracle. Recurrent implementations may apply the normalization directly;
- * chunked implementations may use private normalized staging. The corresponding private storage
- * is included by gated_delta_net_workspace_capacity_bytes when `normalize_qk` is true.
+ * q/k are consumed as supplied. The outputs approximate the complete recurrence above from
+ * represented inputs. Internal state accumulation remains FP32; BF16 state storage widens on entry
+ * and rounds once (RNE) on publication. Output storage is BF16. Scratch capacity is independent of
+ * normalize_qk and state dtype.
+ * `execution` supplies the stream and physical SM count for launch decomposition.
  * Inputs and out do not overlap state or one another. `ws` supplies transient storage reported by
  * gated_delta_net_workspace_capacity_bytes; scratch is scoped to the call. T may be any positive
  * value.
@@ -49,58 +51,69 @@ namespace ninfer::ops {
  * This overload reads and writes the same `ssm_state`, publishing the state after all T tokens.
  */
 void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
-                     const Tensor& beta, float scale, bool normalize_qk, WorkspaceArena& ws,
-                     Tensor& ssm_state, Tensor& out, cudaStream_t stream);
+                     const Tensor& beta, float scale, bool normalize_qk, MemoryArena& ws,
+                     Tensor& ssm_state, Tensor& out, CudaExecutionView execution);
 
 /**
- * Distinct-state form of the same recurrence. `ssm_state_out` receives the final state;
- * `ssm_state_in` and `ssm_state_out` may be disjoint or exactly the same storage. No other
- * arguments may overlap either state.
+ * Distinct-state form of the same recurrence. `ssm_state_out` receives the final state and must
+ * match `ssm_state_in` in dtype (FP32 or BF16); `ssm_state_in` and `ssm_state_out` may be disjoint
+ * or exactly the same storage. No other arguments may overlap either state.
  */
 void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
-                     const Tensor& beta, float scale, bool normalize_qk, WorkspaceArena& ws,
+                     const Tensor& beta, float scale, bool normalize_qk, MemoryArena& ws,
                      const Tensor& ssm_state_in, Tensor& ssm_state_out, Tensor& out,
-                     cudaStream_t stream);
+                     CudaExecutionView execution);
 
 /**
- * Snapshot form for B independent recurrences. q/k are contiguous BF16 [128,Hqk,W,B], v/out are
- * BF16 [128,Hv,W,B], g/beta are FP32 [Hv,W,B], and `ssm_states` is contiguous FP32
- * [128,128,Hv,Slots]. `initial_state_slots` and `snapshot_base_slots` are contiguous I32 [B].
- * `valid_columns` is either contiguous I32 [B], with every value in [1,W], or an empty Tensor
- * meaning every row has W valid columns. B=1 accepts every positive W; B=2..8 accepts W=1..16.
- *
- * Row b starts from initial_state_slots[b] and writes the state after valid column j to
- * snapshot_base_slots[b]+j. Invalid-tail output columns are exact BF16 zero and do not mutate
- * state. The caller reserves disjoint complete [base,base+W) intervals and prevents one row from
- * overwriting another row's initial slot; a row may overwrite its own initial slot after loading
- * it. This form uses no arena allocation and `ssm_states` is the only persistent state mutated.
+ * One-token update for B independent records. q/k are contiguous BF16 [128,Hqk,1,B],
+ * v/out BF16 [128,Hv,1,B], and g/beta FP32 [Hv,1,B]. Source and destination fields are dense
+ * same-dtype FP32 or BF16 [128,128,Hv] within caller-owned records, selected by device I64 [B]
+ * arena-relative byte offsets. B is positive. valid_columns is empty for dense rows or Device I32
+ * [B] with values 0 or 1. A zero row reads no input values, offsets or state, writes exact BF16
+ * zero output, and preserves every state field. Each live selected field must be 16-byte aligned
+ * and fully inside its arena.
+ * A row may update in place. Destinations are distinct and do not overwrite other active sources.
+ * Input/output tensors do not overlap selected state fields. This form uses no arena allocation.
  */
-void gated_delta_net_snapshot(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
-                              const Tensor& beta, float scale, bool normalize_qk,
-                              Tensor& ssm_states, const Tensor& valid_columns,
-                              const Tensor& initial_state_slots, const Tensor& snapshot_base_slots,
-                              Tensor& out, cudaStream_t stream);
+void gated_delta_net_batch_update(const Tensor& q, const Tensor& k, const Tensor& v,
+                                  const Tensor& g, const Tensor& beta, float scale,
+                                  bool normalize_qk, ConstStateFieldView source_state,
+                                  StateFieldView destination_state, const Tensor& valid_columns,
+                                  Tensor& out, CudaExecutionView execution);
 
 /**
- * Op: gated_delta_net_replay_record
+ * Evaluates B independent normalized Gated DeltaNet recurrences from read-only initial_state.
+ * q/k are BF16 [128,Hq,T,B], v/out BF16 [128,Hv,T,B], and g/beta FP32 [Hv,T,B].
+ * initial_state selects dense FP32 or BF16 [128,128,Hv] fields using device I64 [B] record byte
+ * offsets. Every live selected field is 16-byte aligned and in bounds. B>0, T=2..16; (Hq,Hv) is
+ * one of (16,32), (16,48), (8,24). scale is 1/sqrt(128).
  *
- * Evaluates B independent normalized Gated DeltaNet recurrences from absolute state-pool slots
- * without modifying any state. q/k are BF16 [128,Hq,T,B], v/out are BF16 [128,Hv,T,B], g/beta
- * are FP32 [Hv,T,B], and ssm_states is FP32 [128,128,Hv,S]. The ReplaySSM execution domain is
- * B=1..8 and T=2..16, with Hq=16 and Hv in {32,48}. scale is 1/sqrt(128).
- *
- * valid_columns is empty for dense rows or device I32 [B], with every caller-supplied extent in
- * [1,T]. initial_state_slots is device I32 [B] containing absolute slots in [0,S). For each valid
- * transition, key_record BF16 [128,Hq,T,B], value_record BF16 [128,Hv,T,B], and gate_record FP32
- * [2,Hv,T,B] receive bit-preserving copies of raw k, v, and {g,beta}. The invalid record suffix is
- * unchanged, while the invalid out suffix is exact BF16 zero. Inputs, state, records, and out are
- * pairwise non-overlapping.
+ * valid_columns is empty for dense rows or device I32 [B] with values n[b] in [0,T]. Each row
+ * evaluates n[b] steps. Its BF16 readouts approximate the mathematical recurrence above, and
+ * private transition records bind that prefix to the initial state S0 for GdnReplayFoldPlan.
+ * A zero row reads no q/k/v/g/beta, state offsets or state. Invalid record suffixes are
+ * untouched and invalid output suffixes are exact BF16 +0. Inputs, selected state fields,
+ * records, output and metadata are disjoint.
  */
 void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tensor& v,
                                    const Tensor& g, const Tensor& beta, float scale,
-                                   const Tensor& ssm_states, const Tensor& valid_columns,
-                                   const Tensor& initial_state_slots, Tensor& key_record,
-                                   Tensor& value_record, Tensor& gate_record, Tensor& out,
-                                   cudaStream_t stream);
+                                   ConstStateFieldView initial_state, const Tensor& valid_columns,
+                                   GdnRecurrenceRecordView records, Tensor& out,
+                                   CudaExecutionView execution);
+
+
+// Packed recurrence. Q/K are BF16 [128,Hqk,N], V/out BF16 [128,Hv,N], and G/beta
+// FP32 [Hv,N]. Device I64 [S] byte offsets select independent same-dtype FP32 or BF16 [128,128,Hv]
+// fields. The caller guarantees alignment to 16 bytes and disjoint destination fields.
+// A destination may exactly alias its own source. Other selected state and write
+// relationships follow gated_delta_net_batch_update.
+void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
+                     const Tensor& beta, float scale, bool normalize_qk,
+                     const RaggedSequenceView& ragged, MemoryArena& ws,
+                     ConstStateFieldView source_state, StateFieldView destination_state,
+                     Tensor& out, CudaExecutionView execution);
+[[nodiscard]] std::size_t gated_delta_net_ragged_workspace_capacity_bytes(
+    std::int32_t qk_heads, std::int32_t value_heads, std::int32_t min_tokens,
+    std::int32_t max_tokens, std::int32_t min_segments, std::int32_t max_segments);
 
 } // namespace ninfer::ops

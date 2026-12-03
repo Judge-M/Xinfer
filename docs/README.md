@@ -1,99 +1,61 @@
 # NInfer documentation
 
-Start with the [project README](../README.md) for the validated RTX 5080 profile, official artifact, serving settings and release status.
+Start with the [project README](../README.md) to build NInfer, download a published artifact, and
+run the CLI or HTTP server.
 
-## RTX 5080 true-128K project guides
-
-| Document | Purpose |
-|---|---|
-| [Qwen3.8-27B RTX 5080 v1.5 release](RELEASE_QWEN3.8_27B_RTX5080_V1.5.md) | current production release: CUDA 13.4/R615, Blackwell Q3/A8 retune, canonical ninfer_bench corpus and chunk 1792 |
-| [Qwen3.8-27B RTX 5080 v1.4 release](RELEASE_QWEN3.8_27B_RTX5080_V1.4.md) | historical production release: host-mapped embeddings, CUDA Graph, realistic 118K benchmark and Vision-2048 headroom |
-| [Qwen3.8-27B RTX 5080 v1.3 release](RELEASE_QWEN3.8_27B_RTX5080_V1.3.md) | historical v1.3 production runtime, thinking-budget and rolling-tool checkpoint behavior |
-| [Validated manifest](VALIDATED_MANIFEST.md) | immutable model/binary identities and commit-scoped qualification records |
-| [True 128K + Vision on RTX 5080](VISION_128K.md) | current v1.5 Vision-2048 production profile plus historical memory validation |
-| [Reproducibility](REPRODUCIBILITY.md) | exact model revisions, build path, hashes and runtime settings |
-| [Benchmarks](BENCHMARKS.md) | canonical workflow-118k-v1 results, CUDA Graph A/B, historical long-context and multimodal results |
-| [Memory profile](MEMORY_PROFILE.md) | v1.4 host-mapped embedding headroom, CUDA Graph allowance, mixed quantization and Vision fit |
-| [Upstream sync status](UPSTREAM_SYNC_STATUS.md) | selective semantic-port ledger, production-relevance policy and pending upstream work |
-| [Technical deep dive](TECHNICAL_DEEP_DIVE.md) | architecture and optimization details |
-| [Failures and lessons](FAILURES_AND_LESSONS.md) | dead ends, regressions and recovery work |
-| [History](HISTORY.md) | chronological engineering journey |
-| [Publishing and sharing](PUBLISHING_AND_SHARING.md) | official distribution locations and public-release guidance |
-
-## Official RTX 5080 artifact
-
-The project-maintained public artifact is:
-
-**[ninfer-5080/Qwen3.8-27B-RTX5080](https://huggingface.co/ninfer-5080/Qwen3.8-27B-RTX5080)**
-
-```text
-file:   qwen3_8_27b.ninfer
-bytes:  16461267456
-SHA256: c4a7e9ab593a7f42d58208fa0065d67a82d61921107686cc9f6ed1ec6b050e21
-```
-
-This is the canonical validated artifact for the RTX 5080 true-128K profile. Runtime releases may advance independently while continuing to use the same model artifact.
-
-## General user guides
+## User guides
 
 | Document | Purpose |
 |---|---|
-| [Constrained decisions](CONSTRAINED_DECISIONS_USAGE.md) | current C++ finite-decision API, multi-token tries, dependencies, result semantics and backend limitations |
-| [CLI](cli.md) | text, chat-history, image/video input, output streams, sampling, MTP and common runtime options |
-| [HTTP serving](serving.md) | OpenAI Responses/Chat Completions, Anthropic Messages, state, streaming, token counting, authentication, tools and multimodal input |
-| [Performance](performance.md) | general performance results and reproduction commands |
-| [CLI examples](../examples/cli/) | committed text, multimodal, thinking, long-decode and long-context inputs |
+| [Startup configuration](startup-configuration.md) | shared CLI/serve TOML schema, defaults, overrides, resource controls and startup display |
+| [Deployment configurations](../examples/configs/) | RTX 5090, single Spark and dual-Spark TOML examples |
+| [CLI](cli.md) | text, chat-history, image/video input, output streams, sampling, speculative decoding, and common runtime options |
+| [HTTP serving](serving.md) | OpenAI Responses/Chat Completions, Anthropic Messages, state, streaming, token counting, authentication, and tool calls |
+| [Dashboard](../dashboard/README.md) | independent monitoring service, shared history, deployment and display semantics |
+| [Performance](performance.md) | RTX 5090 measurement coverage, per-model serving results, methodology, and publication rules |
+| [Weight conversion](weight-conversion.md) | official recipes, custom formats and sources, conversion methods, optional components and artifact output |
+| [Perplexity](perplexity.md) | fixed-corpus and custom-text causal perplexity, comparison rules, progress, and reports |
+| [CLI examples](../examples/cli/) | committed text, multimodal, thinking, long-decode, and long-context inputs |
 
-The executable `--help` output remains the exact source for command-line option spelling and defaults.
+The executable `--help` output is the exact source for command-line option spelling and defaults.
 
-Architecture/history for constrained decisions is recorded in
-[CONSTRAINED_DECISIONS.md](CONSTRAINED_DECISIONS.md) and the linked V2 ADR and
-milestone documents. Use the current usage guide above for implemented behavior.
+Published artifact downloads are listed in the [project README](../README.md).
+[Versioned model cards](../model-cards/) own each artifact's identity, provenance and evaluation results.
 
-## Other upstream/community model artifacts
+## Internal architecture
 
-These are separate from the project-maintained RTX 5080 artifact above:
+内部文档记录跨模块设计、重要数值取舍和开发方法。具体类型、接口、支持几何与 codec
+以所属代码为准，不在文档维护重复声明。
 
-| Model | Weights | Download | Versioned model card source |
-|---|---|---|---|
-| Qwen3.6-27B | `groupwise-int` | [Hugging Face](https://huggingface.co/neroued/Qwen3.6-27B-NInfer) | [model card](../model-cards/Qwen3.6-27B-NInfer/README.md) |
-| Qwen3.6-27B | `nvfp4` | [Hugging Face](https://huggingface.co/neroued/Qwen3.6-27B-nvfp4-NInfer) | [model card](../model-cards/Qwen3.6-27B-nvfp4-NInfer/README.md) |
-| Qwen3.8-27B | `groupwise-int` | [Hugging Face](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) | [model card](../model-cards/Qwen3.8-27B-NInfer/README.md) |
-| Qwen3.8-27B | `nvfp4` | [Hugging Face](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer) | [model card](../model-cards/Qwen3.8-27B-nvfp4-NInfer/README.md) |
-| Qwen3.6-35B-A3B | `groupwise-int` | [Hugging Face](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) | [model card](../model-cards/Qwen3.6-35B-A3B-NInfer/README.md) |
+| Document | Responsibility |
+|---|---|
+| [Engine architecture](maintainer/engine-architecture.md) | 所有权、启动预算、请求与执行事务、提交和退役 |
+| [Concurrent execution](maintainer/concurrent-execution.md) | 驻留容量、逻辑成员、Graph 桶、ADP 行映射与 padding |
+| [Distributed execution](maintainer/distributed-execution.md) | 集中调度、rank 准备、控制与数据通信、完整完成与失败 |
+| [Context management](maintainer/context-management.md) | KV/State 统一容量、身份、预留、前缀策略、ADP 与恢复 |
+| [Frontend](maintainer/frontend.md) | 模型策略与共享文本/媒体基础、输入身份、输出与 grammar 事务 |
+| [Weights and loading](maintainer/weights-and-loading.md) | 表示、绑定、转换、保值分片物化与 backing |
+| [Qwen3.5](maintainer/qwen3_5-model.md) | Dense/MoE、Main/MTP/DFlash、Vision 与状态组合 |
+| [Qwen4Exp](maintainer/qwen4_exp-model.md) | Flash Next、HC/QSA/PLE、量化、TP/EP 与执行组合 |
+| [GLM5Next](maintainer/glm5next-model.md) | KDA/MLA/mHC、权重表示、ADP、MTP/DFlash2、Vision 与 Graph |
+| [Inkling2](maintainer/inkling2-model.md) | Looped Block-AttnRes、短卷积相对注意力、NVFP4_MUL/MXFP8 MoE、DSpark、PE-Lang Vision 与 Graph |
+| [Speculative execution](maintainer/speculative-decoding.md) | 自适应验证长度与启动校准、MTP 对齐、ReplaySSM、DFlash/DFlash2 与 DSpark 分布与接受前缀 |
+| [Expert cache](maintainer/expert-weight-cache.md) | 固定与流式缓存、CPU/GPU 分工、上传和消费寿命 |
+| [Observability](maintainer/observability.md) | 时间和资源口径、测量窗口、rank 统计与日志边界 |
+| [Op development](maintainer/op-development.md) | 语义、实现组织、数值验证与调优方法 |
+| [Build system](maintainer/build-system.md) | Target、编译与链接、源码和依赖归属 |
 
-## Repository-local guides
+## Development tools
 
-- [Benchmarks](../bench/README.md)
-- [Tests](../tests/README.md)
-- [Maintainer tools](../tools/README.md)
-- [Capability evaluation](../eval/README.md)
+- [Tests](../tests/README.md)：测试组织、筛选与真实模型检查。
+- [Benchmarks](../bench/README.md)：Engine/Op 微测、roofline 与外部 profiling。
+- [Tools](../tools/README.md)：转换检查、Serve runners 与带宽工具入口。
+- [Capability evaluation](../eval/README.md)：API 评测、并发与结果恢复。
 
-## Maintainer references
+## Open work
 
-The active references under [`maintainer/`](maintainer/) record current architecture, model, artifact and maintenance contracts. These files are not additional user workflows or installed API documentation.
+[未完成事项](issue-checklist.md)保留待处理问题与 MLA 性能工作。
+Qwen4-27B 的[架构与量化](designs/qwen4-27b-rtx5090.md)保留独立预研的几何假设与表示选择。
+Inkling-2-Mini 的[扩展 Op 规范](designs/inkling2-extended-ops-rtx5090.md)、[新增 Op 规范](designs/inkling2-new-ops-rtx5090.md)与[整模接入方案](designs/inkling2-model-integration-rtx5090.md)保留 RTX 5090 算子合同与接入设计记录；已实现的架构说明见 [Inkling2](maintainer/inkling2-model.md)。
 
-Runtime and Op references:
-
-- [Small-scale concurrent inference architecture](maintainer/concurrent-inference-architecture.md)
-- [Paged KV context storage, ownership, and capacity model](maintainer/paged-kv-cache.md)
-- [Op admission, contracts, ownership, qualification, and performance rules](maintainer/op-development.md)
-- [ReplaySSM GDN technical reference](maintainer/replayssm-gdn.md)
-- [Linear benchmark contract and registered suites](maintainer/linear-benchmark.md)
-- [Embedding host residency](maintainer/embedding-host-offload.md)
-
-Artifact and model references:
-
-- [NInfer artifact container](maintainer/artifact-container.md)
-- [Persistent tensor numeric formats](maintainer/tensor-formats.md)
-- [Persistent storage layouts](maintainer/storage-layouts.md)
-- [Qwen3.6-27B model semantics](maintainer/qwen3.6-27b-model.md)
-- [Qwen3.6-27B artifact contracts, including NVFP4](maintainer/qwen3.6-27b-artifact.md)
-- [Qwen3.8-27B DFlash2 mathematics and Engine state contract](maintainer/qwen3.8-27b-dflash2.md)
-- [Qwen3.8-27B artifact contracts, including the NVFP4 target](maintainer/qwen3.8-27b-artifact.md)
-- [Qwen3.6-35B-A3B model semantics](maintainer/qwen3.6-35b-a3b-model.md)
-- [Qwen3.6-35B-A3B artifact contracts](maintainer/qwen3.6-35b-a3b-artifact.md)
-
-Pending implementation work:
-
-- [Softmax Attention organization and migration](maintainer/softmax-attention.md) describes the single target state for an unfinished source/public-contract cutover; it is not the current implementation map.
+Qwen3.8-Flash-Next 使用 Qwen4Exp；Qwen3.8-27B 使用 Qwen3.5；Inkling-2-Mini 使用 Inkling2。

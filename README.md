@@ -1,336 +1,276 @@
-# ninfer-windows-ds14
+# NInfer (Windows RTX 5080 + DirectStorage 1.4.0)
 
-Windows x64 + **DirectStorage 1.4.0** fork of **NInfer**, targeted at running **RTX 5080 (16 GB, Blackwell / CUDA 13.5)** deployments and supporting the full NInfer `.ninfer` model family natively on Windows.
+> Native C++/CUDA LLM & VLM inference engine for **Windows x64 (`CUDA 13.5`, `sm_120a`)**, tuned for the **16 GiB NVIDIA GeForce RTX 5080**, RTX 5090, and DGX Spark, featuring **Microsoft DirectStorage 1.4.0** (`DSTORAGE_SDK_VERSION == 400`) GPU Zstd weight streaming and persistent L3 NVMe Disk KV caching.
 
-> [!NOTE]
-> Benchmarks and performance numbers are omitted from this README because upstream results are not from this fork. For upstream benchmarks, evaluation suites, and historical release records, see the original repository: **[Neroued/ninfer](https://github.com/Neroued/ninfer)**.
+This repository ports upstream [Neroued/ninfer](https://github.com/Neroued/ninfer) to native Windows (`MSVC` + `CUDA 13.5` Blackwell `sm_120a`) while preserving **every upstream model architecture**—including large MoE models with CPU expert offload (`Qwen3.8-Flash-Next`, `Qwen3.6-35B-A3B`), `GLM-5.3-Flash`, and `Inkling-2-Mini`—alongside **16 GiB RTX 5080** support for **Qwen3.6-27B** and **Qwen3.8-27B**.
 
----
-
-## What this fork adds
-
-- **Windows x64 + MSVC + CUDA 13.5 (`sm_120a`) port**: CMake presets (`rtx5080-win-release`, `rtx5080-win-dev`), build helpers (`scripts\win-configure.cmd`, `scripts\win-build.cmd`), Win32 shareable `MappedFile` handles (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`), and vcpkg integration (`ffmpeg`, `curl`, `utf8proc`, `zstd`).
-- **DirectStorage 1.4.0 integration** (`third_party/directstorage-1.4.0/`):
-  - NVMe-to-GPU weight streaming into CUDA device arenas with automatic WDDM memory-budget handling on Windows.
-  - Optional GPU-decompressed Zstd weight cache (`--weight-zstd-cache` / `NINFER_WEIGHT_ZSTD_CACHE`).
-  - Persistent L3 NVMe DirectStorage KV + GDN linear-attention state checkpointing across requests and process restarts (`--disk-kv-path`, `--disk-kv-capacity`, `--disk-kv-directstorage`, `--disk-kv-zstd`).
-- **Expanded RTX 5080 16 GB support**:
-  - **Qwen3.8-27B** (`groupwise-int-5080`) with Vision, MTP, and DFlash2 support.
-  - **Qwen3.6-27B** (`groupwise-int-5080`) — ported to the same 16 GB mixed Q3/Q4/Q5/W8 layout in both the C++ runtime and Python converter (`--profile groupwise-int-5080`).
+NInfer runs text and multimodal (image/video) inference through a standalone CLI (`ninfer`), OpenAI- and Anthropic-compatible HTTP server (`ninfer-serve`), and offline perplexity evaluator (`ninfer-perplexity`), with CUDA Graph decode, speculative decoding (`MTP`, `DFlash`, `DFlash2`, `DSpark`), grammar/JSON-schema/regex constrained generation, and cross-request prefix reuse.
 
 ---
 
-## Supported Models & Artifacts
+## Key Features & RTX 5080 / DirectStorage 1.4.0 Additions
 
-NInfer runs self-contained **`.ninfer`** artifacts (not GGUF, Safetensors, or Hugging Face folders). Every compiled binary (`ninfer.exe`, `ninfer-serve.exe`) automatically dispatches from the artifact's embedded `identity.model_id` and `identity.weights_id`.
-
-| Model | `model_id` | `weights_id` Profiles | Features | RTX 5080 (16 GB) Fit | How to Obtain |
-|---|---|---|---|---|---|
-| **Qwen3.8-27B** | `qwen3.8-27b` | `groupwise-int-5080` *(5080)*<br>`groupwise-int` *(24 GB+)*<br>`nvfp4` *(24 GB+)* | Text, Vision (Image/Video), Tools, Thinking, MTP, DFlash2 | **Yes** (`groupwise-int-5080` + `--kv-dtype q4 --embedding-host`) | Prebuilt: [ninfer-5080/Qwen3.8-27B-RTX5080](https://huggingface.co/ninfer-5080/Qwen3.8-27B-RTX5080)<br>24 GB+: [neroued/Qwen3.8-27B-NInfer](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) · [NVFP4](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer)<br>Or convert locally (see below) |
-| **Qwen3.6-27B** | `qwen3.6-27b` | `groupwise-int-5080` *(5080, default in fork)*<br>`groupwise-int` *(24 GB+)*<br>`nvfp4` *(24 GB+)* | Text, Vision (Image/Video), Tools, Thinking, MTP | **Yes** (`groupwise-int-5080` + `--kv-dtype q4 --embedding-host`) | Convert locally with `tools.convert.qwen3_6_27b.convert --profile groupwise-int-5080`<br>24 GB+: [neroued/Qwen3.6-27B-NInfer](https://huggingface.co/neroued/Qwen3.6-27B-NInfer) · [NVFP4](https://huggingface.co/neroued/Qwen3.6-27B-nvfp4-NInfer) |
-| **Qwen3.5-9B** | `qwen3.5-9b` | `groupwise-int` | Text, Vision (Image/Video), Tools, Thinking, MTP | **Yes** (fits comfortably with plenty of KV headroom) | Convert locally with `tools.convert.qwen3_5_9b.convert` |
-| **Qwen3.6-35B-A3B** *(MoE)* | `qwen3.6-35b-a3b` | `groupwise-int` | Text, Vision (Image/Video), Tools, Thinking, MTP, DFlash *(text-only)* | **No** (exceeds 16 GB VRAM; for 24–32 GB+ GPUs such as RTX 5090) | Prebuilt: [neroued/Qwen3.6-35B-A3B-NInfer](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer)<br>Or convert with `tools.convert.qwen3_6_35b_a3b.convert` |
-
-> [!TIP]
-> All registered models share a **262,144-token** native context architecture (`--max-context` up to 262,144 where VRAM allows). On a 16 GB RTX 5080 running Windows, use `groupwise-int-5080` artifacts with `--kv-dtype q4` and `--embedding-host` for 27B models.
-
----
-
-## Converting Hugging Face Checkpoints to `.ninfer`
-
-If you have local Hugging Face BF16 weights (e.g. standard Qwen releases or fine-tunes / uncensored derivatives), convert them to `.ninfer` with Python + PyTorch (`tools\convert\`).
-
-### Qwen3.6-27B (RTX 5080 16 GB profile)
-
-```cmd
-python -m tools.convert.qwen3_6_27b.convert ^
-  --model C:\path\to\Qwen3.6-27B ^
-  --out C:\path\to\qwen3_6_27b_5080.ninfer ^
-  --profile groupwise-int-5080
-```
-
-- `--profile groupwise-int-5080` is the default in this fork (mixed Q3/Q4/Q5/W8 layout sized for 16 GB VRAM).
-- Pass `--profile groupwise-int` to build the standard higher-precision profile for >=24 GB GPUs.
-- For Blackwell `nvfp4` (higher VRAM targets), use `python -m tools.convert.qwen3_6_27b.convert_nvfp4 --model ... --nvfp4-model ... --out ...`.
-
-### Qwen3.8-27B (RTX 5080 16 GB profile)
-
-```cmd
-python -m tools.convert.qwen3_8_27b.convert ^
-  --model C:\path\to\Qwen3.8-27B ^
-  --dflash2-model C:\path\to\Qwen3.8-27B-DFlash2 ^
-  --out C:\path\to\qwen3_8_27b_5080.ninfer
-```
-
-- If system RAM is constrained (<32 GB RAM), use the row-chunked low-memory converter (`convert_lowmem`), which produces byte-identical output on CPU or GPU:
-
-```cmd
-python -m tools.convert.qwen3_8_27b.convert_lowmem ^
-  --model C:\path\to\Qwen3.8-27B ^
-  --dflash2-model C:\path\to\Qwen3.8-27B-DFlash2 ^
-  --out C:\path\to\qwen3_8_27b_5080.ninfer ^
-  --device cpu
-```
-
-- For `nvfp4` (`Qwen3.8-27B`), use `python -m tools.convert.qwen3_8_27b.convert_nvfp4 --model ... --quantized-model ... --dflash2-model ... --out ...`.
-
-### Qwen3.5-9B
-
-```cmd
-python -m tools.convert.qwen3_5_9b.convert ^
-  --model C:\path\to\Qwen3.5-9B ^
-  --out C:\path\to\qwen3_5_9b.ninfer
-```
-
-### Qwen3.6-35B-A3B (MoE, >16 GB VRAM)
-
-```cmd
-python -m tools.convert.qwen3_6_35b_a3b.convert ^
-  --model C:\path\to\Qwen3.6-35B-A3B ^
-  --dflash-model C:\path\to\Qwen3.6-35B-A3B-DFlash ^
-  --out C:\path\to\qwen3_6_35b_a3b.ninfer
-```
-
-*(Conversion also writes a companion `<model>.ninfer.conversion.json` provenance manifest.)*
+- **Full Multi-Architecture Codebase Preserved**:
+  - `Qwen3.6-27B` & `Qwen3.8-27B` (`qwen3_5`), `Qwen3.6-35B-A3B` (`qwen3_5_moe`), `Qwen3.8-Flash-Next` (`qwen4_exp`), `GLM-5.3-Flash` (`glm5next`), and `Inkling-2-Mini` (`inkling2`).
+  - Automatic `HostExperts` CPU offload + GPU expert LRU caching for MoE models (`Qwen3.6-35B-A3B` and `Qwen3.8-Flash-Next`), plus disk/device paged NF4 PLE streaming (`Qwen3.8-Flash-Next`).
+- **16 GiB RTX 5080 Dense-27B Support (`Q3` / `Q4` / `Q5` / `Q8`)**:
+  - Dedicated `qwen3_6_27b_5080` and `qwen3_8_27b_5080` mixed-precision recipes (~3.95 BPW: `Q3_G64_FP16` MLP `gate_up`, `Q4_G64_FP16` MLP `down` / output heads / sensitive attention & GDN projections, `Q5_G64_FP16` / `Q8_G32_FP16` remaining projections and MTP).
+  - `--embedding-host`: Pins the ~795 MiB `Q5_G64_FP16` text token embedding table in host RAM (UVA/zero-copy CUDA kernels), freeing ~795 MiB of dedicated RTX 5080 VRAM for KV cache.
+  - High-density quantized KV options: `--kv-dtype nvfp4` (with CLI aliases `q4` / `int4`) and `--kv-dtype k8v4`, enabling 128K+ context windows on 16 GiB cards without neutering model weights.
+  - Windows WDDM `cudaMemGetInfo()` throttling fallback and eager DirectStorage staging release after model load so KV/Graph planning can use physical free VRAM safely.
+- **DirectStorage 1.4.0 (`DSTORAGE_SDK_VERSION == 400`)**:
+  - **NVMe-to-VRAM Zstd Weight Streaming (`--weight-zstd-cache DIR`)**: Builds 16 MiB Zstd chunks (`.ds14zst`) on first load using DirectStorage's Zstd codec and streams directly into CUDA VRAM via `DirectStorage14Engine` + D3D12-CUDA shared memory + external semaphore synchronization.
+  - **Persistent L3 NVMe Disk KV Cache (`--disk-kv-path DIR`)**: Persists Zstd-compressed KV pages and GDN/SSM state checkpoints (`.dckpt`) across RAM eviction and process restarts, restoring pages directly to GPU VRAM via DirectStorage 1.4.0.
+  - **Windows Host Async I/O (`DirectReadQueue`)**: Uses `IDStorageQueue4` via `IDStorageFactory1::CreateQueue1` in place of Linux `io_uring`.
 
 ---
 
-## Building on Windows x64
+## Supported Models & Deployments
 
-### Prerequisites
+| Model | Architecture | Deployment Target | Speculative Backends |
+|---|---|---|---|
+| **Qwen3.6-27B / Qwen3.8-27B (`5080`)** | Qwen3.5 Dense | **RTX 5080 (16 GiB)** with `--embedding-host --kv-dtype nvfp4` (`q4`), or RTX 5090 | `mtp`; `dflash2` (Qwen3.8-27B with companion weights) |
+| **Qwen3.6-27B / Qwen3.8-27B (`groupwise-int` / `nvfp4`)** | Qwen3.5 Dense | RTX 5090 (32 GiB) or RTX 5080 (reduced context) | `mtp`; `dflash2` (Qwen3.8-27B) |
+| **Qwen3.6-35B-A3B** | Qwen3.5 MoE | **RTX 5080 (CPU expert offload)** / RTX 5090 (resident or CPU offload) | `mtp` or `dflash` |
+| **Qwen3.8-Flash-Next** | Qwen4Exp (512 experts, PLE) | **RTX 5080 / RTX 5090** (CPU expert offload + disk PLE; requires large system RAM) / 1–2 DGX Sparks | `mtp` |
+| **GLM-5.3-Flash** | GLM5Next | Two DGX Sparks (`TP2 + attention DP2`, optional `EP2`) | `mtp` or `dflash2` |
+| **Inkling-2-Mini** | Inkling2 | **RTX 5080** / RTX 5090 (`nvfp4_mul` / `mxfp8`) | `dspark` (`K=7`) |
 
-- **GPU**: NVIDIA RTX 5080 16 GB (or other Blackwell / CUDA-capable GPU) + current NVIDIA driver
-- **CUDA Toolkit**: 13.5
-- **Compiler / Tools**: Visual Studio 2022 (or Build Tools 2022) with Desktop development with C++, CMake 3.28+, Ninja, vcpkg (`VCPKG_ROOT` / manifest mode)
-- **DirectStorage 1.4.0**: Bundled under `third_party\directstorage-1.4.0\`
+All models support text generation, Vision (`--vision`; image-only on Inkling-2-Mini), tool calling, structured/constrained decoding, and offline perplexity (`ninfer-perplexity`). Vision and speculative components must be present in the `.ninfer` artifact and enabled at startup.
 
-### Configure, Build, and Test
+---
 
-```cmd
+## Build Instructions
+
+### Windows x64 (RTX 5080 / Blackwell `sm_120a` + DirectStorage 1.4.0)
+
+**Prerequisites**:
+- Visual Studio 2022 Build Tools (`MSVC` C++20) + Windows 11 SDK
+- CUDA Toolkit 13.5 (`sm_120a`), CMake 3.28+, Ninja
+- [vcpkg](https://github.com/microsoft/vcpkg) (`x64-windows` manifest in `vcpkg.json`: `curl`, `libjpeg-turbo`, `ffmpeg[zlib]`, `zlib`, `pkgconf`)
+- Microsoft DirectStorage 1.4.0 SDK (vendored under `third_party/directstorage-1.4.0/`)
+
+```powershell
+git clone https://github.com/Judge-M/ninfer-windows-ds14.git
+cd ninfer-windows-ds14
+
+# Configure and build from an x64 Native Tools Command Prompt (or use the helper scripts):
 scripts\win-configure.cmd
-scripts\win-build.cmd --target ninfer ninfer-serve ninfer_ds14_test ninfer_device_test
+scripts\win-build.cmd --target ninfer ninfer-serve ninfer-perplexity ninfer_ds14_test
+
+# Or via CMake presets directly:
+# cmake --preset rtx5080-win-dev
+# cmake --build build/rtx5080-win-dev --target ninfer ninfer-serve ninfer-perplexity ninfer_ds14_test
+
+# Verify DirectStorage 1.4.0 GPU Zstd weight cache + L3 Disk KV on your GPU:
+.\build\rtx5080-win-dev\bin\ninfer_ds14_test.exe
 ```
 
-Or via CMake presets (`rtx5080-win-release` or `rtx5080-win-dev`):
+Executables and required DLLs (`dstorage.dll`, `dstoragecore.dll`, and vcpkg runtime DLLs) are staged in `build\rtx5080-win-dev\bin\`:
+- `ninfer.exe` — Single-request CLI
+- `ninfer-serve.exe` — OpenAI/Anthropic HTTP server + `/monitor/*` dashboard API
+- `ninfer-perplexity.exe` — Offline perplexity evaluator
+- `ninfer_ds14_test.exe` — DirectStorage 1.4.0 hardware & L3 Disk KV test suite
 
-```cmd
-cmake --preset rtx5080-win-dev
-cmake --build --preset rtx5080-win-dev --target ninfer ninfer-serve ninfer_ds14_test ninfer_device_test
+Use the `rtx5080-win-release` CMake preset to build product binaries without test targets.
+
+### Linux (RTX 5090 and DGX Spark)
+
+```bash
+cmake --preset rtx5090-release   # or dgx-spark-release
+cmake --build build/rtx5090-release -j
 ```
 
-Outputs are written to `build\rtx5080-win-dev\apps\` (`ninfer.exe`, `ninfer-serve.exe`, plus staged DirectStorage/CUDA/vcpkg DLLs) and `build\rtx5080-win-dev\tests\`.
-
-Run the unit checks to verify CUDA and DirectStorage 1.4.0:
-
-```cmd
-build\rtx5080-win-dev\tests\ninfer_ds14_test.exe
-build\rtx5080-win-dev\tests\ninfer_device_test.exe
-```
+For two-node DGX Spark distributed deployments, add `-DNINFER_ENABLE_DISTRIBUTED=ON` (with NCCL + `libibverbs-dev`). See [docs/startup-configuration.md](docs/startup-configuration.md#distributed-deployment).
 
 ---
 
-## Runtime Concepts & RTX 5080 Memory Tuning
+## Models, Conversion & Upgrading v2 Artifacts
 
-NInfer freezes all GPU allocations at Engine startup based on the flags you pass:
+### Official Pre-Converted v3 Downloads
 
-1. **Embedding placement (`--embedding-host`)**: Keeps the large vocabulary token-embedding table in pinned system RAM so CUDA kernels fetch needed rows over PCIe/UVA, freeing ~795 MiB of VRAM on 27B models for KV cache and Vision. Required for long-context 27B runs on 16 GB GPUs.
-2. **KV cache format (`--kv-dtype`)**: Supports `bf16` (default), `int8`, and `q4` (`int4`). Use `--kv-dtype q4` for high context (`32768`–`131072`) on RTX 5080 16 GB.
-3. **KV capacity (`--kv-capacity N|auto`)**: `--max-context N` sets the maximum logical sequence length; `--kv-capacity N` controls the shared physical paged KV pool (rounded to 64-token pages). Pass `--kv-capacity auto` to size the KV pool automatically from remaining GPU memory while keeping headroom unallocated.
-4. **Vision (`--vision`, `--vision-max-tokens N`)**: Multimodal image/video support is **off by default** so text-only runs allocate zero Vision VRAM. Pass `--vision` to enable image/video input; `--vision-max-tokens 2048` bounds Vision scratch independently of text `--max-context`.
-5. **Speculative decoding (`--spec mtp|dflash|dflash2 --draft-tokens N`, `--lm-head-draft`)**:
-   - **Off by default** (smallest startup VRAM).
-   - `--spec mtp --draft-tokens 3`: Works on Qwen3.5-9B, Qwen3.6-27B, Qwen3.8-27B, and Qwen3.6-35B-A3B (`1..5` draft tokens). Add `--lm-head-draft` to load the optimized proposal head.
-   - `--spec dflash2 --draft-tokens 7`: Available on Qwen3.8-27B (cannot fit alongside 128K + heavy desktop VRAM on 16 GB GPUs; best used at shorter contexts or lower concurrency).
-   - `--spec dflash --draft-tokens 7`: Text-only DFlash backend for Qwen3.6-35B-A3B (`1..15` draft tokens; mutually exclusive with `--vision`).
-6. **DirectStorage 1.4.0 & L3 Disk KV**:
-   - Weights stream directly from NVMe through DirectStorage 1.4.0 at startup.
-   - `--weight-zstd-cache <DIR>` *(or env `NINFER_WEIGHT_ZSTD_CACHE`)* caches/reads GPU-Zstd-compressed weight blocks for faster cold loads.
-   - `--disk-kv-path <DIR>` and `--disk-kv-capacity <MIB>` *(default `16384`)* spill KV pages + GDN linear-attention state checkpoints (`TurnClosure` and terminal checkpoints) to NVMe and restore prefix state via DirectStorage 1.4.0 + GPU Zstd decompression across requests and process restarts (`--disk-kv-directstorage` / `--no-disk-kv-directstorage`, `--disk-kv-zstd` / `--no-disk-kv-zstd`).
+Artifacts use the v3 `.ninfer` format (keep any `.part-*` shard files beside the entry `.ninfer` file and pass only the entry path to NInfer):
 
-> [!IMPORTANT]
-> On Windows, desktop applications (DWM compositor, browsers, IDEs) consume VRAM on your primary display GPU. Full 128K (`--max-context 131072 --kv-capacity 131072`) on a 16 GB RTX 5080 leaves minimal free VRAM headroom; if display apps are active, use `--kv-capacity auto`, step `--max-context` to `32768` or `65536`, or omit `--vision` / `--spec dflash2`.
+| Model | Recipe / Precision | Entry File | Source Link |
+|---|---|---|---|
+| Qwen3.6-27B | `groupwise-int` | `qwen3_6_27b.ninfer` | [Qwen3.6-27B-NInfer](https://huggingface.co/neroued/Qwen3.6-27B-NInfer) |
+| Qwen3.6-27B | `nvfp4` | `qwen3_6_27b_nvfp4.ninfer` | [Qwen3.6-27B-nvfp4-NInfer](https://huggingface.co/neroued/Qwen3.6-27B-nvfp4-NInfer) |
+| Qwen3.8-27B | `groupwise-int` | `qwen3_8_27b.ninfer` | [Qwen3.8-27B-NInfer](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) |
+| Qwen3.8-27B | `nvfp4` | `qwen3_8_27b_nvfp4.ninfer` | [Qwen3.8-27B-nvfp4-NInfer](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer) |
+| Qwen3.6-35B-A3B | `groupwise-int` | `qwen3_6_35b_a3b.ninfer` | [Qwen3.6-35B-A3B-NInfer](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) |
+| Qwen3.8-Flash-Next | Mixed NVFP4/Q8/NF4 | `qwen3_8_flash_next.ninfer` (+ 3 parts) | [Qwen3.8-Flash-Next-NInfer](https://huggingface.co/neroued/Qwen3.8-Flash-Next-NInfer) |
+| GLM-5.3-Flash | Mixed NVFP4/Q8 | `glm5_3_flash.ninfer` (+ 5 parts) | [GLM-5.3-Flash-NInfer](https://huggingface.co/neroued/GLM-5.3-Flash-NInfer) |
+| Inkling-2-Mini | Native NVFP4_MUL/MXFP8 | `inkling2_mini.ninfer` | [Inkling-2-Mini-NInfer](https://huggingface.co/neroued/Inkling-2-Mini-NInfer) |
 
----
+Example download with `hf` CLI:
 
-## Using the CLI (`ninfer.exe`)
-
-`ninfer.exe` runs a single request and streams answer tokens to `stdout`, while reasoning and diagnostics/timings go to `stderr`. Run `build\rtx5080-win-dev\apps\ninfer.exe --help` for the complete flag list.
-
-### Basic Text Prompt
-
-```cmd
-build\rtx5080-win-dev\apps\ninfer.exe C:\path\to\qwen3_6_27b_5080.ninfer ^
-  --prompt "Explain gated delta net attention cleanly." ^
-  --max-context 16384 ^
-  --kv-capacity 16384 ^
-  --kv-dtype q4 ^
-  --embedding-host ^
-  --max-new 512
+```powershell
+# Download an MoE artifact (keep all parts in the same folder):
+hf download neroued/Qwen3.6-35B-A3B-NInfer qwen3_6_35b_a3b.ninfer --local-dir models
+hf download neroued/Qwen3.8-Flash-Next-NInfer --include "qwen3_8_flash_next.ninfer*" --local-dir models\Qwen3.8-Flash-Next
 ```
 
-For very large prompts, use `--prompt-file C:\path\to\prompt.txt` instead of `--prompt`. Redirect answer vs diagnostics independently with `> answer.txt 2> run.log`.
+### Converting Models from Hugging Face / Safetensors (`python -m tools.convert`)
 
-### Structured Chat, Tools, Images & Video (`--messages`)
+Requires Python 3.11+ with PyTorch (`cuda` or `--device cpu`) and NumPy. All recipes are defined in [tools/convert/official_recipes.py](tools/convert/official_recipes.py):
 
-`--messages <file.json>` accepts either a JSON message array (`system`, `developer`, `user`, `assistant`, `tool`) or `{"messages": [...], "tools": [...]}` with local file paths, HTTP(S) URLs, or base64 data URIs for images/videos. Committed sample payloads live under [examples\cli\messages\](examples/cli/messages/):
-
-```cmd
-build\rtx5080-win-dev\apps\ninfer.exe C:\path\to\qwen3_8_27b_5080.ninfer ^
-  --messages examples\cli\messages\image_chart.json ^
-  --max-context 16384 ^
-  --kv-dtype q4 ^
-  --embedding-host ^
-  --vision ^
-  --vision-max-tokens 2048 ^
-  --max-new 256
-```
-
-### Thinking, Sampling & DirectStorage CLI Options
-
-| Flag | Purpose | Default / Notes |
+| Recipe | Target Model | Precision & Usage |
 |---|---|---|
-| `--max-context N` | Maximum logical context length per sequence | `2048` |
-| `--kv-capacity N\|auto` | Shared paged KV pool tokens or automatic sizing | Follows `--max-context` |
-| `--prefill-chunk N` | Prefill chunk size (multiple of 128) | `1024` (use `896` or `1792` on 5080) |
-| `--max-new N` | Maximum generated tokens | `128` |
-| `--kv-dtype bf16\|int8\|q4` | KV cache storage format (`int4` aliases `q4`) | `bf16` (use `q4` on 16 GB RTX 5080) |
-| `--embedding-host` | Keep embedding table in pinned host RAM | Off (recommended on for 27B on 5080) |
-| `--vision`, `--vision-max-tokens N` | Enable image/video input & set Vision budget | Off (`0` = automatic) |
-| `--spec mtp\|dflash\|dflash2`, `--draft-tokens N`, `--lm-head-draft` | Enable speculative decoding | Off |
-| `--no-thinking`, `--reasoning-effort low\|medium\|xhigh` | Disable thinking or set template effort | Thinking enabled by default |
-| `--greedy`, `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--seed` | Sampling overrides | Model/mode presets loaded from artifact |
-| `--raw-output`, `--print-token-ids`, `--stop`, `--stop-token-id`, `--reasoning-stop` | Output formatting & custom stops | Formatted stdout / stderr split |
-| `--weight-zstd-cache DIR` | Directory for GPU-decompressed Zstd weight cache | Off |
-| `--disk-kv-path DIR`, `--disk-kv-capacity MIB` | Persistent L3 NVMe DirectStorage KV cache | `16384` MiB capacity |
-| `--disk-kv-directstorage`, `--no-disk-kv-directstorage` | Toggle DirectStorage I/O for L3 disk KV restores | Enabled |
-| `--disk-kv-zstd`, `--no-disk-kv-zstd` | Toggle GPU Zstd compression for L3 disk KV | Enabled |
-| `--no-cuda-graph`, `--device N` | Disable CUDA Graph decode / pick GPU index | Graphs enabled, device `0` |
+| `qwen3_6_27b_5080` | Qwen3.6-27B | **16 GiB RTX 5080** mixed `Q3/Q4/Q5/Q8` (~3.95 BPW) |
+| `qwen3_8_27b_5080` | Qwen3.8-27B | **16 GiB RTX 5080** mixed `Q3/Q4/Q5/Q8` (~3.95 BPW) |
+| `qwen3_6_27b` | Qwen3.6-27B | Standard `Q4/Q5` projections, `Q6` vocab |
+| `qwen3_8_27b` | Qwen3.8-27B | Standard `Q4/Q5` projections, `Q8` vocab |
+| `qwen3_6_27b_nvfp4` | Qwen3.6-27B | Imported NVFP4 + `Q8` vocab (`--source quantized=PATH`) |
+| `qwen3_8_27b_nvfp4` | Qwen3.8-27B | Imported NVFP4/FP8 + FP8 embedding (`--source quantized=PATH`) |
+| `qwen3_6_35b_a3b` | Qwen3.6-35B-A3B | `Q4/Q5/Q6` MoE experts + `Q8` projections |
+| `qwen3_8_flash_next` | Qwen3.8-Flash-Next | `Q8` projections, NVIDIA NVFP4 experts, NF4 PLE (`--source nvidia=PATH`) |
+| `glm5next` | GLM-5.3-Flash | NVIDIA NVFP4 experts/MLP + `Q8` KDA/MLA |
+| `glm5next_fp4_local` | GLM-5.3-Flash | Native multiplier NVFP4/CSF + MXFP8 |
+| `inkling2` | Inkling-2-Mini | Native `nvfp4_mul` / `mxfp8` experts + DSpark |
+
+Example converting Qwen3.8-27B for 16 GiB RTX 5080:
+
+```powershell
+python -m tools.convert `
+  --model C:\AI\Qwen3.8-27B `
+  --recipe qwen3_8_27b_5080 `
+  --components text,vision,mtp `
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja `
+  --proposal `
+  --name qwen3.8-27b `
+  --out C:\AI\ninfer-output\qwen3_8_27b_5080.ninfer
+```
+
+See [docs/weight-conversion.md](docs/weight-conversion.md) for companion components (`dflash`, `dflash2`, `dspark`) and custom recipes.
+
+### Upgrading Existing v2 `.ninfer` Artifacts to v3 (Lossless)
+
+If you have existing NInfer v2 artifacts (including existing 16 GiB RTX 5080 `groupwise-int-5080` builds with `Q3G64_F16S` weights, `qwen3.6-27b`, `qwen3.8-27b`, or `qwen3.6-35b-a3b`), upgrade them locally with zero re-quantization using the standard-library script:
+
+```powershell
+python tools\upgrade_ninfer_v2_to_v3.py C:\AI\ninfer-output\qwen3_8_27b_uncensored.ninfer C:\AI\ninfer-output\qwen3_8_27b_5080_v3.ninfer
+```
+
+All quantized weight bytes are preserved bit-for-bit and the updated chat template is installed automatically.
 
 ---
 
-## Using the HTTP API Server (`ninfer-serve.exe`)
+## Usage Examples
 
-`ninfer-serve.exe` loads one `.ninfer` artifact and serves **OpenAI Chat Completions**, **OpenAI Responses Core**, and **Anthropic Messages** APIs simultaneously. Run `build\rtx5080-win-dev\apps\ninfer-serve.exe --help` for all options.
+### 1. RTX 5080 (16 GiB) — Qwen3.6 / Qwen3.8-27B (Up to 128K+ Context + DirectStorage)
 
-### Starting the Server on RTX 5080 (16 GB)
+On a 16 GiB RTX 5080, combine the `5080` mixed-precision artifact with `--embedding-host` (moves the ~795 MiB `Q5` embedding table to pinned host RAM) and `--kv-dtype nvfp4` (or alias `--kv-dtype q4`):
 
-#### Recommended 16 GB RTX 5080 profile (`qwen3_6_27b_5080.ninfer` or `qwen3_8_27b_5080.ninfer`)
-
-```cmd
-build\rtx5080-win-dev\apps\ninfer-serve.exe C:\path\to\qwen3_6_27b_5080.ninfer ^
-  --host 127.0.0.1 ^
-  --port 8080 ^
-  --max-context 65536 ^
-  --kv-capacity auto ^
-  --prefill-chunk 896 ^
-  --kv-dtype q4 ^
-  --spec mtp ^
-  --draft-tokens 3 ^
-  --embedding-host ^
-  --max-concurrency 1 ^
-  --prefix-checkpoint-policy rolling-tool ^
-  --disk-kv-path C:\path\to\kv-cache ^
-  --disk-kv-capacity 16384 ^
-  --vision ^
-  --vision-max-tokens 2048
+```powershell
+.\build\rtx5080-win-dev\bin\ninfer.exe C:\AI\ninfer-output\qwen3_8_27b_5080_v3.ninfer `
+  --prompt "Explain speculative decoding and continuous batching cleanly." `
+  --embedding-host `
+  --kv-dtype nvfp4 `
+  --linear-state-dtype bf16 `
+  --max-context 65536 `
+  --memory-headroom 256MiB `
+  --max-tokens 1024 `
+  --weight-zstd-cache C:\AI\ninfer-wcache `
+  --disk-kv-path C:\AI\ninfer-disk-kv --disk-kv-capacity 64GiB
 ```
 
-*(For full 128K context on an RTX 5080 with minimal desktop VRAM usage, pass `--max-context 131072 --kv-capacity 131072`. For `qwen3_5_9b.ninfer`, `qwen3_6_35b_a3b.ninfer` on >=24 GB GPUs, or NVFP4 artifacts, adjust `--max-concurrency`, `--kv-dtype int8`, or `--spec` accordingly.)*
+> **Pushing context on 16 GiB RTX 5080 without neutering precision**: Combining `--embedding-host` (~797 MiB host-pinned `Q5` embeddings), `--kv-dtype nvfp4` (alias `q4`), and `--linear-state-dtype bf16` leaves ~2.41 GiB for KV/State even alongside a Windows desktop GPU budget (~14.6 GiB available, yielding ~127K total KV tokens in the pool; add `--spec mtp --draft-tokens 3` when trading some KV capacity for faster decode). Pushing far beyond ~128K simultaneous active tokens in 16 GiB VRAM would require heavier quantization that degrades reasoning quality; instead, enable `--disk-kv-path` + `--prefix-reuse` with DirectStorage 1.4.0 to spill and restore long multi-turn conversation prefixes and checkpoints from NVMe SSD.
 
-### Supported HTTP Endpoints
+### 2. MoE Models with CPU Expert Offload (`Qwen3.6-35B-A3B` & `Qwen3.8-Flash-Next`)
+
+`Qwen3.6-35B-A3B` and `Qwen3.8-Flash-Next` automatically place routed experts in pinned host memory (`HostExperts`) with a GPU expert cache whenever resident weights exceed the GPU budget. Optionally cap GPU budget explicitly with `NINFER_VRAM_BUDGET_MIB`:
+
+```powershell
+# Qwen3.6-35B-A3B on 16 GiB RTX 5080 (auto CPU expert offload + GPU expert LRU cache):
+.\build\rtx5080-win-dev\bin\ninfer.exe models\qwen3_6_35b_a3b.ninfer `
+  --prompt "Explain how a compiler lowers SSA form." `
+  --max-context 16384 --max-tokens 1024 --kv-dtype fp8 `
+  --spec mtp --draft-tokens 3
+
+# Qwen3.8-Flash-Next (512 experts in host RAM + disk-backed NF4 PLE):
+.\build\rtx5080-win-dev\bin\ninfer.exe models\Qwen3.8-Flash-Next\qwen3_8_flash_next.ninfer `
+  --prompt "Summarize modern GPU tensor core scheduling." `
+  --max-context 16384 --max-tokens 1024 --kv-dtype fp8
+```
+
+### 3. Vision, Thinking & Constrained Decoding (`ninfer`)
+
+- **Multimodal input (`--messages FILE --vision`)**: Local image/video paths inside JSON are resolved relative to the `--messages` file.
+- **Thinking controls**: `--thinking` / `--no-thinking`, `--reasoning-effort none|minimal|low|medium|high|xhigh|max`, `--thinking-budget N|none`, `--preserve-thinking`.
+- **Constrained output**: `--grammar-file FILE` (GBNF), `--json-schema-file FILE`, `--json-object`, `--regex PATTERN`, or repeated `--choice TEXT`.
+- **Perplexity (`ninfer-perplexity`)**:
+  ```powershell
+  .\build\rtx5080-win-dev\bin\ninfer-perplexity.exe models\qwen3_8_27b_5080_v3.ninfer `
+    --corpus corpus.txt --max-context 4096 --kv-dtype nvfp4
+  ```
+
+Run `ninfer.exe --help` for the complete CLI flag reference, or inspect [ninfer.example.toml](ninfer.example.toml) and [examples/configs/](examples/configs/) for TOML startup configuration.
+
+---
+
+## HTTP Server & API Reference (`ninfer-serve`)
+
+Launch the server (OpenAI + Anthropic + Monitoring APIs on `127.0.0.1:8080` by default):
+
+```powershell
+.\build\rtx5080-win-dev\bin\ninfer-serve.exe C:\AI\ninfer-output\qwen3_8_27b_5080_v3.ninfer `
+  --host 127.0.0.1 --port 8080 `
+  --embedding-host --kv-dtype nvfp4 --linear-state-dtype bf16 `
+  --max-context 65536 --memory-headroom 256MiB --max-concurrency 2 `
+  --weight-zstd-cache C:\AI\ninfer-wcache `
+  --disk-kv-path C:\AI\ninfer-disk-kv --disk-kv-capacity 64GiB `
+  --disk-kv-directstorage --disk-kv-zstd
+```
+
+### HTTP Endpoints
 
 | Method & Path | Purpose |
 |---|---|
-| `GET /health` | Process health check |
-| `GET /v1/models` | Lists configured model alias (`identity.model_id` or `--model-id`) |
-| `GET /v1/models/{id}` | Model metadata lookup |
-| `POST /v1/chat/completions` | OpenAI Chat Completions (text, streaming SSE, tools, thinking, images/videos) |
-| `POST /v1/responses` | OpenAI Responses Core (`input`, `instructions`, `previous_response_id`, tools, SSE) |
-| `POST /v1/responses/input_tokens` | Prompt token count using artifact template & media expansion |
-| `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}`, `GET /v1/responses/{id}/input_items` | Manage locally stored Responses |
-| `POST /v1/messages` | Anthropic Messages API (thinking blocks, tool use, streaming SSE, images) |
-| `POST /v1/messages/count_tokens` | Anthropic-compatible prompt token count |
+| `POST /v1/chat/completions` | OpenAI Chat Completions (streaming SSE, tool calls, reasoning, structured outputs) |
+| `POST /v1/responses` | OpenAI Responses API (stateful/stateless items, tool calls, SSE) |
+| `POST /v1/responses/input_tokens` | Token count for Responses API inputs |
+| `GET` / `DELETE /v1/responses/{id}` | Retrieve or delete a stored Response |
+| `GET /v1/responses/{id}/input_items` | List normalized input items for a stored Response |
+| `POST /v1/messages` | Anthropic Messages API (streaming SSE, thinking blocks, tools) |
+| `POST /v1/messages/count_tokens` | Input token count compatible with Anthropic clients |
+| `GET /v1/models` & `GET /v1/models/{id}` | Advertised model ID and `max_model_len` |
+| `GET /health` | Engine readiness (`200 ok` / `503 unavailable`) |
+| `GET /metrics` | Prometheus metrics |
+| `GET /monitor/info`, `/monitor/snapshot`, `/monitor/events` | Instance telemetry & live SSE stream for the [Monitoring Dashboard](dashboard/README.md) |
 
-### API Usage Examples
-
-#### OpenAI Chat Completions (`curl`)
-
-```bash
-curl http://127.0.0.1:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "qwen3.6-27b",
-    "messages": [
-      {"role": "system", "content": "Answer concisely."},
-      {"role": "user", "content": "Summarize how paged KV caching works."}
-    ],
-    "max_tokens": 256,
-    "stream": true
-  }'
-```
-
-*(Set `"model"` to match your loaded artifact's `identity.model_id` — e.g. `qwen3.6-27b`, `qwen3.8-27b`, `qwen3.5-9b`, `qwen3.6-35b-a3b` — or override it at startup with `--model-id my-model`. Reasoning streams in `reasoning_content` and final answers in `content`; set `"reasoning_effort": "none"` or `"enable_thinking": false` per request to disable thinking.)*
-
-#### Python OpenAI SDK (`Responses API`)
-
-```python
-from openai import OpenAI
-
-client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="local")
-resp = client.responses.create(
-    model="qwen3.8-27b",
-    instructions="Answer concisely.",
-    input="Write a C++20 span example.",
-    max_output_tokens=256,
-)
-print(resp.output_text)
-```
-
-#### Multimodal Request (`image_url` / `video_url`, requires `--vision`)
+Example OpenAI Chat Completions request:
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "qwen3.8-27b",
-    "messages": [{
-      "role": "user",
-      "content": [
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64,<BASE64_PNG>"}},
-        {"type": "text", "text": "What is in this image?"}
-      ]
-    }],
-    "max_tokens": 256
+    "messages": [{"role": "user", "content": "Hello!"}],
+    "max_tokens": 512
   }'
 ```
 
-#### Anthropic Messages (`curl`)
-
-```bash
-curl http://127.0.0.1:8080/v1/messages \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "qwen3.6-27b",
-    "max_tokens": 256,
-    "messages": [
-      {"role": "user", "content": "Explain prefix caching in one paragraph."}
-    ]
-  }'
-```
-
-### Notable Server-Only Flags
-
-- `--host H`, `--port N`, `--api-key KEY`, `--cors`, `--model-id ID`: Bind address (default `127.0.0.1:8080`), Bearer/API-key auth, CORS, and public model alias override.
-- `--max-concurrency N`, `--max-pending-requests N`, `--pending-timeout-ms N`: Request concurrency (`1..8`) and queueing bounds.
-- `--default-max-tokens N`, `--default-thinking-budget N`, `--no-thinking`, `--preserve-thinking`: Server defaults for token budgets and multi-turn thinking history.
-- `--prefix-checkpoint-policy stable-turn|rolling-tool`, `--no-prefix-reuse`: Controls in-memory & L3 disk KV checkpoint retention across agentic tool loops.
-- `--media-cache-mib N`, `--media-live-mib N`, `--media-preprocess-threads N`: Bounds decoded/packed media caching for Vision requests.
-- `--request-log-jsonl FILE`: Structured JSONL request log.
+For LAN access, pass `--host 0.0.0.0 --api-key YOUR_KEY`. See [docs/serving.md](docs/serving.md) for full schemas and tool-calling examples.
 
 ---
 
-## Documentation & Upstream Reference
+## Benchmarks & Upstream Reference
 
-- **Repo-local guides**: [CLI Guide](docs/cli.md) · [HTTP Serving Guide](docs/serving.md) · [Memory Profile](docs/MEMORY_PROFILE.md) · [CLI Example Payloads](examples/cli/) · [Documentation Index](docs/README.md)
-- **Upstream NInfer repository** (benchmarks, evaluations, and upstream history): **[https://github.com/Neroued/ninfer](https://github.com/Neroued/ninfer)**
-- Preserve upstream copyright, license notices, and Qwen model licenses when redistributing source, binaries, or converted artifacts.
+Upstream RTX 5090 and DGX Spark throughput, latency, and accuracy benchmarks are omitted here because they were not measured on this Windows RTX 5080 fork. Refer to upstream **[Neroued/ninfer](https://github.com/Neroued/ninfer)** (and [docs/performance.md](docs/performance.md)) for upstream RTX 5090 and DGX Spark benchmark results.
+
+---
+
+## Documentation
+
+- [CLI Reference](docs/cli.md)
+- [HTTP Serving & Monitoring API](docs/serving.md) & [Dashboard](dashboard/README.md)
+- [Startup Configuration & Distributed Deployment](docs/startup-configuration.md)
+- [Weight Conversion & Custom Recipes](docs/weight-conversion.md)
+- [Perplexity Tool](docs/perplexity.md)
+- [Full Example Configuration (`ninfer.example.toml`)](ninfer.example.toml)
+
+---
+
+## License
+
+NInfer is licensed under the [Apache License 2.0](LICENSE). Upstream model weights and third-party dependencies (including DirectStorage 1.4.0 under `third_party/directstorage-1.4.0/`) retain their respective licenses.
