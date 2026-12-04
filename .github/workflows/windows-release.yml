@@ -8,12 +8,16 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-windows:
     runs-on: windows-2022
     env:
       VCPKG_ROOT: C:\vcpkg
-      VCPKG_BINARY_SOURCES: "clear;nuget,GitHub,readwrite"
+      ACTIONS_CACHE_URL: ${{ env.ACTIONS_CACHE_URL }}
+      ACTIONS_RUNTIME_TOKEN: ${{ env.ACTIONS_RUNTIME_TOKEN }}
 
     steps:
       - name: Checkout Xinfer
@@ -25,9 +29,10 @@ jobs:
           arch: x64
 
       - name: Install CUDA Toolkit
-        uses: Jimver/cuda-toolkit@v0.2.21
+        uses: Jimver/cuda-toolkit@v0.2.36
         with:
-          cuda: "12.9.1"
+          cuda: "13.2.0"
+          method: "network"
 
       - name: Setup Ninja & CMake
         uses: lukka/get-cmake@latest
@@ -44,6 +49,9 @@ jobs:
         run: |
           cmake -S . -B build/rtx5080-win-dev -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_TRY_COMPILE_CONFIGURATION=Release `
+            -DCMAKE_POLICY_DEFAULT_CMP0141=NEW `
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded `
             -DNINFER_TARGET=rtx5090 `
             -DNINFER_DIRECTSTORAGE=ON `
             -DNINFER_BUILD_ENGINE=ON `
