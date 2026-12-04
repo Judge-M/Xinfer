@@ -6,16 +6,23 @@
 
 ---
 
-## Quick Start for Windows Users (GUI & Installer)
+## Easy Start (Windows — No Terminal Required)
 
-If you don't want to compile C++/CUDA code or juggle command-line flags:
+Want to try local 27B–35B models on your Windows gaming PC without compiling C++/CUDA or memorizing CLI flags?
 
-1. **Install Xinfer**: Download **`Xinfer-win-x64-setup.exe`** (or the portable `.zip`) from [GitHub Releases](https://github.com/Judge-M/Xinfer/releases) (built automatically by [`.github/workflows/windows-release.yml`](.github/workflows/windows-release.yml)).
-2. **Launch Xinfer Desktop (`xinfer-desktop.exe`)**:
-   - **Models & Hardware**: Inspects your GPU VRAM, 32 GiB system RAM budget, DirectStorage 1.4.0 DLLs, and auto-scans `.ninfer` models in `C:\AI\models` (or any custom folder), assigning recommended presets (`16GB Blackwell Dense 27B` or `16GB + 32GB MoE Offload`).
-   - **Model Switcher (`xinfer-swap`)**: Manages the built-in OpenAI/Anthropic reverse proxy on `http://127.0.0.1:8080`, letting you configure aliases, idle auto-unload TTL, DirectStorage weight cache, and NVMe L3 Disk KV paths—or manually load/unload any model with one click.
-   - **Playground**: Built-in streaming chat UI (with optional reasoning output) connected straight to `xinfer-swap`.
-   - **1-Click Model Catalog**: Built-in `libcurl` Hugging Face downloader (no `hf` CLI required) with resume/progress bars, automatic Python + PyTorch converter runtime setup when needed for Safetensors/uncensored models, and automatic registration into `xinfer-swap`.
+1. **Download & Install**: Grab **`Xinfer-win-x64-setup.exe`** (or `Xinfer-win-x64-portable.zip`) from [**GitHub Releases (Latest)**](https://github.com/Judge-M/Xinfer/releases/latest) and run the installer.
+2. **Open Xinfer Desktop**: Launch **Xinfer** from the Start Menu or Desktop shortcut (`xinfer-desktop.exe`). The top status strip automatically detects your GPU VRAM, 32 GiB RAM budget, DirectStorage 1.4.0, and `xinfer-swap`.
+3. **1-Click Model Install (`Models & Swap`)**:
+   - **Zero-Python option**: Click **1-Click Install** on any **`Ready .ninfer`** card (such as `Qwen3.6-35B-A3B` or `Inkling-2-Mini`)—Xinfer downloads directly via built-in `libcurl` and registers it automatically.
+   - **Safetensors & Uncensored option**: Click **Setup Converter Runtime** (or click **1-Click Install** on `Qwen3.8-27B`, `Qwen4-35B-A3B`, `Huihui-Qwen3.8-27B-abliterated`, etc.). Xinfer auto-installs Python 3.12 + PyTorch CUDA + `safetensors` into `%LOCALAPPDATA%\Xinfer\venv`, converts to `.ninfer`, and registers the model automatically.
+   - **Already have `.ninfer` files?** Enter your folder (default `C:\AI\models`) and click **Scan Folder** -> **Register**.
+4. **Start Chatting**: Switch to **Chat Playground** inside Xinfer, or copy the **`http://127.0.0.1:8080/v1`** endpoint from **API & Agents** into Open WebUI, Cursor, Continue, or Claude Code (`xinfer-swap` loads and swaps models on demand).
+
+### Live Desktop UI & Test Verification (RTX 5080 + DirectStorage 1.4.0 + PyTorch `2.11.0+cu128`)
+
+![Xinfer Desktop — Models & Swap, DirectStorage 1.4.0, and 1-Click Model Catalog](docs/screenshots/xinfer-desktop-models.png)
+
+![Xinfer Verification Suite — DirectStorage 1.4.0, xinfer-swap, and PyTorch CUDA](docs/screenshots/xinfer-testing-results.png)
 
 ---
 
