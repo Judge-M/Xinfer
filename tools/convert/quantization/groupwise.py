@@ -43,7 +43,7 @@ def load_cuda_extension(name: str, anchor_file: str, stem: str):
             name=name,
             sources=[str(Path(anchor_file).with_name(stem + suffix)) for suffix in (".cpp", ".cu")],
             extra_cuda_cflags=["-O3", "--fmad=false"],
-            extra_cflags=["-O3"],
+            extra_cflags=["/O2"] if os.name == "nt" else ["-O3"],
             verbose=False,
         )
     except Exception:
