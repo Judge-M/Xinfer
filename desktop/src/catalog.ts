@@ -10,6 +10,7 @@ export interface CatalogEntry {
   recipe: string;
   chatTemplate?: string;
   components: string;
+  downloadSize: string;
   summary: string;
   recommendedPreset: "dense_16gb" | "moe_16gb_32gb";
   defaultArgs: string[];
@@ -26,6 +27,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     recipe: "qwen3_8_27b_5080",
     chatTemplate: "tools/chat_templates/qwen3_8.jinja",
     components: "text,vision,mtp",
+    downloadSize: "51.8 GiB BF16 → ~11.6 GiB .ninfer",
     summary: "~11.6 GiB VRAM w/ --embedding-host; up to ~127K NVFP4 KV pool on 16 GiB Blackwell GPUs.",
     recommendedPreset: "dense_16gb",
     defaultArgs: [
@@ -51,6 +53,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     recipe: "qwen3_8_27b_5080",
     chatTemplate: "tools/chat_templates/qwen3_8.jinja",
     components: "text,vision,mtp",
+    downloadSize: "51.8 GiB BF16 → ~11.6 GiB .ninfer",
     summary: "Low-refusal community abliterated 27B Safetensors converted w/ qwen3_8_27b_5080 (~11.6 GiB VRAM).",
     recommendedPreset: "dense_16gb",
     defaultArgs: [
@@ -76,6 +79,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     recipe: "qwen3_6_27b_5080",
     chatTemplate: "tools/chat_templates/qwen3_6.jinja",
     components: "text,vision,mtp",
+    downloadSize: "51.8 GiB BF16 → ~11.6 GiB .ninfer",
     summary: "16 GiB Blackwell mixed-precision dense build w/ NVFP4 KV & DirectStorage 1.4.0.",
     recommendedPreset: "dense_16gb",
     defaultArgs: [
@@ -101,6 +105,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     recipe: "qwen3_6_27b_5080",
     chatTemplate: "tools/chat_templates/qwen3_6.jinja",
     components: "text,vision",
+    downloadSize: "51.0 GiB BF16 → ~11.6 GiB .ninfer",
     summary: "MPOA Heretic low-refusal Qwen3.6-27B safetensors converted for 16 GiB Blackwell GPUs.",
     recommendedPreset: "dense_16gb",
     defaultArgs: [
@@ -126,6 +131,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     recipe: "qwen3_6_35b_a3b",
     chatTemplate: "tools/chat_templates/qwen3_6.jinja",
     components: "text,mtp",
+    downloadSize: "21.2 GiB Ready .ninfer",
     summary: "Pre-converted 35B MoE (zero Python/PyTorch needed): HostExperts RAM offload + DirectStorage Disk KV.",
     recommendedPreset: "moe_16gb_32gb",
     defaultArgs: [
@@ -152,6 +158,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     recipe: "qwen3_6_35b_a3b",
     chatTemplate: "tools/chat_templates/qwen3_6.jinja",
     components: "text,mtp",
+    downloadSize: "67.0 GiB BF16 → ~21 GiB .ninfer",
     summary: "Abliterated 35B MoE running on 16 GiB VRAM + 32 GiB RAM via HostExperts & DirectStorage Disk KV.",
     recommendedPreset: "moe_16gb_32gb",
     defaultArgs: [
@@ -178,7 +185,8 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     recipe: "qwen4_35b_a3b",
     chatTemplate: "tools/chat_templates/qwen4_35b_a3b.jinja",
     components: "text,mtp",
-    summary: "35B total / 3B active Qwen4 MoE (256 experts in Q4/Q5 HostExperts + DirectStorage NF4 PLE on NVMe).",
+    downloadSize: "105.9 GiB raw BF16 → ~22 GiB .ninfer",
+    summary: "Downloads full upstream BF16 Safetensors (includes 256 experts + large PLE tables) and quantizes locally to Q4/Q5 + NF4 Disk PLE.",
     recommendedPreset: "moe_16gb_32gb",
     defaultArgs: [
       "--kv-dtype",
@@ -204,7 +212,8 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     recipe: "qwen4_35b_a3b",
     chatTemplate: "tools/chat_templates/qwen4_35b_a3b.jinja",
     components: "text,mtp",
-    summary: "Community uncensored Qwen4-35B-A3B Safetensors converted w/ qwen4_35b_a3b + DirectStorage Disk PLE.",
+    downloadSize: "105.9 GiB raw BF16 → ~22 GiB .ninfer",
+    summary: "Downloads uncensored upstream BF16 Safetensors (256 experts + PLE) and quantizes locally to qwen4_35b_a3b .ninfer.",
     recommendedPreset: "moe_16gb_32gb",
     defaultArgs: [
       "--kv-dtype",
@@ -229,6 +238,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     hfRepo: "neroued/Inkling-2-Mini-NInfer",
     recipe: "inkling2",
     components: "text,dspark",
+    downloadSize: "18.9 GiB Ready .ninfer",
     summary: "Pre-converted 26.4B sparse MoE (3.4B active, zero Python needed) with DSpark speculative decoding (K=7).",
     recommendedPreset: "moe_16gb_32gb",
     defaultArgs: ["--kv-dtype", "fp8", "--max-context", "32768", "--spec", "dspark", "--draft-tokens", "7"],
@@ -242,6 +252,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     hfRepo: "huihui-ai/Huihui-Inkling-2-Mini-abliterated",
     recipe: "inkling2",
     components: "text",
+    downloadSize: "18.8 GiB Safetensors",
     summary: "Community abliterated Inkling-2-Mini safetensors checkpoint.",
     recommendedPreset: "moe_16gb_32gb",
     defaultArgs: ["--kv-dtype", "fp8", "--max-context", "32768"],
@@ -256,6 +267,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     recipe: "qwen3_8_flash_next",
     chatTemplate: "tools/chat_templates/qwen3_8_flash_next.jinja",
     components: "text,vision,mtp",
+    downloadSize: "101.0 GiB Ready .ninfer",
     summary: "Pre-converted Qwen4Exp (zero Python needed): DirectStorage 1.4.0 streams NF4 PLE tables from NVMe.",
     recommendedPreset: "moe_16gb_32gb",
     defaultArgs: ["--kv-dtype", "fp8", "--max-context", "32768", "--memory-headroom", "256MiB"],
@@ -272,6 +284,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     recipe: "qwen3_8_flash_next",
     chatTemplate: "tools/chat_templates/qwen3_8_flash_next.jinja",
     components: "text",
+    downloadSize: "458.9 GiB (Base + NVFP4)",
     summary: "Downloads abliterated base + nvidia/Qwen3.8-Flash-Next-NVFP4 experts and converts automatically.",
     recommendedPreset: "moe_16gb_32gb",
     defaultArgs: ["--kv-dtype", "fp8", "--max-context", "32768", "--memory-headroom", "256MiB"],
@@ -285,6 +298,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     hfRepo: "neroued/GLM-5.3-Flash-NInfer",
     recipe: "glm5next",
     components: "text,vision,mtp",
+    downloadSize: "178.3 GiB Ready .ninfer",
     summary: "Pre-converted GLM-5.3-Flash hybrid KDA/MLA MoE artifact (zero Python needed).",
     recommendedPreset: "moe_16gb_32gb",
     defaultArgs: ["--kv-dtype", "fp8", "--max-context", "32768"],
@@ -298,6 +312,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     hfRepo: "mrfakename/GLM-5.3-Flash-abliterated-GGUF",
     recipe: "glm5next",
     components: "text",
+    downloadSize: "Subspace .npz edit only",
     summary: "Manual step: apply published abliteration-edit.npz subspace edits onto ModelOpt NVFP4 safetensors before converting.",
     recommendedPreset: "moe_16gb_32gb",
     defaultArgs: ["--kv-dtype", "fp8", "--max-context", "32768"],

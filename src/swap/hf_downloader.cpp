@@ -10,6 +10,7 @@
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <thread>
 
 #if defined(_WIN32)
 #    include <windows.h>
@@ -174,11 +175,30 @@ bool download_file_resumable(const std::string& url, const std::filesystem::path
         return true;
     }
 
+    const auto finalize_part = [&](const std::filesystem::path& src_part) -> bool {
+        // Windows Defender / Search Indexer often holds a brief scan lock on large newly closed .part files.
+        for (int attempt = 0; attempt < 30; ++attempt) {
+            std::error_code rm_ec;
+            if (std::filesystem::exists(dest, rm_ec)) {
+                std::filesystem::remove(dest, rm_ec);
+            }
+            ec.clear();
+            std::filesystem::rename(src_part, dest, ec);
+            if (!ec) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        }
+        error_out = "Failed to finalize " + dest.string() + ": " + ec.message();
+        return false;
+    };
+
     std::filesystem::create_directories(dest.parent_path(), ec);
     const std::filesystem::path part = dest.string() + ".part";
     std::uint64_t resume_from        = 0;
     if (std::filesystem::is_regular_file(part, ec)) {
         resume_from = std::filesystem::file_size(part, ec);
+        if (expected_size > 0 && resume_from == expected_size) {
+            return finalize_part(part);
+        }
         if (expected_size > 0 && resume_from >= expected_size) {
             std::filesystem::remove(part, ec);
             resume_from = 0;
@@ -241,13 +261,7 @@ bool download_file_resumable(const std::string& url, const std::filesystem::path
         error_out = "HTTP " + std::to_string(status) + " downloading " + ctx.current_file;
         return false;
     }
-    std::filesystem::remove(dest, ec);
-    std::filesystem::rename(part, dest, ec);
-    if (ec) {
-        error_out = "Failed to finalize " + dest.string() + ": " + ec.message();
-        return false;
-    }
-    return true;
+    return finalize_part(part);
 }
 
 bool run_capture_silent(const std::string& command, std::string& output_out, int& exit_code_out) {

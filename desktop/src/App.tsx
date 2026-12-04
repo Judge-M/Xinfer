@@ -655,7 +655,9 @@ export default function App() {
                           </div>
                         )}
                         <div className="muted" style={{ fontSize: 12 }}>
-                          {t.current_file || t.logs[t.logs.length - 1] || "Working..."}
+                          {t.status === "failed"
+                            ? t.logs[t.logs.length - 1] || t.current_file || "Failed"
+                            : t.current_file || t.logs[t.logs.length - 1] || "Working..."}
                         </div>
                       </div>
                     ))}
@@ -674,12 +676,19 @@ export default function App() {
                 </div>
 
                 <div className="grid-2">
-                  {filteredCatalog.map((entry) => (
+                  {filteredCatalog.map((entry) => {
+                    const runningInstall = tasks.some(
+                      (t) =>
+                        t.status === "running" &&
+                        (t.label === `Install ${entry.id}` || t.label === `Download ${entry.id}`)
+                    );
+                    return (
                     <div className="model-row" style={{ alignItems: "flex-start" }} key={entry.id}>
                       <div>
                         <div className="row">
                           <strong>{entry.name}</strong>
                           <span className="pill">{entry.family}</span>
+                          <span className="pill">{entry.downloadSize}</span>
                           {entry.installKind === "ninfer" && <span className="pill ok">Ready .ninfer</span>}
                           {entry.installKind === "convert" && <span className="pill">Auto-Convert</span>}
                           {entry.installKind === "advanced" && <span className="pill warn">Manual Edit</span>}
@@ -694,8 +703,12 @@ export default function App() {
                       </div>
                       <div className="row">
                         {entry.installKind !== "advanced" ? (
-                          <button className="btn primary" onClick={() => void startCatalogInstall(entry)}>
-                            <Download size={14} /> 1-Click Install
+                          <button
+                            className="btn primary"
+                            disabled={runningInstall}
+                            onClick={() => void startCatalogInstall(entry)}
+                          >
+                            <Download size={14} /> {runningInstall ? "Installing..." : "1-Click Install"}
                           </button>
                         ) : (
                           <button
@@ -714,7 +727,7 @@ export default function App() {
                         )}
                       </div>
                     </div>
-                  ))}
+                  );})}
                 </div>
               </section>
             </>

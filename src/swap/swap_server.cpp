@@ -758,6 +758,19 @@ void SwapServer::handle_create_task(const httplib::Request& req, httplib::Respon
         const std::string kind = body.at("kind").get<std::string>();
         const auto repo        = resolve_config_working_dir(config_);
 
+        const auto find_running_task = [this](const std::string& tkind,
+                                              const std::string& tlabel) -> std::string {
+            std::lock_guard lock(tasks_mutex_);
+            for (const auto& existing : tasks_) {
+                std::lock_guard tlock(existing->mutex);
+                if (existing->status == "running" && existing->kind == tkind &&
+                    existing->label == tlabel) {
+                    return existing->id;
+                }
+            }
+            return {};
+        };
+
         auto task  = std::make_unique<BackgroundTask>();
         task->id   = "task-" + std::to_string(next_task_seq_++);
         task->kind = kind;
@@ -798,6 +811,11 @@ void SwapServer::handle_create_task(const httplib::Request& req, httplib::Respon
         BackgroundTask* raw_task = task.get();
         if (kind == "setup_converter") {
             task->label = "Setup Python + PyTorch Converter Runtime";
+            if (const auto dup_id = find_running_task(kind, task->label); !dup_id.empty()) {
+                write_json(res, 202,
+                           {{"id", dup_id}, {"label", task->label}, {"status", "running"}, {"already_running", true}});
+                return;
+            }
             task->worker = std::thread([raw_task, repo, run_subprocess] {
                 {
                     std::lock_guard lock(raw_task->mutex);
@@ -909,6 +927,11 @@ void SwapServer::handle_create_task(const httplib::Request& req, httplib::Respon
 
             task->label = (kind == "install" ? "Install " : "Download ") +
                           (model_id.empty() ? hf_repo : model_id);
+            if (const auto dup_id = find_running_task(kind, task->label); !dup_id.empty()) {
+                write_json(res, 202,
+                           {{"id", dup_id}, {"label", task->label}, {"status", "running"}, {"already_running", true}});
+                return;
+            }
 
             const auto base_models_dir = std::filesystem::path(out_dir_str.empty() ? "C:\\AI\\models" : out_dir_str);
             const auto out_dir =
