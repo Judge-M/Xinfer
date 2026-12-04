@@ -1,22 +1,24 @@
-# NInfer CLI
+# Xinfer CLI
 
-`ninfer` runs one request through the public Engine, on one device or a configured execution group.
-Build and weight download instructions are in the [README](../README.md). Direct-path examples use
-Qwen3.8-27B NVFP4 on RTX 5090. For Spark, choose a [deployment configuration](../examples/configs/)
+`xinfer` runs one request through the public Engine, on one device or a configured execution group.
+Build and weight download instructions are in the [README](../README.md). On Windows, preset builds
+output `.\build\rtx5080-win-dev\bin\xinfer.exe` (or `rtx5080-win-release`). Direct-path examples below
+use Qwen3.8-27B NVFP4 on RTX 5090. For Spark, choose a [deployment configuration](../examples/configs/)
 and pass it to the Spark executable:
 
 ```bash
-./build/dgx-spark-release/apps/ninfer --config ninfer.local.toml \
+./build/dgx-spark-release/bin/xinfer --config xinfer.local.toml \
   --prompt "Explain speculative decoding." --max-tokens 2048
 ```
 
 On two Sparks, run this once on the coordinator. The configured workers start automatically.
-The same model, resource and deployment settings work with `ninfer-serve`.
+The same model, resource and deployment settings work with `xinfer-serve` (and multi-model
+deployments managed by `xinfer-swap`).
 
 ## Text input
 
 ```bash
-./build/rtx5090-release/apps/ninfer models/qwen3_8_27b_nvfp4.ninfer \
+./build/rtx5090-release/bin/xinfer models/qwen3_8_27b_nvfp4.ninfer \
   --prompt "Summarize the difference between prefill and decode." \
   --max-context 32768 \
   --max-tokens 8192 \
@@ -41,7 +43,7 @@ ANSI escapes. `--log-level debug` exposes every startup phase. Option and local 
 failures remain direct command diagnostics:
 
 ```bash
-./build/rtx5090-release/apps/ninfer models/qwen3_8_27b_nvfp4.ninfer \
+./build/rtx5090-release/bin/xinfer models/qwen3_8_27b_nvfp4.ninfer \
   --prompt "Return one sentence." \
   --max-context 4096 \
   --max-tokens 64 \
@@ -50,10 +52,10 @@ failures remain direct command diagnostics:
 ```
 
 `--chat-template FILE` overrides the artifact's built-in template with a local Jinja file.
-Changes to the file take effect after restarting NInfer:
+Changes to the file take effect after restarting Xinfer:
 
 ```bash
-./build/rtx5090-release/apps/ninfer models/qwen3_8_27b.ninfer \
+./build/rtx5090-release/bin/xinfer models/qwen3_8_27b.ninfer \
   --chat-template tools/chat_templates/qwen3_8.jinja --prompt "Hello"
 ```
 
@@ -63,7 +65,7 @@ Changes to the file take effect after restarting NInfer:
 
 ```bash
 printf 'root ::= "yes" | "no"\n' > answer.gbnf
-./build/rtx5090-release/apps/ninfer models/qwen3_8_27b_nvfp4.ninfer \
+./build/rtx5090-release/bin/xinfer models/qwen3_8_27b_nvfp4.ninfer \
   --prompt "Is 17 prime?" --no-thinking --grammar-file answer.gbnf --max-tokens 64
 ```
 
@@ -71,11 +73,11 @@ printf 'root ::= "yes" | "no"\n' > answer.gbnf
 `--regex PATTERN` constrains the complete answer to a regular expression:
 
 ```bash
-./build/rtx5090-release/apps/ninfer models/qwen3_8_27b_nvfp4.ninfer \
+./build/rtx5090-release/bin/xinfer models/qwen3_8_27b_nvfp4.ninfer \
   --prompt "Classify this review: the service was excellent." --no-thinking \
   --choice positive --choice neutral --choice negative
 
-./build/rtx5090-release/apps/ninfer models/qwen3_8_27b_nvfp4.ninfer \
+./build/rtx5090-release/bin/xinfer models/qwen3_8_27b_nvfp4.ninfer \
   --prompt "Return ticket TASK-0042." --no-thinking --regex '(BUG|TASK)-[0-9]{4}'
 ```
 
@@ -88,7 +90,7 @@ Schema. All output constraint options are mutually exclusive:
 
 ```bash
 printf '%s\n' '{"type":"object","properties":{"answer":{"type":"integer"}},"required":["answer"],"additionalProperties":false}' > answer.schema.json
-./build/rtx5090-release/apps/ninfer models/qwen3_8_27b_nvfp4.ninfer \
+./build/rtx5090-release/bin/xinfer models/qwen3_8_27b_nvfp4.ninfer \
   --prompt "Return the answer to 6 times 7 as JSON." --no-thinking \
   --json-schema-file answer.schema.json --max-tokens 64
 ```
@@ -139,7 +141,7 @@ For example, this allows at most 512 model-origin thinking tokens while retainin
 output capacity for the inserted suffix and the answer:
 
 ```bash
-./build/rtx5090-release/apps/ninfer models/qwen3_8_27b_nvfp4.ninfer \
+./build/rtx5090-release/bin/xinfer models/qwen3_8_27b_nvfp4.ninfer \
   --prompt "Explain speculative decoding, then give a concise conclusion." \
   --max-context 4096 \
   --max-tokens 1024 \
@@ -180,7 +182,7 @@ Local media paths are relative to the messages file, so fixtures work independen
 current directory:
 
 ```bash
-./build/rtx5090-release/apps/ninfer models/qwen3_8_27b_nvfp4.ninfer \
+./build/rtx5090-release/bin/xinfer models/qwen3_8_27b_nvfp4.ninfer \
   --messages examples/cli/messages/image_chart.json \
   --max-context 8192 \
   --max-tokens 128 \
@@ -222,7 +224,7 @@ Select a backend at startup; its weights must be present in the artifact:
 | `dspark` | Inkling-2-Mini with DSpark weights | 1..7 (default 7) |
 
 ```bash
-./build/rtx5090-release/apps/ninfer models/qwen3_6_35b_a3b.ninfer \
+./build/rtx5090-release/bin/xinfer models/qwen3_6_35b_a3b.ninfer \
   --prompt "Explain speculative decoding." --max-context 16384 --max-tokens 2048 \
   --kv-dtype fp8 --spec dflash --draft-tokens 7 --proposal-head optimized
 ```
@@ -237,7 +239,7 @@ head. Only one backend is active per Engine; `--spec none` disables speculation.
 `--spec-length-policy default|adaptive|fixed` selects how the draft window is used. The CLI
 defaults to `fixed` to skip startup calibration for a single request. Pass
 `--spec-length-policy adaptive` for long or mixed-entropy generations to let the Engine
-shorten or bypass verification within the configured window. `ninfer-serve` defaults to `adaptive`.
+shorten or bypass verification within the configured window. `xinfer-serve` defaults to `adaptive`.
 
 All supported backends can follow multimodal prefill with `--vision`. They accelerate generated-text
 decode; Vision encoding and prefill remain eager. `--no-cuda-graph` selects eager decode.
@@ -282,7 +284,7 @@ Repeat `--stop-token-id`, `--stop`, or `--reasoning-stop` to add stop conditions
 `--raw-output` to expose the frontend's raw output stream and `--print-token-ids` to include
 generated token IDs in diagnostics.
 
-Run `./build/rtx5090-release/apps/ninfer --help` for the exact option contract.
+Run `./build/rtx5090-release/bin/xinfer --help` (or `.\build\rtx5080-win-dev\bin\xinfer.exe --help` on Windows) for the exact option contract.
 
 ## Context and memory
 
@@ -304,7 +306,7 @@ experts on the GPU and stream weights for larger token batches. `NINFER_VRAM_BUD
 the Engine's GPU allocation budget:
 
 ```bash
-NINFER_VRAM_BUDGET_MIB=16384 ./build/rtx5090-release/apps/ninfer out/qwen3_6_35b_a3b.ninfer \
+NINFER_VRAM_BUDGET_MIB=16384 ./build/rtx5090-release/bin/xinfer out/qwen3_6_35b_a3b.ninfer \
   --prompt "Explain how a compiler works." --max-context 8192 --max-tokens 1024
 ```
 

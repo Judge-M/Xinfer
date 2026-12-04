@@ -76,21 +76,21 @@ model-index:
       name: NInfer / EvalScope 1.10.0
 ---
 
-# Inkling-2-Mini for NInfer
+# Inkling-2-Mini for Xinfer
 
-A native NInfer v3 artifact of
+A native Xinfer v3 artifact of
 [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini),
 preserving the checkpoint's native NVFP4_MUL and MXFP8 MoE expert encodings with offline W4A4
 activation calibration, the 23-layer PE-Lang Vision encoder, and the 3-layer DSpark speculative
 draft model (`block_size=8`, recurrent Markov RNN head).
 
-Use it with [NInfer](https://github.com/Neroued/ninfer) for CLI generation or OpenAI-/Anthropic-compatible
+Use it with [Xinfer](https://github.com/Judge-M/Xinfer) for CLI generation or OpenAI-/Anthropic-compatible
 HTTP serving on RTX 5090 (`sm_120a`). The native architecture is `Inkling2ForCausalLM`: a looped
 24-physical-layer / 48-logical-layer Block-AttnRes MoE backbone (6 prelude, 12 core layers × 3
 passes with rank-64 message gates, 6 coda) with hybrid local sliding-window (`W=1024`) and global
 relative-bias attention, causal short convolutions, and 128 routed experts (top-8 sigmoid). The
 artifact embeds the tokenizer, chat template, generation config, and image processor config.
-`.ninfer` files are consumed directly by NInfer.
+`.ninfer` files are consumed directly by Xinfer.
 
 ## Download
 
@@ -118,7 +118,7 @@ File size, SHA-256, component geometry, and object inventory are recorded in
 | Norms, routers/biases, short-conv taps, relative bias tables, AttnRes queries, clip scales, calibration multipliers | FP32 (`contiguous_le_v1`, 174 tensors) | Retained precision |
 
 Native `nvfp4_mul` and `mxfp8` codes and scales are imported without requantization via the
-[`inkling2` recipe](https://github.com/Neroued/ninfer/blob/master/tools/convert/official_recipes.py).
+[`inkling2` recipe](https://github.com/Judge-M/Xinfer/blob/main/tools/convert/official_recipes.py).
 Offline `max` activation calibration attaches per-visit/per-expert FP32 multipliers (`88` tensors,
 `min_expert_elements=36864`) enabling Blackwell W4A4 routed MoE execution across layers 0–19.
 DSpark shares the text embedding, embedding norm, and output head bindings, with its Markov RNN
@@ -126,17 +126,17 @@ unembed projection pre-folded offline in FP64.
 
 ## Run on RTX 5090
 
-Build NInfer from source using its
-[build instructions](https://github.com/Neroued/ninfer#build) with the `rtx5090-release` preset.
-From the NInfer repository root:
+Build Xinfer from source using its
+[build instructions](https://github.com/Judge-M/Xinfer#build-from-source) with the `rtx5090-release` preset.
+From the Xinfer repository root:
 
 ```bash
-cp examples/configs/rtx5090-inkling2-mini.toml ninfer.local.toml
+cp examples/configs/rtx5090-inkling2-mini.toml xinfer.local.toml
 # Set model.path to the downloaded inkling2_mini.ninfer file.
-./build/rtx5090-release/apps/ninfer-serve --config ninfer.local.toml
+./build/rtx5090-release/bin/xinfer-serve --config xinfer.local.toml
 ```
 
-[`rtx5090-inkling2-mini.toml`](https://github.com/Neroued/ninfer/blob/master/examples/configs/rtx5090-inkling2-mini.toml)
+[`rtx5090-inkling2-mini.toml`](https://github.com/Judge-M/Xinfer/blob/main/examples/configs/rtx5090-inkling2-mini.toml)
 enables Vision (`1 GiB` window budget), FP8 full-attention KV (`--kv-dtype fp8`), BF16
 sliding-window KV (`--swa-kv-dtype bf16`), DSpark speculative decoding (`--spec dspark
 --draft-tokens 7 --proposal-head full`), CUDA Graph decode, a 4,096-token prefill chunk,
@@ -147,7 +147,7 @@ Because this artifact's embedded `metadata.name` is unset, omitting `--model-id`
 For a single CLI request:
 
 ```bash
-./build/rtx5090-release/apps/ninfer models/inkling2_mini.ninfer \
+./build/rtx5090-release/bin/xinfer models/inkling2_mini.ninfer \
   --prompt "Explain looped transformer attention briefly." \
   --max-context 16384 --max-tokens 2048 \
   --kv-dtype fp8 --swa-kv-dtype bf16 \
@@ -176,11 +176,11 @@ defaults to `0 B`).
 
 The context limit is per request (up to 1,048,576 positions in model config). Actual shared
 KV/State capacity is reported at startup and depends on the selected KV dtypes and enabled
-components. NInfer returns tool calls to the client; it does not execute them.
+components. Xinfer returns tool calls to the client; it does not execute them.
 
 ## Performance
 
-Measured on November 27, 2026 on one NVIDIA GeForce RTX 5090 (SM 12.0, 32 GiB, CUDA 13.4, NInfer
+Measured on November 27, 2026 on one NVIDIA GeForce RTX 5090 (SM 12.0, 32 GiB, CUDA 13.4, upstream NInfer
 revision `b2514a7ae`) with FP8 full-attention KV, BF16 SWA KV, DSpark `K=7` (adaptive), CUDA
 Graphs, 4,096-token prefill chunk, and Vision/prefix reuse disabled.
 
@@ -208,12 +208,12 @@ Single-request Long NIAH context profile (mean across 5 seeds, `128`-token outpu
 
 On the 75-request fixed serving corpus (`131,072` context limit), DSpark `K=7` reaches **352.0
 tok/s at C=1** and **1,224.5 tok/s at C=8** (3.16× makespan speedup). See the
-[complete serving report](https://github.com/Neroued/ninfer/blob/master/docs/performance/inkling2-mini.md)
+[complete serving report](https://github.com/Judge-M/Xinfer/blob/main/docs/performance/inkling2-mini.md)
 for per-scenario breakdowns, completion outcomes, and reproduction commands.
 
 ## Evaluation
 
-Recorded on **2026-11-26–28** through NInfer's public OpenAI Chat Completions service on one
+Recorded on **2026-11-26–28** through upstream NInfer's public OpenAI Chat Completions service on one
 **RTX 5090** with EvalScope 1.10.0 (0-shot, rule-based scoring, evaluator seed 42, one sample per
 question), FP8 full-attention KV, BF16 SWA KV, CUDA Graphs, and a 4,096-token prefill chunk.
 
@@ -244,14 +244,14 @@ retained in the headline totals without dropping truncated or unparsed samples:
 
 [evaluation.json](evaluation.json) preserves the exact run IDs, timestamps, revisions, server
 options, generation parameters, token totals, and diagnostics. A reproducible EvalScope config is
-maintained in [`eval/configs/inkling2_mini.yaml`](https://github.com/Neroued/ninfer/blob/master/eval/configs/inkling2_mini.yaml).
+maintained in [`eval/configs/inkling2_mini.yaml`](https://github.com/Judge-M/Xinfer/blob/main/eval/configs/inkling2_mini.yaml).
 
 ## Sources and license
 
 - Base checkpoint and frontend resources:
   [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
   (revision `c9d028302cd0f035fdf8e7e91f089a4ce94d2195`).
-- Conversion and runtime: [NInfer](https://github.com/Neroued/ninfer).
+- Runtime: [Xinfer](https://github.com/Judge-M/Xinfer) (forked from upstream [NInfer](https://github.com/Neroued/ninfer), which produced the conversion artifact).
 
-Both the upstream Inkling-2-Mini weights and NInfer are licensed under the
+Both the upstream Inkling-2-Mini weights and Xinfer are licensed under the
 [Apache License 2.0](LICENSE).

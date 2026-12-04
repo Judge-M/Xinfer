@@ -91,18 +91,18 @@ model-index:
       name: NInfer / EvalScope 1.10.0
 ---
 
-# Qwen3.8-Flash-Next for NInfer
+# Qwen3.8-Flash-Next for Xinfer
 
-A mixed-precision NInfer v3 artifact of
+A mixed-precision Xinfer v3 artifact of
 [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next), combining the BF16 checkpoint
 with calibrated experts and MTP weights from
 [NVIDIA's NVFP4 checkpoint](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4).
 It contains Text, Vision, native MTP and an optimized full-vocabulary draft head.
 
-Use it with [NInfer](https://github.com/Neroued/ninfer) for CLI generation or OpenAI-/Anthropic-compatible
+Use it with [Xinfer](https://github.com/Judge-M/Xinfer) for CLI generation or OpenAI-/Anthropic-compatible
 serving. The native architecture is Qwen4Exp: Gated DeltaNet, sparse attention, gated residual streams,
 MoE and PLE embeddings. The artifact carries its tokenizer, processor resources and the maintained
-Flash Next chat template. `.ninfer` files are consumed directly by NInfer.
+Flash Next chat template. `.ninfer` files are consumed directly by Xinfer.
 
 ## Download
 
@@ -121,7 +121,7 @@ qwen3_8_flash_next.ninfer.part-0002
 qwen3_8_flash_next.ninfer.part-0003
 ```
 
-Keep all four in one directory and pass only `qwen3_8_flash_next.ninfer` to NInfer. These are storage
+Keep all four in one directory and pass only `qwen3_8_flash_next.ninfer` to Xinfer. These are storage
 parts; loading selects any required rank shards. File sizes and the artifact identity are recorded
 in [artifact-manifest.json](artifact-manifest.json).
 
@@ -137,34 +137,34 @@ in [artifact-manifest.json](artifact-manifest.json).
 | Optimized MTP head | Additional full-vocabulary Q4 A16; Main head stays BF16 |
 
 Imported NVFP4 codes/scales are retained. Additional quantization is performed by the
-[`qwen3_8_flash_next` recipe](https://github.com/Neroued/ninfer/blob/master/tools/convert/official_recipes.py).
+[`qwen3_8_flash_next` recipe](https://github.com/Judge-M/Xinfer/blob/main/tools/convert/official_recipes.py).
 The optimized head does not crop the vocabulary. Select it with
 `--spec mtp --draft-tokens 3 --proposal-head optimized`.
 
 ## Run on Spark
 
-Build the current NInfer checkout using its
-[build instructions](https://github.com/Neroued/ninfer#build). One Spark uses the
+Build the current Xinfer checkout using its
+[build instructions](https://github.com/Judge-M/Xinfer#build-from-source). One Spark uses the
 `dgx-spark-release` preset. For two Sparks, build the same revision on each node with
 `-DNINFER_ENABLE_DISTRIBUTED=ON` and NCCL/libibverbs development dependencies installed.
 
-From the NInfer repository root:
+From the Xinfer repository root:
 
 ```bash
-cp examples/configs/spark-qwen3_8-flash-next.toml ninfer.local.toml
+cp examples/configs/spark-qwen3_8-flash-next.toml xinfer.local.toml
 # Set model.path to the downloaded entry file.
-./build/dgx-spark-release/apps/ninfer-serve --config ninfer.local.toml
+./build/dgx-spark-release/bin/xinfer-serve --config xinfer.local.toml
 ```
 
 For two Sparks, start from
-[`spark2-qwen3_8-flash-next.toml`](https://github.com/Neroued/ninfer/blob/master/examples/configs/spark2-qwen3_8-flash-next.toml),
+[`spark2-qwen3_8-flash-next.toml`](https://github.com/Judge-M/Xinfer/blob/main/examples/configs/spark2-qwen3_8-flash-next.toml),
 place all artifact parts on both nodes, and edit worker paths, model paths and network settings.
 Run the server once on the coordinator; it launches both workers. TP2 uses expert TP by default;
 `ep = 2` selects whole-expert EP. Both examples enable Vision, FP8 KV, MTP3, the optimized head and
 CUDA Graph decode, with a 262,144-token logical context limit.
 
-For one CLI request, use `apps/ninfer` with the same config and `--prompt` or `--messages`.
-See the [deployment guide](https://github.com/Neroued/ninfer/tree/master/examples/configs) for commands.
+For one CLI request, use `./build/dgx-spark-release/bin/xinfer` with the same config and `--prompt` or `--messages`.
+See the [deployment guide](https://github.com/Judge-M/Xinfer/tree/main/examples/configs) for commands.
 
 RTX 5090 can run this artifact with CPU expert offload. That path needs approximately 63.3 GiB of
 Host Main-expert backing plus other runtime/system memory. On one Spark, experts reside on the GPU
@@ -182,12 +182,12 @@ memory requirement: KV/State, workspace and enabled components also affect capac
 
 The context limit is per request. Actual shared KV/State capacity is reported at startup and depends
 on the deployment and selected resources. DFlash and DFlash2 are not used by this architecture.
-NInfer returns tool calls to the client; it does not execute them.
+Xinfer returns tool calls to the client; it does not execute them.
 
 ## Performance
 
 Measured on November 15–16, 2026 on NVIDIA GB10 and CUDA 13.4. Decode measurements use
-NInfer revision `a107b983`; prefill was refreshed using `72d72df3`, with HC sequence parallelism
+upstream NInfer revision `a107b983`; prefill was refreshed using `72d72df3`, with HC sequence parallelism
 on dual Spark.
 Both deployments use FP8 KV, MTP3 with the optimized head, CUDA Graphs, a 4,096-token prefill chunk,
 and a 262,144-token context limit, with Vision and prefix reuse disabled. Dual Spark uses TP2,
@@ -208,13 +208,13 @@ MTP3 single-request phase means, in tok/s:
 | Single Spark | 3,219.2 | 2,975.0 | 66.8 |
 | Dual Spark, TP2 | 4,783.1 | 4,303.8 | 107.2 |
 
-See the [complete serving results](https://github.com/Neroued/ninfer/blob/master/docs/performance/qwen3.8-flash-next.md)
+See the [complete serving results](https://github.com/Judge-M/Xinfer/blob/main/docs/performance/qwen3.8-flash-next.md)
 for step latency, MTP0/MTP3 context profiles, per-scenario results, the 75-request concurrent corpus,
 completion outcomes, and reproduction commands.
 
 ## Evaluation
 
-Recorded on **2026-10-21–22** through NInfer's public OpenAI-compatible service and EvalScope 1.10.0.
+Recorded on **2026-10-21–22** through upstream NInfer's public OpenAI-compatible service and EvalScope 1.10.0.
 The server used **two DGX Sparks, TP2/EP2, BF16 KV, Vision, MTP3, optimized draft head, CUDA Graphs,
 prefill chunk 4096, context limit 262,144 and concurrency 8**.
 
@@ -244,9 +244,9 @@ identity, configuration, counts and diagnostics.
 
 - BF16 parameters and frontend resources: [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next).
 - Calibrated experts and MTP: [nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4).
-- Conversion and runtime: [NInfer](https://github.com/Neroued/ninfer).
+- Runtime: [Xinfer](https://github.com/Judge-M/Xinfer) (forked from upstream [NInfer](https://github.com/Neroued/ninfer), which produced the conversion artifact).
 
 The source model uses the [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE).
 The NVIDIA checkpoint lists the [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/)
-and the Qwen source terms. Those source weight terms apply to this derivative. NInfer's Apache-2.0
+and the Qwen source terms. Those source weight terms apply to this derivative. Xinfer's (and upstream NInfer's) Apache-2.0
 software license is separate from the model licenses.

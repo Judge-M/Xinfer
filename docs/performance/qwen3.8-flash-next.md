@@ -8,7 +8,7 @@ and **109.5 tok/s at C=1 and 811.9 tok/s at C=32** on two Sparks.
 
 ## Configuration
 
-The decode-saturation and fixed-corpus runs use NInfer revision `a107b983`. Context profiles
+The decode-saturation and fixed-corpus runs use upstream NInfer revision `a107b983`. Context profiles
 were remeasured on November 16 using revision `72d72df3`, with HC sequence parallelism on dual Spark.
 Hardware is NVIDIA GB10 (SM 12.1), with CUDA 13.4 compile/runtime/driver API.
 Dual Spark uses TP2, including expert TP, and the Native communication backend over the 200 Gb/s
@@ -19,7 +19,7 @@ The artifact is [Qwen3.8-Flash-Next-NInfer](https://huggingface.co/neroued/Qwen3
 recipe `qwen3_8_flash_next`: NVIDIA NVFP4 Main experts, Q8 large projections, BF16 retained weights,
 NF4 PLE, block-FP8 MTP experts, and the full-vocabulary Q4 optimized draft head.
 The measured entry file is
-`/home/neroued/models/Qwen3.8-Flash-Next-NInfer/qwen3_8_flash_next.ninfer`.
+`$HOME/models/Qwen3.8-Flash-Next-NInfer/qwen3_8_flash_next.ninfer`.
 
 | Setting | Value |
 |---|---|
@@ -200,35 +200,35 @@ gpu_timing = true
 Run from the repository root with Python 3.11 and a new output directory:
 
 ```bash
-ninfer_perf_python=/home/neroued/miniconda3/envs/py311/bin/python
-ninfer_perf_model=/srv/models/qwen3_8_flash_next.ninfer
-ninfer_perf_output=.agent-tmp/flash-next-serving
+xinfer_perf_python="${XINFER_BENCH_PYTHON:-python3}"
+xinfer_perf_model=/srv/models/qwen3_8_flash_next.ninfer
+xinfer_perf_output=.agent-tmp/flash-next-serving
 
 for perf_deployment in dual single; do
-  perf_common=(--serve build/dgx-spark-dev/apps/ninfer-serve
-    --artifact "qwen-fn-$perf_deployment=$ninfer_perf_model"
+  perf_common=(--serve build/dgx-spark-dev/bin/xinfer-serve
+    --artifact "qwen-fn-$perf_deployment=$xinfer_perf_model"
     --config "perf-$perf_deployment.local.toml"
     --sampling stochastic --proposal-head optimized --port 8081)
   perf_counts=(16 8 4 2 1)
   if [[ "$perf_deployment" == dual ]]; then perf_counts=(32 16 8 4 2 1); fi
 
   for perf_c in "${perf_counts[@]}"; do
-    "$ninfer_perf_python" tools/bench/run_serve_concurrency.py "${perf_common[@]}" \
+    "$xinfer_perf_python" tools/bench/run_serve_concurrency.py "${perf_common[@]}" \
       --suite decode-saturation --mode mtp3 --decode-tokens 8192 \
       --concurrency "$perf_c" --engine-concurrency "$perf_c" \
-      --output "$ninfer_perf_output/$perf_deployment/decode-c$perf_c"
+      --output "$xinfer_perf_output/$perf_deployment/decode-c$perf_c"
   done
 
   for perf_spec in mtp0 mtp3; do
-    "$ninfer_perf_python" tools/bench/run_serve_concurrency.py "${perf_common[@]}" \
+    "$xinfer_perf_python" tools/bench/run_serve_concurrency.py "${perf_common[@]}" \
       --suite context-profile --mode "$perf_spec" --concurrency 1 --engine-concurrency 1 \
-      --output "$ninfer_perf_output/$perf_deployment/context-$perf_spec"
+      --output "$xinfer_perf_output/$perf_deployment/context-$perf_spec"
   done
 
   for perf_c in 8 4 2 1; do
-    "$ninfer_perf_python" tools/bench/run_serve_concurrency.py "${perf_common[@]}" \
+    "$xinfer_perf_python" tools/bench/run_serve_concurrency.py "${perf_common[@]}" \
       --suite corpus-makespan --mode mtp3 --concurrency "$perf_c" --engine-concurrency "$perf_c" \
-      --output "$ninfer_perf_output/$perf_deployment/corpus-c$perf_c"
+      --output "$xinfer_perf_output/$perf_deployment/corpus-c$perf_c"
   done
 done
 ```

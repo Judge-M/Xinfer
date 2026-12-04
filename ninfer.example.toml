@@ -1,4 +1,4 @@
-# Complete NInfer startup configuration reference.
+# Complete Xinfer startup configuration reference.
 # Schema and behavior: docs/startup-configuration.md.
 # Copy this file and adjust the model path for local use.
 # Focused deployment examples: examples/configs/.
@@ -120,14 +120,14 @@ kind = "none" # none / grammar / json_object / json_schema / regex / choice
 # adp = 1 # Flash Next: 1; GLM TP2 deployment: 2 (attention DP).
 # [[distributed.nodes]]
 # id = 0
-# worker = "/opt/ninfer/build/dgx-spark-release/apps/ninfer-worker"
+# worker = "/opt/xinfer/build/dgx-spark-release/bin/xinfer-worker"
 # artifact = "/srv/models/qwen3_8_flash_next.ninfer"
 # Optional Native RDMA selection; use comma-separated local HCA names.
 # environment = { NINFER_COMM_HCA = "your-rdma-device" }
 # [[distributed.nodes]]
 # id = 1
 # ssh = "user@192.0.2.11"
-# worker = "/opt/ninfer/build/dgx-spark-release/apps/ninfer-worker"
+# worker = "/opt/xinfer/build/dgx-spark-release/bin/xinfer-worker"
 # artifact = "/srv/models/qwen3_8_flash_next.ninfer"
 # Optional Native RDMA selection; use comma-separated local HCA names.
 # environment = { NINFER_COMM_HCA = "your-rdma-device" }

@@ -95,15 +95,15 @@ model-index:
           name: NInfer EvalScope 1.9.0
 ---
 
-# Qwen3.8-27B for NInfer
+# Qwen3.8-27B for Xinfer
 
 This model card is the version-controlled source for
 [neroued/Qwen3.8-27B-NInfer](https://huggingface.co/neroued/Qwen3.8-27B-NInfer).
 
 The repository contains
 [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) converted to the native
-[NInfer](https://github.com/Neroued/ninfer) `.ninfer` artifact format. The artifact is intended
-only for NInfer; it is not a Transformers checkpoint, Safetensors distribution, or GGUF file.
+[Xinfer](https://github.com/Judge-M/Xinfer) (upstream [NInfer](https://github.com/Neroued/ninfer)) `.ninfer` artifact format. The artifact is intended
+only for Xinfer; it is not a Transformers checkpoint, Safetensors distribution, or GGUF file.
 
 ## Artifact
 
@@ -140,16 +140,16 @@ retain their stated MTP configurations and revisions.
 
 ## Requirements
 
-- Current [NInfer](https://github.com/Neroued/ninfer) checkout, built from source;
-- 64-bit Linux;
+- Current [Xinfer](https://github.com/Judge-M/Xinfer) checkout, built from source;
+- Windows x64 or 64-bit Linux;
 - NVIDIA GeForce RTX 5090 (`sm_120a`);
-- Build dependencies from the [build guide](https://github.com/Neroued/ninfer#build).
+- Build dependencies from the [build guide](https://github.com/Judge-M/Xinfer#build-from-source).
 
-Already have the official v2 file? [Upgrade it locally](https://github.com/Neroued/ninfer/blob/master/docs/weight-conversion.md#upgrade-an-existing-v2-artifact)
+Already have the official v2 file? [Upgrade it locally](https://github.com/Judge-M/Xinfer/blob/main/docs/weight-conversion.md#upgrade-an-existing-v2-artifact)
 without downloading the weights again.
 
-NInfer does not provide an install target or packaged binary. See the
-[repository README](https://github.com/Neroued/ninfer#build) for source-build dependencies.
+Xinfer provides Windows x64 builds on GitHub Releases or can be built from source. See the
+[repository README](https://github.com/Judge-M/Xinfer#build-from-source) for source-build dependencies.
 
 ## Download and run a CLI example
 
@@ -158,7 +158,7 @@ hf download neroued/Qwen3.8-27B-NInfer \
   qwen3_8_27b.ninfer \
   --local-dir models
 
-./build/rtx5090-release/apps/ninfer models/qwen3_8_27b.ninfer \
+./build/rtx5090-release/bin/xinfer models/qwen3_8_27b.ninfer \
   --prompt "Explain prefill and decode in three sentences." \
   --max-context 32768 \
   --max-tokens 8192 \
@@ -168,12 +168,12 @@ hf download neroued/Qwen3.8-27B-NInfer \
 ```
 
 For images, videos, and structured chat history, see the
-[CLI guide](https://github.com/Neroued/ninfer/blob/master/docs/cli.md).
+[CLI guide](https://github.com/Judge-M/Xinfer/blob/main/docs/cli.md).
 
 ## Start a local server
 
 ```bash
-./build/rtx5090-release/apps/ninfer-serve models/qwen3_8_27b.ninfer \
+./build/rtx5090-release/bin/xinfer-serve models/qwen3_8_27b.ninfer \
   --host 127.0.0.1 \
   --port 8080 \
   --max-context 240000 \
@@ -189,11 +189,11 @@ Each request has a 240,000-token logical ceiling. KV histories and continuation 
 Device Context byte capacity selected at startup. The log reports the pool size and estimated
 token capacity. Requests allocate as they advance; resource pressure can reclaim retained prefixes
 or pause requests for later restoration/replay. See the
-[startup reference](https://github.com/Neroued/ninfer/blob/master/docs/startup-configuration.md)
+[startup reference](https://github.com/Judge-M/Xinfer/blob/main/docs/startup-configuration.md)
 for capacity, Host cache and deployment controls.
 
-See the [HTTP serving guide](https://github.com/Neroued/ninfer/blob/master/docs/serving.md) for the
-API surface and the [resource scheduling reference](https://github.com/Neroued/ninfer/blob/master/docs/maintainer/context-management.md)
+See the [HTTP serving guide](https://github.com/Judge-M/Xinfer/blob/main/docs/serving.md) for the
+API surface and the [resource scheduling reference](https://github.com/Judge-M/Xinfer/blob/main/docs/maintainer/context-management.md)
 for cache and admission semantics.
 
 ## Supported use
@@ -208,12 +208,12 @@ The artifact supports:
 - BF16, INT8, FP8, NVFP4, and K8V4 KV cache;
 - CUDA Graph decode and compatible-prefix reuse;
 - startup-bounded small-scale concurrent serving with true batched decode;
-- the NInfer CLI;
+- the Xinfer CLI;
 - OpenAI Responses Core, OpenAI Chat Completions, and Anthropic Messages serving.
 
 ## Evaluation
 
-The artifact was evaluated through NInfer's OpenAI-compatible serving route with thinking enabled,
+The artifact was evaluated through upstream NInfer's OpenAI-compatible serving route with thinking enabled,
 MTP=3, and INT8 group-64 KV. EvalScope 1.9.0 used 0-shot prompts, rule-based scoring, and one sample
 per problem with temperature 1.0, top-p 0.95, top-k 20, presence penalty 0.0, and seed 42. The text
 suite ran at a 262,144-token context limit; the multimodal suite ran with `--vision` at a
@@ -244,7 +244,7 @@ card reports no AIME results.
   checked against the available resources.
 - KV and continuation state share the startup Context pool. Usable context depends on the
   selected KV type, enabled components, concurrency and available memory.
-- NInfer returns generated tool calls to the client; it does not execute them.
+- Xinfer returns generated tool calls to the client; it does not execute them.
 
 ## Provenance
 
@@ -265,10 +265,10 @@ publication.
 The artifact identity, summarized object inventory, and conversion provenance are published in
 [`artifact-manifest.json`](https://huggingface.co/neroued/Qwen3.8-27B-NInfer/blob/main/artifact-manifest.json).
 The exact storage contract is maintained in the
-[v3 container reference](https://github.com/Neroued/ninfer/blob/master/docs/maintainer/weights-and-loading.md).
+[v3 container reference](https://github.com/Judge-M/Xinfer/blob/main/docs/maintainer/weights-and-loading.md).
 
 ## License
 
-This NInfer artifact is distributed under the Apache License 2.0. The source
+This `.ninfer` artifact is distributed under the Apache License 2.0. The source
 [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) repository is also licensed under
 Apache-2.0. Users remain responsible for complying with the license and applicable laws.

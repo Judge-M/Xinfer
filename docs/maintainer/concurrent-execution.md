@@ -1,129 +1,100 @@
-# 并发、物理批次与执行存储
+# Concurrency, Physical Batches, and Execution Storage
 
-本文记录 Engine、模型与 Op 之间的并发合同。具体字段、几何支持范围和 kernel 分派以所属代码为准。
+This document records the concurrency contracts among the Engine, models, and Ops. Exact fields, supported geometry ranges, and kernel dispatch are governed by the owning source code.
 
-## 容量与所有权
+## Capacity and Ownership
 
-| 符号 | 含义 | 所属模块 |
+| Symbol | Meaning | Owning Module |
 |---|---|---|
-| C | Engine 允许驻留的真实请求容量 | 启动配置与资源规划 |
-| B | 本轮真实计算成员数 | Engine 选批，Session 冻结成员 |
-| P | 本轮全局物理行数 | 模型的 BatchExecutionPlan |
-| L | 各 ADP rank 共同使用的局部 Attention 行数 | 同一模型计划 |
-| W | 当前数学阶段的 token 列数 | 模型/backend |
+| C | Real request residency capacity allowed by the Engine | Startup configuration and resource planning |
+| B | Number of real compute members in the current round | Selected by Engine; members frozen by Session |
+| P | Global physical row count in the current round | Model `BatchExecutionPlan` |
+| L | Local Attention row count shared across ADP ranks | Same model plan |
+| W | Token column count of the current mathematical phase | Model/backend |
 
-并发容量由配置给出；资源规划验证实际工作集；Op 负责自己的数学和表示范围。
-调用方不复制这些限制。C 是驻留容量，不是每轮计算量，也不承诺所有请求同时达到最大上下文。
+Concurrency capacity is given by configuration; resource planning validates the actual working set; Ops are responsible for their own math and representation ranges.
+Callers do not duplicate these limits. C is residency capacity, not per-round compute volume, and does not promise that all requests can simultaneously reach maximum context length.
 
-Runtime 处理逻辑成员、票据与生命周期，不决定 Graph 桶或 ADP 行布局。Session 的模型 Work 持有
-选定的物理形状与映射；RankProgram 消费这些值，不能在某个 rank 上重新选形状。
-ContextWork 只描述存储动作，不携带计算批次。其绑定合同为一个请求，可同时释放多个请求。
+The runtime handles logical members, tickets, and lifecycles without deciding Graph buckets or ADP row layouts. A Session's model `Work` holds the selected physical shapes and mappings; `RankProgram` consumes these values and must not re-select shapes on an individual rank.
+`ContextWork` describes only storage actions and carries no compute batch. Its bind contract covers one request, while it may free multiple requests at once.
 
-## Graph 几何
+## Graph Geometry
 
-共享 [BatchExecutionPlan](../../src/models/common/batch.h)负责桶、取整和可行几何，
-各模型保留自己的数学组合与 Graph 组织。小批次采用精确桶，大容量使用稀疏桶并覆盖最终 C；
-具体分桶策略由[实现](../../src/models/common/batch.cpp)维护。
-关闭 Graph 时 Decode 使用精确几何；Packed Prefill 保持 Eager 并按有效段长动态打包，
-Replay、Score 和 Control 保持各自的精确几何。
+The shared [BatchExecutionPlan](../../src/models/common/batch.h) manages buckets, rounding, and feasible geometries, while each model retains its own math composition and Graph organization. Small batches use exact buckets, and large capacities use sparse buckets covering up to C; specific bucketing policies are maintained in the [implementation](../../src/models/common/batch.cpp).
+When Graphs are disabled, Decode uses exact geometry; Packed Prefill remains Eager and packs dynamically according to valid segment lengths; Replay, Score, and Control retain their respective exact geometries.
 
-Qwen Decode 使用 P；GLM 的 ADP Decode 使用 `(P,L)`。P 对 B 向上取整，L 对实际最大 owner
-成员数向上取整。Graph catalog 只保留可由合法真实分布选中的 pair，不枚举 owner 向量。
-捕获与预热使用能选中该桶的真实代表分布，再补 padding，不能把 P 个物理位置都当作真实请求。
+Qwen Decode uses P; GLM's ADP Decode uses `(P,L)`. P rounds up from B, and L rounds up from the actual maximum owner member count. The Graph catalog only keeps `(P,L)` pairs selectable by valid real distributions and does not enumerate owner vectors.
+Capture and warmup use a real representative distribution capable of selecting that bucket, then pad the remainder—never treat all P physical slots as real requests.
 
-Graph 变体表达物理几何与必要计算主体。采样参数、请求身份、draft extent 和接受长度作为数据输入，
-不增加变体轴。上下文变化按 `ContextBucket` 在扁平图内更新 Attention/Indexer 的 kernel 参数切片，
-外层通信次序保持不变。自适应验证可选择不同的物理 target 宽度。
-需要 Host grammar、CPU expert 或接受结果的边界保留显式交接。
+Graph variants express physical geometry and required compute bodies. Sampling parameters, request identity, draft extent, and accepted length enter as data inputs rather than adding variant axes. Context changes update Attention/Indexer kernel parameter slices inside a flat graph by `ContextBucket` while keeping the outer communication order unchanged. Adaptive verification can select different physical target widths.
+Boundaries requiring Host grammar, CPU experts, or acceptance results retain explicit handoffs.
 
 ## Packed Prefill
 
-多请求文本 Prefill 在 Eager 路径上将多个并发请求的输入后缀沿一维 token 轴连续打包，
-通过 [RaggedSequenceView](../../include/ninfer/ops/ragged.h) 描述 `S >= 1` 个非空段（每段 `L_s >= 1`）与总列数 `N`：
+Multi-request text Prefill packs the input suffixes of multiple concurrent requests contiguously along a 1D token axis on the Eager path, describing `S >= 1` non-empty segments (each of length `L_s >= 1`) and total columns `N` via [RaggedSequenceView](../../include/ninfer/ops/ragged.h):
 
-- 调度依据模型声明的 `PrefillBudgetPolicy`（全局 token 上限、单 placement 上限、块对齐与单步最大序列数）
-  在各 placement 间以水位线公平分配预算；Vision Prefill、Replay 与压力 turn 期间的受阻推进保持独占单请求执行。
-- 精确前缀缓存命中的零 token 行不进入 Main 打包段，跳过前向计算，直接以源 State 的 `continuation_hidden`
-  与其他完成 prompt 的行共同参与本步末尾的批量采样。
-- 主请求使用硬预留，搭车请求仅使用即时可用余量，不因打包触发抢占或迁移；同一步内可混合采样行与中间续算行，
-  并共享同一冻结成员和提交事务。
-- GLM 的 ADP 打包 Prefill 先按 attention owner 稳定分组再压紧全局 token 轴：TP/KDA 层消费统一全局 `ragged` 流，
-  各 rank 的 MLA/Indexer 层各自并行执行本 rank 拥有的连续局部段（`local_mla_ragged`）。
+- Scheduling allocates budget fairly across placements via water-filling according to the model-declared `PrefillBudgetPolicy` (global token cap, per-placement cap, block alignment, and maximum sequences per step). Vision Prefill, Replay, and stalled progress during pressure turns retain exclusive single-request execution.
+- Zero-token rows hitting an exact prefix cache skip forward compute in Main packed segments and, using `continuation_hidden` from their source State, join other prompt-completing rows in batched sampling at the end of the step.
+- The primary request uses a hard reservation, while piggybacked requests only use immediately available headroom and never trigger preemption or migration due to packing; a single step can mix rows ready to sample with intermediate continuation rows, sharing the same frozen membership and commit transaction.
+- GLM's ADP packed Prefill first stably groups by attention owner before compacting the global token axis: TP/KDA layers consume the unified global `ragged` stream, while each rank's MLA/Indexer layers execute in parallel over the contiguous local segments owned by that rank (`local_mla_ragged`).
 
-## 逻辑成员与物理行
+## Logical Members and Physical Rows
 
-Work 在 submit 前拥有并冻结真实成员、generation、形状和行映射，持续到最后消费者退役。
-Engine 的 Flight 与 Session 的事务不能借用下一轮会覆盖的 Scheduler scratch。
+`Work` owns and freezes real members, generation, shapes, and row mappings before submit, persisting until the last consumer retires.
+Engine `Flight` and Session transactions must not borrow Scheduler scratch that will be overwritten in the next round.
 
-Qwen 逻辑成员顺序对应物理 `[0,B)`。GLM 先按 owner 稳定分组，仍将全局真实行压紧在 `[0,B)`，
-每个 owner 的真实局部行压紧在 `[0,owner_count)`。全局尾部 `[B,P)` 和局部尾部
-`[owner_count,L)` 是 padding。全局矩阵保持 P 行，不扩成 rank 数乘 L。
+Qwen logical member order corresponds to physical `[0,B)`. GLM first stably groups by owner, still compacting global real rows into `[0,B)` and each owner's real local rows into `[0,owner_count)`. The global tail `[B,P)` and local tail `[owner_count,L)` are padding. Global matrices stay at P rows rather than expanding to `rank_count * L`.
 
-GLM 的 local-to-global 和 gather 映射来自同一个冻结分组。空 owner rank 的局部 Attention 无有效
-请求，但仍按本轮 L 参与相同大小、相同顺序的 collective；全局 TP KDA/FFN 仍处理真实全局成员。
-映射构建按成员计数、前缀和及稳定填充完成，不逐成员扫描所有其他成员。
+GLM's local-to-global and gather mappings derive from the same frozen grouping. An empty owner rank has no valid local Attention requests yet still participates in collectives of the same size and order for the round's L; global TP KDA/FFN still process real global members.
+Mapping construction completes via member counts, prefix sums, and stable fills without scanning all other members per member.
 
-Decision、Result、Commit 和对外统计使用逻辑 `[0,B)`。Program 先还原逻辑顺序，再交给 Executor。
-部分取消、零接受或某行提前结束不改变当前 Work 的成员与形状，只影响采用决定；下一轮才重新选批。
+Decision, Result, Commit, and external statistics use logical `[0,B)`. Program restores logical order before handing off to Executor.
+Partial cancellation, zero acceptance, or early termination of a row does not alter the current Work's membership or shape, only affecting adoption decisions; re-batching happens in the next round.
 
-## 有效域与 padding
+## Valid Domain and Padding
 
-live、阶段有效列数、draft extent、提交长度表达不同事实。已有元数据足以定义无访问行时复用它；
-零接受仍需复制状态的算子、sampling/acceptance 等入口单独接收 live 标志。
-Host 行标志使用连续字节，Device 行标志使用 I32；普通单值 bool 不受此约定影响。
+`live`, phase valid column count, draft extent, and commit length express distinct facts. Existing metadata is reused when sufficient to define unaccessed rows; operators that still need to copy state on zero acceptance, as well as sampling/acceptance entry points, receive `live` flags separately.
+Host row flags use contiguous bytes and Device row flags use `I32`; ordinary scalar booleans are unaffected by this convention.
 
-| 情况 | 行为 |
+| Case | Behavior |
 |---|---|
-| padding | 不访问该行 State/KV/records，不产生采样、expert assignment 或状态提交 |
-| 真实请求、阶段有效长度为零 | 按所属 Op 的数学合同处理；需要保留状态时 selectors 必须有效 |
-| 真实请求、接受长度为零 | 保持原有零接受语义，包括所需 tail/history 复制 |
-| 真实请求、有采用前缀 | 模型将逻辑提交换算为各类状态的数学前沿 |
+| Padding | Do not access that row's State/KV/records; produce no sampling, expert assignment, or state commit |
+| Real request, zero phase valid length | Handle per the owning Op's math contract; `selectors` must be valid when state retention is required |
+| Real request, zero accepted length | Preserve original zero-acceptance semantics, including required tail/history copies |
+| Real request, adopted prefix | Model converts logical commits into the mathematical frontiers of each state type |
 
-所有真实请求的 draft extent 都为零时使用 ordinary Work；仅部分为零时仍是同一 speculative Work。
-DFlash proposal 窗口与 target verify 的有效长度各有语义，不能互相替代。
+When all real requests have zero draft extent, an ordinary Work is used; when only some are zero, it remains the same speculative Work.
+The DFlash proposal window and target verify valid lengths carry distinct semantics and cannot substitute for each other.
 
-每次提交初始化所选物理范围的 live、长度、位置、映射、selectors、采样参数与提交计数。
-padding selectors 为 -1，长度和计数为零；有效域判断先于选中数据的访问。
-无状态 dense contraction 可以读取已初始化的有限 padding 输入。无效 records 不必整体清零，
-消费者不得读取其未定义区域。MoE 沿 fused、TP/EP 与 offload 路径跳过无效 token 的 assignment，
-不能因 padding 多加载 expert 或增加 CPU expert 工作。
+Each submission initializes `live`, lengths, positions, mappings, selectors, sampling parameters, and commit counts across the selected physical range.
+Padding selectors are `-1`, with zero lengths and counts; valid-domain checks precede access to selected data.
+Stateless dense contractions may read initialized finite padding inputs. Invalid records need not be zeroed in full, and consumers must not read their undefined regions. MoE skips invalid-token assignments along fused, TP/EP, and offload paths, ensuring padding never loads extra experts or adds CPU expert work.
 
-## Frame 与生命周期
+## Frame and Lifecycle
 
-每个模型拥有帧布局及对应视图。启动时分配实际峰值 backing，各 Graph 桶共享它；
-桶只持有轻量布局和视图，不复制 logits、records
-或 workspace。资源的索引域保持明确：
+Each model owns a frame layout and corresponding views. Actual peak backing is allocated at startup and shared across Graph buckets; buckets hold only lightweight layouts and views without duplicating logits, records, or workspace. Resource index domains remain explicit:
 
-- 驻留 token counts、conditioning 等按 C，使用真实 residency 身份访问。
-- 本轮 logits、hidden、proposal 与控制数据按 P/L/W 形成视图。
-- ReplaySSM records 的层 stride 来自分配容量；当前 P/L 只截取该层，不能改写层间 stride。
-- 持久 State/page selectors 属于 Context owner，不把物理行号当成持久 slot。
+- Resident token counts, conditioning, etc. are indexed by C and accessed via real residency identity.
+- Current-round logits, hidden states, proposals, and control data form views by P/L/W.
+- Layer stride for `ReplaySSM` records comes from allocated capacity; the current P/L only slices within that layer and must not rewrite inter-layer strides.
+- Persistent State/page selectors belong to the Context owner; physical row indices are never treated as persistent slots.
 
-控制区采用当前 P/L/W 的紧凑布局，Host/Device 视图和复制范围由 frame owner 同时生成。
-小 B 只上传本轮控制数据。Context 绑定 staging 按绑定事务分配，Device 驻留计数表覆盖 C。
-不同 Graph 桶可以使用同一 backing 的不同控制偏移，遵守 frame 复用边界。
+Control regions use a compact layout for the current P/L/W, with Host/Device views and copy ranges generated together by the frame owner.
+Small B uploads only the current round's control data. Context bind staging is allocated per bind transaction, while the Device residency count table covers C.
+Different Graph buckets may use different control offsets on the same backing while respecting frame-reuse boundaries.
 
-PLE producer window 拥有容量化 metadata；真实 identity 只有 B 项，embedding 视图覆盖 P/W。
-producer 不为 padding 读取 SSD 或生成 identity，pipeline 保持窗口到最后消费者结束。
+The PLE producer window holds capacity-sized metadata; real identities have only B entries, while embedding views cover P/W.
+The producer neither reads from SSD nor generates identities for padding, and the pipeline retains the window until the last consumer finishes.
 
-ResultReady、CommitReceipt、DeviceRetired 各自推进不同事实。取消不提前释放 DMA、Graph、
-Host producer 或来源借用，lane 复用不能改变旧 ticket 的统计归属。失败清理停止提交，结束消费者，
-再释放 owning backing；不通过逐 step 全设备同步替代生命周期管理。
+`ResultReady`, `CommitReceipt`, and `DeviceRetired` each advance distinct facts. Cancellation does not prematurely free DMA, Graphs, Host producers, or source borrows, and lane reuse must not alter the statistical attribution of older tickets. Failure cleanup stops new submissions, finishes active consumers, and then frees owning backing—never substitute step-by-step full-device synchronization for lifecycle management.
 
-## 规划、调度与观测
+## Planning, Scheduling, and Observability
 
-模型规划组合 roots、records、workspace、通信与 Context 的真实重叠峰值；Op 容量接口覆盖自身
-区间内的非单调分派。GLM 将局部 Attention 容量与全局 roots 分开求高水位，避免逐层重复枚举
-所有 global/local 组合。Vision 沿用共享有界窗口，不随 C 为每个请求复制 encoder workspace。
+Model planning combines the true overlapping peaks of roots, records, workspace, communication, and Context; Op capacity interfaces cover non-monotonic dispatch across their supported range. GLM computes the high-water mark for local Attention capacity separately from global roots to avoid re-enumerating every global/local combination per layer. Vision uses a shared bounded window rather than duplicating encoder workspace per request across C.
 
-Session 持有成员身份与在途状态，Engine 持有请求和 placement 负载。准入扫描的单次工作量
-与 C 解耦，保持公平推进；批量结束先结算成员与快照，再通知各请求，各自保留独立计时截止点。
-缓存来源与回收沿用 [Context 策略](context-management.md)，复杂度按实际候选与动作评估。
+Session holds member identity and in-flight state, while Engine holds requests and placement load. Per-step admission-scan work is decoupled from C to preserve fair progress; at batch completion, members and snapshots are settled before notifying requests, each retaining its own independent timing cutoff.
+Cache sources and eviction follow the [Context policy](context-management.md), with complexity evaluated by actual candidates and actions.
 
-模型声明完整 Work/Decision/Commit payload 上界，Executor 根据 frame 数与 rank 数准备 Transport
-的独立发送、continuation 和接收额度。额度是有界传输合同，不等于立即分配其上限大小的 buffer；
-bootstrap 默认额度不构成模型并发上限。
+Models declare upper bounds for full Work/Decision/Commit payloads, and Executor prepares independent Transport send, continuation, and receive credits based on frame count and rank count. Credits represent a bounded transport contract rather than immediate allocation of max-sized buffers; default bootstrap credits do not constitute a model concurrency cap.
 
-对外 decode-by-batch、接受率和请求统计使用真实 B。Executor 按 C 准备计数域，每请求只记录实际
-参与过的 B，发布时恢复公共索引形式。P/L/W 用于解释计算量与 padding，不改变产品吞吐和 step
-口径。测量以完整提交和退役为边界，不能在结果返回后立即复用仍在使用的存储。
+External decode-by-batch, acceptance rates, and request statistics use real B. Executor prepares count domains sized by C, recording only the actual B each request participated in and restoring public indexing form upon publication. P/L/W explain compute volume and padding without altering product throughput or step metrics. Measurements are bounded by full commit and retirement—storage still in use must not be reused immediately upon result return.

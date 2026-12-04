@@ -11,12 +11,12 @@ C=32 step **34.56 ms**).
 
 ## Configuration
 
-All runs use the same RTX 5090 serving binary (`build/rtx5090-dev/apps/ninfer-serve`) built from
-NInfer revision `b2514a7ae` (the copy-edit saturation waves use the `--saturation-messages` runner
+All runs use the same RTX 5090 serving binary (`build/rtx5090-dev/bin/xinfer-serve`) built from
+upstream NInfer revision `b2514a7ae` (the copy-edit saturation waves use the `--saturation-messages` runner
 option in `tools/bench/run_serve_concurrency.py`). Hardware is one NVIDIA GeForce RTX 5090 (SM 12.0,
 32 GiB), NVIDIA driver 617.14, and CUDA 13.4 compile/runtime/driver API.
 
-The artifact is `/home/neroued/ninfer/out/inkling2_mini.ninfer` (artifact ID
+The artifact is `$HOME/xinfer/out/inkling2_mini.ninfer` (artifact ID
 `2f56511438ec42298bfa359cf6f54fd3`, 18.89 GiB single-file v3 artifact): calibrated `nvfp4_mul`
 routed MoE experts (layers 0–19, 40 tensors), `mxfp8` routed MoE experts (layers 20–23, 8 tensors), BF16/FP32 retained weights,
 the PE-Lang vision encoder, and the 3-layer DSpark draft model (`block_size=8`, Markov RNN head).
@@ -187,14 +187,14 @@ Build `rtx5090-dev`, then run from the repository root with Python 3.11 and a fr
 directory (wrapped in `gpu-run -r 5090` on shared hosts):
 
 ```bash
-ninfer_perf_python=/home/neroued/miniconda3/envs/py311/bin/python
-ninfer_perf_serve=build/rtx5090-dev/apps/ninfer-serve
-ninfer_perf_model=/home/neroued/ninfer/out/inkling2_mini.ninfer
-ninfer_perf_out=.agent-tmp/inkling2-perf-rerun
+xinfer_perf_python="${XINFER_BENCH_PYTHON:-python3}"
+xinfer_perf_serve=build/rtx5090-dev/bin/xinfer-serve
+xinfer_perf_model="$HOME/xinfer/out/inkling2_mini.ninfer"
+xinfer_perf_out=.agent-tmp/inkling2-perf-rerun
 
 perf_common=(
-  --serve "$ninfer_perf_serve"
-  --artifact "inkling2_mini=$ninfer_perf_model"
+  --serve "$xinfer_perf_serve"
+  --artifact "inkling2_mini=$xinfer_perf_model"
   --sampling stochastic --proposal-head full
   --kv-dtype fp8 --swa-kv-dtype bf16
   --context-capacity auto --prefill-chunk 4096
@@ -202,23 +202,23 @@ perf_common=(
 )
 
 # 1. Context profile (MTP0 and DSpark K=7, C=1, 8K-256K)
-"$ninfer_perf_python" tools/bench/run_serve_concurrency.py "${perf_common[@]}" \
+"$xinfer_perf_python" tools/bench/run_serve_concurrency.py "${perf_common[@]}" \
   --mode mtp0 --mode dspark7 --suite context-profile --concurrency 1 \
-  --max-context 327680 --output "$ninfer_perf_out/context-profile"
+  --max-context 327680 --output "$xinfer_perf_out/context-profile"
 
 # 2. Decode saturation (Copy-Edit C++ verbatim refactor, C=1..16, 8,192 tok/req)
-"$ninfer_perf_python" tools/bench/run_serve_concurrency.py "${perf_common[@]}" \
+"$xinfer_perf_python" tools/bench/run_serve_concurrency.py "${perf_common[@]}" \
   --mode dspark7 --suite decode-saturation \
   --concurrency 1 --concurrency 2 --concurrency 4 --concurrency 8 --concurrency 16 \
   --decode-tokens 8192 --max-context 24576 \
   --saturation-messages .agent-tmp/inkling2-perf-20261127/v2/copy_edit_cpp.json \
-  --output "$ninfer_perf_out/decode-saturation-copyedit"
+  --output "$xinfer_perf_out/decode-saturation-copyedit"
 
 # 3. Fixed-corpus makespan (DSpark K=7, C=1..8, 75 requests/point)
-"$ninfer_perf_python" tools/bench/run_serve_concurrency.py "${perf_common[@]}" \
+"$xinfer_perf_python" tools/bench/run_serve_concurrency.py "${perf_common[@]}" \
   --mode dspark7 --suite corpus-makespan \
   --concurrency 1 --concurrency 2 --concurrency 4 --concurrency 8 \
-  --max-context 131072 --output "$ninfer_perf_out/corpus-makespan"
+  --max-context 131072 --output "$xinfer_perf_out/corpus-makespan"
 ```
 
 Raw reports for this campaign are stored under `.agent-tmp/inkling2-perf-20261127/v2/`:

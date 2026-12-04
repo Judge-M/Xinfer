@@ -1,150 +1,130 @@
-# GLM5Next 架构
+# GLM5Next Architecture
 
-GLM-5.3-Flash 的原生架构为 `Glm5NextForCausalLM / glm5next_text`。
-它组合 KDA、Kpool Sparse MLA、mHC、dense/MoE、独立 Vision tower，以及可选 MTP 或 DFlash2。
-Config 决定实例层序与维度，Op 决定其可执行范围。完整产物的部署使用双 Spark。
+The native architecture for GLM-5.3-Flash is `Glm5NextForCausalLM / glm5next_text`.
+It combines KDA, Kpool Sparse MLA, mHC, dense/MoE FFN, an independent Vision tower, and optional MTP or DFlash2.
+Config determines instance layer ordering and dimensions; Ops determine the executable scope. Deployment of the full artifact uses dual Spark nodes.
 
-定义与计算入口：[config](../../src/models/glm5next/config.cpp)、
-[load](../../src/models/glm5next/load/)、[execution](../../src/models/glm5next/execution/)。
+Definition and execution entry points: [config](../../src/models/glm5next/config.cpp),
+[load](../../src/models/glm5next/load/), [execution](../../src/models/glm5next/execution/).
 
-## 主干
+## Backbone
 
 ```text
-embedding / Vision features → 四路 residual
-  → attention mHC pre → KDA 或 Sparse MLA → mHC post
-  → FFN mHC pre → dense 或 routed + shared MoE → mHC post
-  → 四流均值 → final RMSNorm → Main head
+embedding / Vision features -> 4-stream residual
+  -> attention mHC pre -> KDA or Sparse MLA -> mHC post
+  -> FFN mHC pre -> dense or routed + shared MoE -> mHC post
+  -> 4-stream mean -> final RMSNorm -> Main head
 ```
 
-mHC 通过小投影产生 pre/post 与 mixing 系数，Sinkhorn 归一化 mixing，再形成分支输入与 residual。
-融合相邻 post/pre 时仍消费已公开的 BF16 residual，不能写出 BF16 一份却用未舍入值生成下一组
-系数。其余未形成公共表示的中间值不人为增加低精度舍入。精确数学由 [mHC Op](../../include/ninfer/ops/mhc.h)维护。
+mHC produces pre/post and mixing coefficients through small projections, normalizes mixing via Sinkhorn, and forms branch inputs and residuals.
+When fusing adjacent post/pre stages, it still consumes the already-published BF16 residual; it must not write out one BF16 copy while using unrounded values to generate the next set of coefficients. Other intermediates that do not form a public representation do not introduce artificial low-precision rounding. Exact math is maintained by the [mHC Op](../../include/ninfer/ops/mhc.h).
 
-Text norm 使用直接 gamma。FFN 使用 clamped SwiGLU，clamp 位于 SiLU/product 前。
-Router 的 correction bias 只改变选择，最终系数来自未加 bias 的 sigmoid scores；shared 直接
-加入，不使用 Qwen 的独立 shared sigmoid gate。实例的常量和几何由配置与参数绑定取得。
+Text norm uses direct gamma. FFN uses clamped SwiGLU, with the clamp applied before SiLU/product.
+The router correction bias only alters expert selection; final coefficients come from the un-biased sigmoid scores. Shared experts are added directly, without Qwen's independent shared sigmoid gate. Instance constants and geometry are obtained from configuration and parameter bindings.
 
-## KDA 与 ReplaySSM
+## KDA and ReplaySSM
 
-KDA 的 Q/K/V 经因果卷积和 SiLU；forget/output gate 通过各自低秩投影产生。
-它使用逐 key 维的 decay，recurrent State 支持 FP32（默认）或 BF16（`engine.linear_state_dtype`），内部递推维持 FP32，卷积 history 为 BF16。
-长 Prefill 采用完整更新，短 speculative verify 从只读初始 State 产生不透明私有 transition records，接受后从同一初始 State 折叠采用前缀。
+KDA's Q/K/V pass through causal convolution and SiLU; forget/output gates are produced via their respective low-rank projections.
+It uses per-key-dimension decay. Recurrent State supports FP32 (default) or BF16 (`engine.linear_state_dtype`), internal recurrence stays in FP32, and convolution history is BF16.
+Long Prefill performs full updates; short speculative verify produces opaque private transition records from a read-only initial State, and upon acceptance folds the adopted prefix from that same initial State.
 
-Verify readout、fold state 与 Chunked Prefill 均按表示后的输入对照独立数值参考验收，不要求不同实现逐位相同；
-卷积 history 按 BF16 words 精确搬运。公共设计见[Speculative 执行](speculative-decoding.md#replayssm)，接口见
-[KDA](../../include/ninfer/ops/kimi_delta_attention.h)和
-[fold](../../include/ninfer/ops/kda_replay.h)。
+Verify readout, fold state, and Chunked Prefill are all validated against an independent numerical reference on represented inputs rather than requiring bit-exact equivalence across implementations;
+convolution history is moved as exact BF16 words. See [Speculative Execution](speculative-decoding.md#replayssm) for the shared design, and
+[KDA](../../include/ninfer/ops/kimi_delta_attention.h) and
+[fold](../../include/ninfer/ops/kda_replay.h) for interfaces.
 
 ## Kpool Sparse MLA
 
-本实例 Text MLA 为 NoPE。Prepare 同时形成 normalized latent、raw index K/gate 和 query
-所需投影；每四 token 使用 learned per-channel weights 压缩 index key。
-Indexer 以带符号 head coefficients 加权非负点积，选择完整 pools；所有 MLA heads 共用选择。
-未完成 pool 的可见 tail 单独参与 attention，index score 不加入 attention logits。
+Text MLA in this instance is NoPE. Prepare simultaneously forms the normalized latent, raw index K/gate, and query projections; every four tokens, the index key is compressed using learned per-channel weights.
+The Indexer weights non-negative dot products with signed head coefficients to select full pools; all MLA heads share the selection.
+The visible tail of any incomplete pool participates in attention separately, and index scores are not added to attention logits.
 
-MLA 保存逐 token latent，不保存展开的全 head K/V。U_K 将 query 映射到 latent 空间，
-attention 后 U_V 映射回 head 输出，再执行 O projection。Indexer 历史和 latent 共享原 token
-coverage，raw K/gate tail 属于 State。实现合同见
-[Kpool MLA](../../include/ninfer/ops/kpool_mla.h)及其
-[布局](../../include/ninfer/ops/kpool_mla_layout.h)。
+MLA stores per-token latents rather than expanded full-head K/V. U_K maps queries into latent space;
+after attention, U_V maps back to head outputs before O projection. Indexer history and latents share the original token coverage, while raw K/gate tails belong to State. See
+[Kpool MLA](../../include/ninfer/ops/kpool_mla.h) and its
+[layout](../../include/ninfer/ops/kpool_mla_layout.h) for the implementation contract.
 
-Prepare 按逻辑角色绑定 latent、index-K、pool gate、Q_a 与 head coefficients。
-`glm5next` recipe 使用连续 history 前缀；FP4 Local 按源表示组织多个投影组，避免为合并而改变
-编码。完整计算、selection 复用和 history-only 补齐各自只消费所需行，借用原 parent backing。
-U_K/U_V 保留因子形式，转换时拆分源 KV_b；实际连续分组由绑定和 recipe 表达。
+Prepare binds latent, index-K, pool gate, Q_a, and head coefficients by logical role.
+The `glm5next` recipe uses a contiguous history prefix; FP4 Local organizes multiple projection groups according to source representations to avoid changing encodings solely for merging. Full computation, selection reuse, and history-only backfill each consume only their required rows, borrowing the original parent backing.
+U_K/U_V retain their factored form by splitting the source KV_b during conversion; actual contiguous grouping is expressed by bindings and the recipe.
 
-## 表示选择
+## Representation Choices
 
-| 角色 | `glm5next` | `glm5next_fp4_local` |
+| Role | `glm5next` | `glm5next_fp4_local` |
 |---|---|---|
-| Main routed experts、dense MLP | NVIDIA NVFP4 divisor 表示，允许 A4 | 保留源 `nvfp4_mul`、CSF 与校准 multiplier，允许 A4 |
-| KDA 大投影、MLA O、shared GU/down | Q8 A16 | 保留各自源编码；MXFP8 使用 AllowA8 |
-| MTP routed experts | 源 BF16 转 block-FP8，允许 A8 | 保留源 NVFP4 multiplier 表示，A16Only |
-| 其余参数 | 保留 BF16 或源 FP32 | 保留源 BF16、FP32、MXFP8 或带 FP32 scales 的 block-FP8 |
+| Main routed experts, dense MLP | NVIDIA NVFP4 divisor representation, A4 allowed | Preserves source `nvfp4_mul`, CSF, and calibration multipliers, A4 allowed |
+| Large KDA projections, MLA O, shared GU/down | Q8 A16 | Preserves respective source encodings; MXFP8 uses AllowA8 |
+| MTP routed experts | Source BF16 converted to block-FP8, A8 allowed | Preserves source NVFP4 multiplier representation, A16Only |
+| Remaining parameters | Preserves BF16 or source FP32 | Preserves source BF16, FP32, MXFP8, or block-FP8 with FP32 scales |
 
-两种 recipe 使用同一架构和执行入口。源编码及 activation 辅助值由
-[converter](../../tools/convert/glm5next.py)与 [recipe](../../tools/convert/official_recipes.py)绑定；
-CSF、乘除 scale 和分片物化的公共关系见[权重与加载](weights-and-loading.md)。
+Both recipes use the same architecture and execution entry points. Source encodings and activation auxiliary values are bound by
+[converter](../../tools/convert/glm5next.py) and [recipe](../../tools/convert/official_recipes.py);
+see [Weights and Loading](weights-and-loading.md) for the common relationships among CSF, multiplicative/divisive scales, and sharded materialization.
 
-DFlash2 自身的参数保留 companion 的原始浮点表示。Embedding 和 full proposal head 共享当前
-Main 绑定，因而 full 不表示强制 BF16。`--proposal` 另生成完整词表 Q4 A16 head，MTP 与
-DFlash2 均可选择它；这不改变 target head 或 DFlash2 decoder 权重。
+DFlash2's own parameters retain the companion's original floating-point representation. Embedding and the full proposal head share the current Main binding, so full does not imply forced BF16. `--proposal` separately generates a full-vocabulary Q4 A16 head selectable by both MTP and DFlash2; this does not alter the target head or DFlash2 decoder weights.
 
-Latent 使用已有 `kv_dtype=bf16|fp8`，KDA recurrent State 使用 `linear_state_dtype=fp32|bf16`。Indexer 默认 FP8，
-`NINFER_KPOOL_INDEXER_BF16=1` 在启动选择 BF16 并传给各 rank，不另设 Engine KV 选项。
-FP8 cache 共用 E4M3FN/G128/UE8M0 codec；latent 保留原始基底，index keys 使用归一化 H128 基底。
-Raw tail/records 保留 BF16。Prepare 的 FP8 编码消费 FP32 norm/pooling 结果，不先舍入到 BF16。
-具体计算边界由 Op 合同维护，格式压缩比不等于端到端收益。
+Latent uses the existing `kv_dtype=bf16|fp8`, and KDA recurrent State uses `linear_state_dtype=fp32|bf16`. The Indexer defaults to FP8;
+`NINFER_KPOOL_INDEXER_BF16=1` selects BF16 at startup and propagates to all ranks without a separate Engine KV option.
+FP8 caches share the E4M3FN/G128/UE8M0 codec; latents keep the original basis, while index keys use a normalized H128 basis.
+Raw tail/records stay in BF16. Prepare's FP8 encoding consumes FP32 norm/pooling results without rounding to BF16 first.
+Exact computation boundaries are maintained by Op contracts; format compression ratio does not equal end-to-end speedup.
 
-## 并行与放置
+## Parallelism and Placement
 
-| 部分 | 双 Spark 分工 |
+| Component | Dual-Spark Partitioning |
 |---|---|
-| KDA | Heads TP2，conv/recurrent 分片 |
-| MLA / Indexer | 请求 ADP2；owner 处理完整 attention 并保存该请求的 latent/index history |
+| KDA | Heads TP2, conv/recurrent sharded |
+| MLA / Indexer | Request ADP2; owner handles full attention and stores that request's latent/index history |
 | Dense / shared FFN | Intermediate TP2 |
-| Routed experts | TP2/EP1 为 expert TP；TP2/EP2 为完整 expert EP |
-| mHC / residual、embedding、MTP stem | 复制 |
-| Main / draft head | 词表 TP2 |
-| DFlash2 | Attention heads、FFN intermediate 与 feature projection 按 TP2 分片；其余小型参数复制 |
-| Vision | 权重复制，按完整 attention segment 分工 |
+| Routed experts | TP2/EP1 uses expert TP; TP2/EP2 uses full expert EP |
+| mHC / residual, embedding, MTP stem | Replicated |
+| Main / draft head | Vocabulary TP2 |
+| DFlash2 | Attention heads, FFN intermediate, and feature projection sharded by TP2; remaining small parameters replicated |
+| Vision | Weights replicated, partitioned by complete attention segments |
 
-两侧共同持有每个请求的 KDA State，MLA Main/MTP 共用 attention owner。
-State variant 使用公共字段前缀和 owner-only raw tail；checkpoint 必须同时覆盖 KDA shards 与
-owner 上的 histories。ADP 不把单请求历史分成两半，它减少重复副本并让不同请求使用不同池容量。
-DFlash2 使用自己的 GQA 与滑动窗口 context；context KV 按 heads TP 分片并存入定长 State。
-Checkpoint 同时覆盖 Main 和当前启用 backend 的续算状态。
+Both sides jointly hold every request's KDA State, and MLA Main/MTP share the attention owner.
+State variants use a common field prefix and an owner-only raw tail; checkpoints must cover both KDA shards and histories on the owner. ADP does not split a single request's history in half; it avoids duplicate copies and lets different requests use different pool capacities.
+DFlash2 uses its own GQA and sliding-window context; context KV is sharded by heads TP and stored in fixed-size State.
+Checkpoints cover both Main and the currently enabled backend's continuation state.
 
-MLA 边界按 owner-local 行 pack，输出汇集回全局顺序，再进入复制的 mHC 或 MTP residual。
-纯文本多请求 Prefill 同样按 owner 分组构造全局与本地 `RaggedSequenceView`：KDA（`kda_input_proj_conv_update` /
-`kimi_delta_attention`）与 FFN 消费全局打包 token 流，各 rank 的 Kpool MLA（`prepare_update` / `indexer` /
-`sparse_mla`）和 MTP 历史补齐并行执行本地 owner 段，末尾经 `scatter_ragged_last_columns` 与 `ops::gather`
-写回状态并汇集待采样行。零有效行也遵守通信次序。放置与压力转换使用[共享 Context 策略](context-management.md#attention-dp)，
-字段转换和切片由 [ParallelPlan](../../src/models/glm5next/parallel/plan.cpp)及 Session 解释。
+MLA boundaries pack by owner-local rows, and outputs are gathered back into global order before entering the replicated mHC or MTP residual.
+Plain-text multi-request Prefill similarly constructs global and local `RaggedSequenceView` grouped by owner: KDA (`kda_input_proj_conv_update` /
+`kimi_delta_attention`) and FFN consume the globally packed token stream, while each rank's Kpool MLA (`prepare_update` / `indexer` /
+`sparse_mla`) and MTP history backfill execute local owner segments in parallel, ending with `scatter_ragged_last_columns` and `ops::gather` to write back state and gather rows to be sampled. Zero valid rows still follow the communication order. Placement and pressure transitions use the [shared Context policy](context-management.md#attention-dp);
+field transitions and slicing are interpreted by [ParallelPlan](../../src/models/glm5next/parallel/plan.cpp) and Session.
 
 ## MTP
 
-MTP 是普通 residual 的 MLA＋MoE 层，没有 Main mHC/KDA；conditioning 为 Main final RMSNorm 后的
-hidden。Stem 拼接归一化 embedding 与 conditioning，ordinal 0 的 embedding 分量置零。
-其媒体输入使用词表 embedding，Main hidden 已携带视觉内容；Main 自己仍替换媒体 embedding。
+MTP is a plain-residual MLA + MoE layer without Main mHC/KDA; conditioning is the hidden state after Main final RMSNorm. The stem concatenates normalized embedding and conditioning, with the embedding component at ordinal 0 zeroed out.
+Its media inputs use vocabulary embeddings since Main hidden already carries visual content; Main itself still substitutes media embeddings.
 
-配置启用 selection reuse 时，draft 首步产生选择与可见边界，后续步骤复用冻结结果。
-它们仍写自己的 provisional history，不能随着后续位置自动扩张首步 tail 的选择范围。
-最终采用先复用合法首步，再按真实 Main conditioning 补齐 canonical history；递归 hidden
-不能仅因 proposal 被接受就当成真实 Main hidden。
+When selection reuse is configured, the first draft step produces selections and visible boundaries, and subsequent steps reuse the frozen results.
+They still write their own provisional history and must not automatically expand the first step's tail selection range across subsequent positions.
+Final adoption reuses the valid first step first, then backfills canonical history using the true Main conditioning; recursive hidden states cannot be treated as true Main hidden solely because a proposal was accepted.
 
 ## DFlash2
 
-DFlash2 从配置指定 Main 层的特征建立 conditioning，经 feature projection 与 norm 物化各层
-context K/V。草拟输入为 anchor 与 masked block，经过 GQA、动态卷积和 FFN，再用词表候选及
-条件 selector 生成 draft 路径和实际 proposal 分布。Target 的 KDA/MLA 与接受过程保持原语义。
+DFlash2 builds conditioning from features of configured Main layers and materializes each layer's context K/V via feature projection and norm. Draft inputs consist of an anchor and a masked block, passing through GQA, dynamic convolution, and FFN, then using vocabulary candidates and a conditional selector to generate the draft path and actual proposal distribution. Target KDA/MLA and the acceptance process preserve original semantics.
 
-每层的 K/V/Q 使用合并 parent，context-only 路径借用 K/V 前缀。打包 Prefill 下，各 rank 按滑动窗口截断索引
-单次收集并广播特征分片，通过原生 ragged `context_kv_materialize` 一次性物化所有段的局部上下文 KV。
-特征、候选分布及 provisional 计算属于执行帧；正式 context 只采用已提交输入。草拟窗口与验证有效长度分别管理，
-记录和状态采用遵循[Speculative 执行](speculative-decoding.md)。
+Each layer's K/V/Q use a merged parent, and the context-only path borrows the K/V prefix. Under packed Prefill, each rank gathers and broadcasts feature shards once according to sliding-window truncation indices, and materializes local context KV for all segments in one pass via native ragged `context_kv_materialize`.
+Features, candidate distributions, and provisional computations belong to the execution frame; canonical context only adopts committed inputs. Draft window and verification valid lengths are managed separately, and record/state adoption follows [Speculative Execution](speculative-decoding.md).
 
-MTP 与 DFlash2 是互斥的启动选择，只加载所选 backend、head 和执行资源。
-组合入口见 [DFlash2 execution](../../src/models/glm5next/execution/dflash.cpp)与
-[Program](../../src/models/glm5next/program/dflash.cpp)。
+MTP and DFlash2 are mutually exclusive startup selections, loading only the chosen backend, head, and execution resources.
+Composition entry points are in [DFlash2 execution](../../src/models/glm5next/execution/dflash.cpp) and
+[Program](../../src/models/glm5next/program/dflash.cpp).
 
 ## Graph
 
-Decode 主体按全局物理桶 P 和各 rank 共同的本地 Attention 桶 L 组织，owner 分布通过设备行映射
-进入，不枚举 owner 向量。采样参数、实际 draft/accepted 长度是输入数据。Indexer/MLA 按
-`ContextBucket` 在扁平图内更新局部 kernel 参数切片，外层通信保持固定。
-Decision 与最终 commit 依赖独立，Prefill/Replay 使用 eager。
-批次与 padding 合同见[并发执行](concurrent-execution.md)，其他共享原则见
-[Speculative 执行](speculative-decoding.md)与[分布式执行](distributed-execution.md)。
+The Decode main body is organized by global physical bucket P and each rank's common local Attention bucket L; owner distribution enters through device row mappings rather than enumerating owner vectors. Sampling parameters and actual draft/accepted lengths are input data. Indexer/MLA update local kernel parameter slices within the flat graph by `ContextBucket`, keeping outer communication fixed.
+Decision and final commit dependencies are independent; Prefill/Replay use eager execution.
+Batch and padding contracts are in [Concurrent Execution](concurrent-execution.md); other shared principles are in
+[Speculative Execution](speculative-decoding.md) and [Distributed Execution](distributed-execution.md).
 
-## Vision 与 Frontend
+## Vision and Frontend
 
-Vision 使用 patch projection、带 Q/K RMSNorm 与二维 RoPE 的 transformer、2×2 downsample 和
-merger。它没有 Text 的生成期 KV。Converter 按 processor 的 patch/merge 次序保值重排权重，
-直接以连续 view 完成 downsample 输入，不在运行期做整份布局转换。
+Vision uses patch projection, a transformer with Q/K RMSNorm and 2D RoPE, 2x2 downsampling, and a merger. It has no Text generation-time KV. The converter reorders weights preserving values according to the processor's patch/merge order, completing downsample input directly as a contiguous view without performing whole-layout conversion at runtime.
 
-视频按独立 temporal-grid attention segment 分工；完整 features 按原媒体顺序交给 Text。
-CPU processor、输入 token 展开与 GPU 计算共用几何事实，执行窗口受[公共媒体预算](frontend.md#有界媒体准备)约束。
+Video is partitioned across independent temporal-grid attention segments; complete features are handed to Text in original media order.
+The CPU processor, input token expansion, and GPU computation share geometric facts, and execution windows are constrained by the [shared media budget](frontend.md#bounded-media-preparation).
 
-GLM Frontend 负责自身角色标记、thinking 与工具语言，复用公共 tokenizer/Jinja、媒体资源、
-grammar 和输出事务。模型家族差异留在 Frontend，HTTP 层只消费公共事件。
+The GLM Frontend handles its own role tags, thinking, and tool syntax, reusing the common tokenizer/Jinja, media resources, grammar, and output transactions. Model-family differences stay in the Frontend; the HTTP layer only consumes common events.

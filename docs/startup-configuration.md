@@ -1,15 +1,20 @@
 # Startup configuration
 
-`ninfer`, `ninfer-serve`, `ninfer_bench` and `ninfer-perplexity` share TOML 1.0 configuration and
-command-line overrides. Use [deployment examples](../examples/configs/) for a starting configuration;
+`xinfer`, `xinfer-serve`, `xinfer-perplexity`, and `ninfer_bench` share TOML 1.0 configuration and
+command-line overrides (`xinfer-swap` manages `xinfer-serve` backends with its own multi-model TOML
+config; see [xinfer-swap.example.toml](../examples/configs/xinfer-swap.example.toml)). Use
+[deployment examples](../examples/configs/) for a starting configuration;
 [ninfer.example.toml](../ninfer.example.toml) lists every field.
 
 ```bash
-cp examples/configs/rtx5090-qwen3_8-27b-nvfp4.toml ninfer.local.toml
+cp examples/configs/rtx5090-qwen3_8-27b-nvfp4.toml xinfer.local.toml
 # Edit model.path.
-./build/rtx5090-release/apps/ninfer-serve --config ninfer.local.toml
-./build/rtx5090-release/apps/ninfer --config ninfer.local.toml --prompt "Hello" --max-tokens 1024
+./build/rtx5090-release/bin/xinfer-serve --config xinfer.local.toml
+./build/rtx5090-release/bin/xinfer --config xinfer.local.toml --prompt "Hello" --max-tokens 1024
 ```
+
+On Windows, preset builds output executables under `build\rtx5080-win-dev\bin\` (for example
+`.\build\rtx5080-win-dev\bin\xinfer-serve.exe` and `.\build\rtx5080-win-dev\bin\xinfer.exe`).
 
 Configuration is printed at INFO level before loading, with file/command-line/default sources.
 After preparation, the log reports resolved resources and rank information. API keys are redacted.
@@ -37,7 +42,7 @@ the file even though its own default profile is smaller.
 headroom, prefill chunk, GPU timing, log level and distributed deployment. Its default KV is FP8;
 its Engine context limit follows the scoring window unless explicitly set. Generation settings
 do not affect scoring.
-The [inference benchmark](../bench/README.md#engine-微测) uses the shared launch options and its own
+The [inference benchmark](../bench/README.md#engine-microbenchmarks) uses the shared launch options and its own
 measurement controls.
 
 File paths in TOML are relative to the config file. Command-line paths are relative to the working
@@ -151,7 +156,7 @@ are separate from the GPU Vision budget. Processor-specific media limits still a
 | `speculative.backend` | `--spec` | `none/mtp/dflash/dflash2/dspark` / `none` | One backend per Engine |
 | `speculative.draft_tokens` | `--draft-tokens` | 0 when none; MTP 1..5; DFlash/DFlash2 1..15; DSpark 1..7 (default 7) | Startup draft window. Under `adaptive`, this is the maximum, and verification depth can vary by request and step |
 | `speculative.proposal_head` | `--proposal-head` | `full/optimized` / `full` | Draft head; requires a backend and the selected weights |
-| `speculative.length_policy` | `--spec-length-policy` | `default/adaptive/fixed` / `default` | `default` resolves to `fixed` for `ninfer` and `adaptive` for `ninfer-serve` and `ninfer_bench` |
+| `speculative.length_policy` | `--spec-length-policy` | `default/adaptive/fixed` / `default` | `default` resolves to `fixed` for `xinfer` and `adaptive` for `xinfer-serve` and `ninfer_bench` |
 
 With a speculative backend enabled, `adaptive` calibrates execution cost at startup
 (`calibrating speculative execution`) and can shorten or bypass verification. `fixed` skips
@@ -236,7 +241,7 @@ server; workers are internal execution processes.
 Both nodes need matching builds with `NINFER_ENABLE_DISTRIBUTED=ON`, NCCL and libibverbs development
 dependencies, the artifact entry and all its parts. `model.path` is visible to the coordinator;
 each node's `artifact` is its local copy of the same model. Keep each worker's build `lib/` alongside
-`apps/`.
+`bin/`.
 
 Distributed settings are TOML fields; there are no `--tp`/`--ep` command-line aliases.
 
@@ -254,7 +259,7 @@ Distributed settings are TOML fields; there are no `--tp`/`--ep` command-line al
 | `distributed.parallel.pp` | Positive integer / 1 | Pipeline parallel size; current models require 1 |
 | `distributed.nodes[].id` | Required unique ID | Node identity |
 | `distributed.nodes[].ssh` | SSH destination | Required for remote nodes; omitted for the coordinator node |
-| `distributed.nodes[].worker` | Required absolute path | Product `ninfer-worker` on that node |
+| `distributed.nodes[].worker` | Required absolute path | Product `xinfer-worker` on that node |
 | `distributed.nodes[].artifact` | Required absolute path | Artifact entry on that node |
 | `distributed.nodes[].environment` | String-to-string table / empty | Worker environment, including Native RDMA or NCCL network selection |
 | `distributed.ranks[].rank` | Required unique integer | Global rank; contiguous from 0 |

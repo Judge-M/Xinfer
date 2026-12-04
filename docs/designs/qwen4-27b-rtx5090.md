@@ -1,85 +1,77 @@
-# Qwen4-27B：RTX 5090 预研假设与量化方案
+# Qwen4-27B: RTX 5090 Pre-Research Assumptions and Quantization Plan
 
-本文保留基于候选几何制定的架构假设、基准权重方案与预算依据，目标为 RTX 5090 上的
-262144-token 上下文、FP8 KV、Vision 和 MTP。它是独立模型适配的设计输入；
-发布模型的配置与表示须由实际源权重确认，主线产品支持见 [README](../../README.md)。
+This document preserves the architectural assumptions, baseline weight scheme, and capacity budget rationale derived from candidate geometry, targeting 262,144-token context, FP8 KV, Vision, and MTP on RTX 5090. It serves as design input for an independent model adaptation; final published model configurations and representations must be confirmed against actual source weights, and mainline product support is tracked in [README](../../README.md).
 
-共享的 HC/GDN/QSA 数学见 [Qwen4Exp](../maintainer/qwen4_exp-model.md)。同数学沿用同一架构
-入口，Dense FFN 与可选 PLE 由模型定义、绑定和执行表达。Op 的支持范围与调优由代码维护。
+Shared HC/GDN/QSA math is documented in [Qwen4Exp](../maintainer/qwen4_exp-model.md). Equivalent math reuses the same architecture entry point, while Dense FFN and optional PLE are expressed through model definition, bindings, and execution. Op support ranges and tuning are maintained in code.
 
-## 架构假设
+## Architectural Assumptions
 
-| 项目 | 配置 |
+| Item | Configuration |
 |---|---|
-| Decoder | 64 层，hidden 5120，SwiGLU intermediate 14336 |
-| 层分布 | 每四层 GDN/GDN/GDN/QSA，共 48 GDN、16 QSA |
-| Vocabulary | 248320；embedding 与 Main head 不绑定 |
-| HC | 4 streams，residual width 20480，lowrank 640 |
-| HC 数量 | 每层 attention/FFN 各一组，另一个 final mixer |
-| PLE | 不配置 |
-| MTP | 一个独立 HC/QSA/Dense FFN 层 |
-| RoPE | theta 10000000，rotary dimension 64 |
-| MRoPE | interleaved，sections `[11,11,10]` |
+| Decoder | 64 layers, hidden 5120, SwiGLU intermediate 14336 |
+| Layer distribution | GDN/GDN/GDN/QSA every 4 layers: 48 GDN, 16 QSA total |
+| Vocabulary | 248320; untied embedding and Main head |
+| HC | 4 streams, residual width 20480, lowrank 640 |
+| HC count | One group each for attention/FFN per layer, plus one final mixer |
+| PLE | Not configured |
+| MTP | One independent HC/QSA/Dense FFN layer |
+| RoPE | theta 10000000, rotary dimension 64 |
+| MRoPE | interleaved, sections `[11,11,10]` |
 | RMSNorm epsilon | `1e-6` |
-| 主干参数量 | 27,322,657,280 |
+| Backbone parameter count | 27,322,657,280 |
 
 ```text
-embedding / Vision → 四流 residual
-  → attention HC → GDN 或 QSA → HC combine
+embedding / Vision → 4-stream residual
+  → attention HC → GDN or QSA → HC combine
   → FFN HC → Dense SwiGLU → HC combine
   → final HC mixer → Main head
 ```
 
-MTP conditioning 使用 final mixer 前的四流 residual。HC streams 是特征轴；
-MTP `fc_hidden` 对每条 stream 使用同一个 `[5120,5120]` 权重，因此它的计算列数为 4M。
+MTP conditioning consumes the 4-stream residual before the final mixer. HC streams lie along the feature axis; MTP `fc_hidden` applies the same `[5120,5120]` weight to each stream, so its compute column count is `4M`.
 
-| 子层 | 几何 |
+| Sublayer | Geometry |
 |---|---|
-| GDN | Q/K heads 16，V heads 48，head dimension 128 |
-| GDN convolution | 10240 channels，4 taps；权重为 tap 外、channel 连续 |
-| GDN recurrent State | 每层 `[48,128,128]` FP32 |
-| QSA | 24 query heads、4 KV heads、head dimension 256，GQA ratio 6 |
-| Indexer | 4 query heads、1 KV head、dimension 128 |
-| Indexer selection | 每 4 token 一个块，最多选 512 个完整块，另读可见 tail |
-| Vision | 27 层，hidden 1152，16 heads，head dimension 72，intermediate 4304 |
-| Vision 输入与 merger | patch `[3,2,16,16]`，2×2 merge，`4608 → 4608 → 5120` |
+| GDN | Q/K heads 16, V heads 48, head dimension 128 |
+| GDN convolution | 10240 channels, 4 taps; weights are tap-outer, channel-contiguous |
+| GDN recurrent state | `[48,128,128]` FP32 per layer |
+| QSA | 24 query heads, 4 KV heads, head dimension 256, GQA ratio 6 |
+| Indexer | 4 query heads, 1 KV head, dimension 128 |
+| Indexer selection | 1 block per 4 tokens, up to 512 complete blocks selected, plus visible tail |
+| Vision | 27 layers, hidden 1152, 16 heads, head dimension 72, intermediate 4304 |
+| Vision input and merger | patch `[3,2,16,16]`, 2×2 merge, `4608 → 4608 → 5120` |
 
-## 基准权重方案
+## Baseline Weight Scheme
 
-Shape 按 `[输出行, 输入特征]` 表示。FP8 指 `fp8_e4m3fn_row_bf16`；NVFP4 指 `nvfp4`。
-格式、activation permission 与物理布局的分工见[权重与加载](../maintainer/weights-and-loading.md)。
+Shapes are written as `[output rows, input features]`. FP8 refers to `fp8_e4m3fn_row_bf16`; NVFP4 refers to `nvfp4`.
+The division of responsibilities across formats, activation permissions, and physical layouts is documented in [Weights and Loading](../maintainer/weights-and-loading.md).
 
-| Main 模块 | 权重 shape / 参数 | 表示与计算许可 |
+| Main Module | Weight Shape / Parameters | Representation & Compute Permission |
 |---|---|---|
-| Embedding | `[248320,5120]` | FP8 查表 |
+| Embedding | `[248320,5120]` | FP8 lookup |
 | Main head | `[248320,5120]` | FP8 / A16Only |
-| FFN gate/up | 合并 `[28672,5120]` | NVFP4 / AllowA4 |
+| FFN gate/up | Merged `[28672,5120]` | NVFP4 / AllowA4 |
 | FFN down | `[5120,14336]` | NVFP4 / AllowA4 |
-| GDN QKVZ | 合并 `[16384,5120]`，输出 QKV/Z 两段 | NVFP4 / AllowA4 |
+| GDN QKVZ | Merged `[16384,5120]`, outputting QKV/Z segments | NVFP4 / AllowA4 |
 | GDN output | `[5120,6144]` | NVFP4 / AllowA4 |
-| GDN A/B | 合并 `[96,5120]` | BF16 / A16Only，输出 FP32 controls |
+| GDN A/B | Merged `[96,5120]` | BF16 / A16Only, outputting FP32 controls |
 | GDN conv / gated norm | `[10240,4]` / `[128]` | BF16 |
-| GDN A_log / dt_bias | 各 `[48]` | FP32 |
-| QSA 完整输入 | 合并 `[14976,5120]` | FP8 / AllowA8 |
+| GDN A_log / dt_bias | `[48]` each | FP32 |
+| QSA full input | Merged `[14976,5120]` | FP8 / AllowA8 |
 | QSA output | `[5120,6144]` | NVFP4 / AllowA4 |
 | QSA / Indexer norm | `[256]` / `[128]` | BF16 |
 | HC down / up | `[640,20480]` / `[20480,640]` | FP8 / AllowA8 |
-| HC injection | `[4,20480]` | BF16 / A16Only，输出 FP32 系数 |
+| HC injection | `[4,20480]` | BF16 / A16Only, outputting FP32 coefficients |
 | HC norm | `[20480]` | BF16 offset words |
 
-Final HC mixer 使用相同 down/up/norm 表示，不包含 injection。小型控制参数保留较高精度：
-Main HC injection 共 20 MiB，GDN A/B 共 45 MiB，降为 FP8 的容量收益分别只有约 10 MiB、
-22.5 MiB，而它们控制整条 residual 或递推 State。Main head 保留 A16 activation 许可，
-HC 与 Indexer 的 FP8 投影允许 A8；实际执行路径归 Op。
+The final HC mixer uses the same down/up/norm representation without injection. Small control parameters retain higher precision: Main HC injection totals 20 MiB and GDN A/B totals 45 MiB, so downgrading them to FP8 would only save ~10 MiB and 22.5 MiB respectively while governing the entire residual or recurrent state. The Main head retains A16 activation permission, while HC and Indexer FP8 projections allow A8; actual execution path selection belongs to the op.
 
-NVFP4 使用具有对应 activation 校准数据的源编码。编码、合并与加载保留源 scale 语义，
-weight scale 与每个 Use 的 activation scale 分别绑定。
+NVFP4 uses source encodings accompanied by corresponding activation calibration data. Encoding, merging, and loading preserve source scale semantics, with weight scales and per-`Use` activation scales bound separately.
 
-## 合并与视图
+## Merging and Views
 
-QSA 的完整 FP8 parent 按下列行序保存，Main 与 MTP 使用相同布局：
+QSA's full FP8 parent is stored in the following row order, shared identically between Main and MTP:
 
-| 角色 | 行区间，半开 |
+| Role | Row Interval (half-open) |
 |---|---|
 | K | `[0,1024)` |
 | V | `[1024,2048)` |
@@ -88,80 +80,72 @@ QSA 的完整 FP8 parent 按下列行序保存，Main 与 MTP 使用相同布局
 | output gate | `[8320,14464)` |
 | index-Q | `[14464,14976)` |
 
-完整计算通过一次六段 LinearSplit 产生连续输出；MTP history-only 使用前缀 `[2176,5120]`
-一次产生 K/V/index-K。两种 view 共享不可变 backing，scale plane 位置由完整 parent 决定。
-转换时解交错 Q/gate 并重排 Indexer 行，codes 与各自 row scales 一起移动。
+Full computation executes a single 6-way `LinearSplit` producing contiguous outputs; MTP history-only uses prefix `[2176,5120]` (rows `[0, 2176)`) to produce K/V/index-K in one pass. Both views share an immutable backing, with scale plane offsets determined by the full parent. Conversion de-interleaves Q/gate and reorders Indexer rows, moving codes together with their respective row scales.
 
-FFN GU 行序为 `[gate;up]`；GDN QKVZ 行序与卷积 channel 顺序一致，Z 不经过卷积。
-MTP stem 的 `fc_embedding` 与 `fc_hidden` 是两次不同输入的 `[5120,5120]` 投影。
+FFN GU row order is `[gate;up]`; GDN QKVZ row order matches the convolution channel order, and Z bypasses convolution.
+MTP stem's `fc_embedding` and `fc_hidden` are two `[5120,5120]` projections on separate inputs.
 
-## MTP 与 Vision
+## MTP and Vision
 
-MTP 共享 Main embedding 与 full head；QSA、FFN、HC 使用与 Main 同构部分相同的表示和许可。
-Stem 的 `fc_embedding`、`fc_hidden` 使用 FP8/AllowA8，norm 使用 BF16。
+MTP shares the Main embedding and full head; QSA, FFN, and HC use the same representations and permissions as their isomorphic Main counterparts.
+The stem's `fc_embedding` and `fc_hidden` use FP8/AllowA8, and norms use BF16.
 
-额外的 optimized draft head 为完整词表 `[248320,5120]`、`q4_g64_fp16`、A16Only，
-由高精度源 head 通过 `grouped_absmax` 生成。其 payload 为 675,430,400 bytes，即 0.629044 GiB。
-`--proposal-head full` 共享 Main FP8 head；`optimized` 使用该 Q4 对象。
+The optional optimized draft head covers the full vocabulary `[248320,5120]` in `q4_g64_fp16`, `A16Only`, generated from the high-precision source head via `grouped_absmax`. Its payload is 675,430,400 bytes, or 0.629044 GiB.
+`--proposal-head full` shares the Main FP8 head; `optimized` uses this Q4 object.
 
-若调整 MTP FFN 与 QSA O 为 FP8/AllowA8，按此几何增加约 105 MiB payload；
-这一候选的取舍由实际接受长度与 step 耗时共同决定。
+Switching MTP FFN and QSA O to FP8/AllowA8 adds approximately 105 MiB of payload for this geometry; whether to take this trade-off depends jointly on measured acceptance length and step latency.
 
-Vision 复用公共 Qwen 实现，权重分配为：
+Vision reuses the common Qwen implementation, with weights allocated as:
 
-| 参数 | 表示 |
+| Parameter | Representation |
 |---|---|
 | Patch embedding | Q6 |
 | Attention Q/K/V / output | Q4 / Q5 |
 | MLP fc1 / fc2 | Q4 / Q5 |
 | Merger fc1/fc2 | Q8 |
-| Position embedding、norm、bias | BF16 |
+| Position embedding, norm, bias | BF16 |
 
-Vision 的量化投影均为 A16Only。矩阵和卷积布局在转换与加载时准备，执行期直接消费。
+All quantized Vision projections use `A16Only`. Matrix and convolution layouts are prepared at conversion and load time and consumed directly during execution.
 
-## 容量依据
+## Capacity Rationale
 
-以下为候选几何和基准配方的 payload 计算。GiB 使用 `2^30 bytes`；
-文件元数据、对象对齐、执行资源与 Context 池布局另行计费。
+The following shows payload calculations for the candidate geometry and baseline recipe. GiB denotes `2^30 bytes`; file metadata, object alignment, execution resources, and Context pool layout are accounted for separately.
 
-| Main 权重模块 | Bytes | GiB |
+| Main Weight Module | Bytes | GiB |
 |---|---:|---:|
 | FFN | 7,927,235,072 | 7.382813 |
-| GDN 大投影 | 3,114,271,104 | 2.900391 |
-| QSA 主投影，不含 Indexer | 1,457,979,456 | 1.357849 |
-| HC，含 injection 与 norm | 3,413,361,920 | 3.178941 |
+| GDN large projections | 3,114,271,104 | 2.900391 |
+| QSA main projections, excl. Indexer | 1,457,979,456 | 1.357849 |
+| HC, incl. injection and norm | 3,413,361,920 | 3.178941 |
 | Embedding + Main head | 2,543,790,080 | 2.369089 |
 | Indexer projection | 52,449,280 | 0.048847 |
-| 其余小参数 | 51,173,376 | 0.047659 |
-| **Main 合计** | **18,560,260,288** | **17.285589** |
+| Other small parameters | 51,173,376 | 0.047659 |
+| **Main Total** | **18,560,260,288** | **17.285589** |
 
-Main 加 Q4 head 为 17.914633 GiB。原定全部启用权重目标为 18.976244 GiB，
-为 Vision、MTP 其余独有权重及其他增量留下 1.061611 GiB；共享参数只计一次。
+Main plus the Q4 head totals 17.914633 GiB. Against the originally planned 18.976244 GiB target for all enabled weights, this leaves 1.061611 GiB for Vision, remaining unique MTP weights, and other deltas; shared parameters are counted once.
 
-Main 与 MTP 的 FP8 KV 使用当前 E4M3FN/G128/UE8M0 表示；compressed index keys 与 raw tail
-使用 BF16。完整缓存格式由 [KV codec](../../include/ninfer/kv_cache_format.h)维护。
-每个 256 维 FP8 向量有 256 bytes codes 与 2 bytes scales，因此 Main 的每 token 历史为：
+Main and MTP FP8 KV use the current E4M3FN/G128/UE8M0 representation; compressed index keys and raw tails use BF16. The complete cache format is maintained in [KV codec](../../include/ninfer/kv_cache_format.h).
+Each 256-dim FP8 vector has 256 bytes of codes and 2 bytes of scales, yielding Main per-token history of:
 
 ```text
 K/V:   16 layers × 4 heads × 2 × (256 + 256/128) = 33024 bytes
 Index: 16 layers × 128 × 2 / 4                    =  1024 bytes
 ```
 
-| 262144-token 历史 | GiB |
+| 262,144-Token History | GiB |
 |---|---:|
 | Main K/V | 8.062500 |
 | Main compressed index keys | 0.250000 |
-| Main 历史合计 | 8.312500 |
-| Main 权重 + Main 历史 | 25.598089 |
-| 单个 MTP QSA 层的 K/V + index keys | 0.519531 |
+| Main History Total | 8.312500 |
+| Main Weights + Main History | 25.598089 |
+| Single MTP QSA layer K/V + index keys | 0.519531 |
 
-每份完整 GDN recurrent State 为 144 MiB，卷积历史为 2.8125 MiB，其他 State 字段另计。
-KV 与 State 在统一 Context backing 内按需分配；并发、checkpoint、spec records、workspace、
-Graph 与 Vision 窗口的峰值由模型规划组合，不从上述单份历史 payload 推导启动容量。
+Each full GDN recurrent state is 144 MiB and convolution history is 2.8125 MiB, with other state fields accounted for separately.
+KV and State are allocated on demand within a unified Context backing; peak concurrency, checkpoints, spec records, workspace, Graph, and Vision windows are jointly planned by the model, rather than deriving startup capacity from this single-sequence history payload alone.
 
-## 分析来源
+## Analysis Sources
 
 - [Intel XPU PR #22](https://github.com/analytics-zoo/vllm-xpu-kernels/pull/22)
-- [Intel kernel shapes 与 HC/GDN/QSA 几何](https://github.com/analytics-zoo/vllm-xpu-kernels/blob/downstream/v0.31.0/custom-kernels-inventory.md)
-- [Transformers GR/QSA 数学](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen4_exp/modular_qwen4_exp.py)
-- [权重转换](../weight-conversion.md)与 [Qwen4Exp](../maintainer/qwen4_exp-model.md)
+- [Intel kernel shapes and HC/GDN/QSA geometry](https://github.com/analytics-zoo/vllm-xpu-kernels/blob/downstream/v0.31.0/custom-kernels-inventory.md)
+- [Transformers GR/QSA math](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen4_exp/modular_qwen4_exp.py)
+- [Weight Conversion](../weight-conversion.md) and [Qwen4Exp](../maintainer/qwen4_exp-model.md)

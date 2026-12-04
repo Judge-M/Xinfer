@@ -1,145 +1,112 @@
-# Engine 架构
+# Engine Architecture
 
-NInfer 由公共 Engine 组织模型执行。CLI、Serve、推理基准和 PPL 使用同一入口；
-原生模型保留自己的层序、状态数学和 Op 组合。Checkpoint 名称与量化 recipe 不创建另一套执行架构。
-本文说明跨模块关系；具体类型与行为以所属代码的合同为准。
+Xinfer organizes model execution through a common Engine. CLI (`xinfer`), Serve (`xinfer-serve`), inference benchmarks, and PPL (`xinfer-perplexity`) share the same entry point; native models retain their own layer order, state math, and Op compositions. Checkpoint names and quantization recipes do not create a separate execution architecture.
+This document describes cross-module relationships; exact types and behaviors are governed by the contracts in their owning code.
 
-## 所有权
+## Ownership
 
 ```mermaid
 flowchart TD
-    A[产品：协议与输入获取] --> F[Frontend：输入准备与输出解释]
-    F --> E[Engine：请求与调度]
-    E --> R[ResourceManager：来源与保留策略]
-    E --> S[模型 Session：前沿与事务]
+    A["Product: protocol & input acquisition"] --> F["Frontend: input prep & output interpretation"]
+    F --> E["Engine: requests & scheduling"]
+    E --> R["ResourceManager: sources & retention policy"]
+    E --> S["Model Session: frontiers & transactions"]
     R --> S
-    S --> D[ContextDirectory：身份、引用与预留]
-    S --> X[Executor：提交与完成]
-    X --> P[RankProgram：资源与设备执行]
-    P --> O[模型计算与 Ops]
+    S --> D["ContextDirectory: identity, refs & reservations"]
+    S --> X["Executor: submission & completion"]
+    X --> P["RankProgram: resources & device execution"]
+    P --> O["Model compute & Ops"]
 ```
 
-| 所有者 | 决定与持有的内容 |
+| Owner | Decisions and Held State |
 |---|---|
-| 产品层 | 协议、输入获取、连接、启动配置呈现和结果编码 |
-| Frontend | Tokenizer、模板、媒体准备、输入身份；每请求的输出解析与 grammar 状态 |
-| Engine / Scheduler | 请求生命周期、输出预算、执行成员、公平性、取消与暂停恢复机会 |
-| ResourceManager | 恢复来源、前缀索引、缓存保留价值与回收权限 |
-| 模型 Session | Token 账本、Main/backend 前沿、工作需求、checkpoint 与生成事务 |
-| ContextDirectory | 逻辑 State/history/page 身份、内容覆盖、引用、分配预留和迁移事务 |
-| Executor | Frame 额度、ticket、命令顺序、决策交接和参与 rank 的完成条件 |
-| RankProgram | Context backing、frame、workspace、Graph、原生计算与物理存储动作 |
-| ModelDefinition / ModelShard | 全局配置与绑定描述 / 本 rank 不可变权重及其 backing |
-| Ops / Core | 数学与局部状态变换 / 通用存储、设备执行和传输机制 |
+| Product Layer | Protocol, input acquisition, connections, startup config presentation, and result encoding |
+| Frontend | Tokenizer, templates, media preparation, input identity; per-request output parsing and grammar state |
+| Engine / Scheduler | Request lifecycle, output budget, execution membership, fairness, cancellation, and suspend/resume opportunities |
+| ResourceManager | Recovery sources, prefix index, cache retention value, and eviction authority |
+| Model Session | Token ledger, Main/backend frontiers, work requirements, checkpoints, and generation transactions |
+| ContextDirectory | Logical State/history/page identity, content coverage, references, allocation reservations, and migration transactions |
+| Executor | Frame credits, tickets, command ordering, decision handoffs, and completion conditions across participating ranks |
+| RankProgram | Context backing, frames, workspace, Graphs, native computation, and physical storage actions |
+| ModelDefinition / ModelShard | Global config and binding descriptions / immutable weights for this rank and their backing |
+| Ops / Core | Math and local state transforms / generic storage, device execution, and transport mechanisms |
 
-配置解析只解释自身结构。模型准备入口解释并行策略；加载器解释存储表示；Op 决定实际几何与
-计算表示是否支持。调用方通过合同组织输入和传播原因，不维护另一份下层支持表。
+Config parsing interprets only its own structure. Model preparation entry points interpret parallel strategies; loaders interpret storage representations; Ops determine whether concrete geometries and compute representations are supported. Callers organize inputs and propagate error causes through contracts without maintaining a duplicate lower-level support matrix.
 
-Session、Work 和 RankProgram 保持原生模型类型。Executor 的抽象位于一次执行及其生命周期边界，
-逐层计算仍由模型直接调用 Op。单 rank 使用进程内 LocalExecutor，多 rank 使用
-[分布式执行](distributed-execution.md)，共享提交与完成语义。
+`Session`, `Work`, and `RankProgram` preserve native model types. Executor abstraction sits at the boundary of a single execution and its lifecycle; per-layer computation is still invoked directly by the model calling Ops. Single-rank runs use an in-process `LocalExecutor`, while multi-rank runs use [Distributed Execution](distributed-execution.md), sharing commit and completion semantics.
 
-## 启动与资源准备
+## Startup and Resource Preparation
 
-启动从 artifact 建立无设备权重的 ModelDefinition，再由模型计划确定本地权重、状态布局和执行资源。
-转换、绑定与分片物化的分工见[权重与加载](weights-and-loading.md)。
+Startup builds a device-weightless `ModelDefinition` from the artifact, and the model plan then determines local weights, state layout, and execution resources.
+The division of labor across conversion, binding, and shard materialization is covered in [Weights and Loading](weights-and-loading.md).
 
-模型提供记录布局、必要工作集和执行资源需求；公共启动层据此选择容量。必要工作集覆盖单请求
-最大上下文、基本并发和所选 backend 的执行峰值，不承诺所有并发同时达到最大长度。
-State 与 KV 使用[统一 Context 容量](context-management.md)，固定权重、workspace、records、
-Vision 窗口和通信资源分别由其 owner 计费。互斥 scratch 取峰值，跨阶段存活的数据按真实重叠计费。
+The model supplies record layouts, required working sets, and execution resource demands; the common startup layer selects capacities accordingly. The required working set covers single-request maximum context, baseline concurrency, and the execution peak of the selected backend without promising that all concurrent requests can reach maximum length simultaneously.
+State and KV use [Unified Context Capacity](context-management.md), while static weights, workspace, records, Vision windows, and communication resources are accounted for separately by their respective owners. Mutually exclusive scratch is sized by peak, whereas data surviving across stages is accounted for by true overlap.
 
-启动预算区分三件事：
+Startup budgeting distinguishes three items:
 
-- 规划 headroom 为未精确计入的启动增长留余量，可以在正式准备中消耗。
-- 必须保留的 Host 容量保障媒体等已声明的运行需求，初始化后仍需满足。
-- 最终预算检查针对整个实例的实际占用；不能再次要求规划 headroom 完整空闲。
+- Planning headroom reserves slack for startup growth not precisely accounted for and may be consumed during formal preparation.
+- Required reserved Host capacity protects declared runtime demands such as media and must remain satisfied after initialization.
+- The final budget check covers actual total instance occupancy; it must not require planning headroom to remain completely free afterward.
 
-容量求解接收已经扣除保留量的净额度。准备分配使用允许消耗 headroom 的额度，避免重复扣费。
-独显分别核算 Device 与 Host；共享物理内存目标把 Host backing、控制元数据和媒体额度计入同一
-物理预算。容量可以按 rank 不同，不以两机内存之和证明某个 rank 的工作集可行。
+Capacity solving receives the net budget after subtracting reserved allocations. Preparation allocations draw from a budget permitted to consume headroom, avoiding double deductions.
+Discrete-GPU targets account for Device and Host separately; shared-physical-memory targets count Host backing, control metadata, and media quotas against the same physical budget. Capacities may differ across ranks—never use the sum of memory across two machines to prove a single rank's working set is feasible.
 
-权重和必要通信资源准备后，以小型合法 Context 绑定准备实际 Graph 集合。先预热、捕获并释放，
-再测重建捕获的增长；释放后重新取快照，用重建估计规划正式容量。仍被驱动保留的内存已经在
-快照中，不重复扣费。正式资源与控制侧目录建立后再核验总预算，自动容量允许有界纠偏，
-显式容量保持原要求。模型、Op 和实际分配错误保留自身原因。
+After weights and required communication resources are ready, the actual Graph set is prepared with a small legal Context binding: warm up, capture, and release first, then measure rebuild-capture growth; after release, take a fresh snapshot and use the rebuild estimate to plan formal capacity. Memory still retained by the driver is already in the snapshot and must not be deducted twice. After formal resources and the coordinator directory are created, the total budget is re-verified; automatic capacity allows bounded correction, whereas explicit capacity preserves the requested requirement. Model, Op, and actual allocation errors retain their original causes.
 
-自适应 speculative 启动在 Graph 规划中用全宽基线门控窄 target 图，以保留 Context 容量。
-正式 Program 与 Context 准备后、接纳请求前，`StartupPhase::SpeculativeCalibration` 在临时
-COW Context 分支校准执行成本。门控和测量口径见[Speculative 执行](speculative-decoding.md#物理成本模型启动校准与窄图门控)。
+Adaptive speculative startup gates narrow target Graphs against a full-width baseline during Graph planning to preserve Context capacity.
+After formal Program and Context preparation and before admitting requests, `StartupPhase::SpeculativeCalibration` calibrates execution cost on a temporary COW Context branch. Gating and measurement rules are covered in [Speculative Execution](speculative-decoding.md#physical-cost-model-startup-calibration-and-narrow-graph-gating).
 
-实现入口：[启动预算](../../src/runtime/engine/startup_memory.h)、
-[容量求解](../../src/runtime/engine/context_capacity.h)、
-[Graph 准备](../../src/models/common/graph_preparation.h)。
+Implementation entry points: [Startup Memory](../../src/runtime/engine/startup_memory.h), [Context Capacity](../../src/runtime/engine/context_capacity.h), and [Graph Preparation](../../src/models/common/graph_preparation.h).
 
-## 请求与执行
+## Requests and Execution
 
-Frontend 产生拥有自身输入和媒体寿命的 PreparedPrompt；请求独占 OutputSession。
-Engine 的控制 worker 是调度状态、缓存策略与 Session 的修改者。Ingress、输出消费者和网络线程
-通过队列、取消标志和完成事件交接，不直接操作模型存储。
+Frontend produces a `PreparedPrompt` that owns its inputs and media lifetimes; each request exclusively owns an `OutputSession`.
+The Engine's control worker is the sole mutator of scheduling state, cache policies, and Sessions. Ingress, output consumers, and network threads hand off through queues, cancellation flags, and completion events without directly manipulating model storage.
 
-请求可以等待、绑定、执行、暂停、恢复和结束。一次执行冻结 sequence、residency 与 batch 行映射；
-lane 的复用不改变旧 ticket 的成员身份。暂停保存请求的输出会话、账本、预算和恢复目标，
-恢复可以绑定新的 lane。Replay 重建数学状态，不重复发布旧输出、采样或计入生成预算。
+Requests may wait, bind, execute, suspend, resume, and complete. A single execution freezes sequence, residency, and batch row mappings; lane reuse never changes the membership of older tickets. Suspension saves the request's output session, ledger, budget, and recovery target; resumption may bind a new lane. Replay reconstructs mathematical state without republishing old outputs, re-sampling, or charging generation budgets.
 
-调度先消费完成和终态事件，为必要恢复及已驻留请求取得执行许可，再以余量接纳新请求。
-Control、紧凑 Decode、多请求打包 Prefill 和独占 Replay 共享这套生命周期。
-多请求 Prefill 按模型声明的 `PrefillBudgetPolicy` 与 placement 公平水位线（water-filling）分配本步 token 预算：
-主请求持有硬 Context 预留，其余文本 Prefill 请求仅在存在即时可用容量时搭车入批，不触发缓存驱逐、迁移或抢占；
-主请求未填满预算且有新请求正在无传输绑定时，允许有界短窗口等待以合并打包。
-Vision Prefill 与 Replay 仍独占单请求执行步；单请求内部的媒体和数学分段由模型推进，不自动形成新的调度轮次。
-缓存与抢占规则见[Context 管理](context-management.md)，打包批次合同见[并发执行](concurrent-execution.md#packed-prefill)。
+Scheduling consumes completion and terminal events first, secures execution permits for required recoveries and already-resident requests, and then admits new requests with remaining capacity.
+Control, compact Decode, multi-request packed Prefill, and exclusive Replay share this lifecycle.
+Multi-request Prefill allocates the current step's token budget via placement fair water-filling according to the model-declared `PrefillBudgetPolicy`: the primary request holds a hard Context reservation, while additional text Prefill requests piggyback into the batch only when immediately available capacity exists, without triggering cache eviction, migration, or preemption; when the primary request has not filled the budget and a new request is binding without transfers, a short bounded wait window is permitted to merge batches.
+Vision Prefill and Replay retain exclusive single-request execution steps; media and mathematical segmentation within a single request are advanced by the model without automatically forming new scheduling turns.
+For cache and preemption rules, see [Context Management](context-management.md); for packed-batch contracts, see [Concurrent Execution](concurrent-execution.md#packed-prefill).
 
-Session 组合 Context 预留与 Executor 额度后，才进入不可撤销的目录准备。许可包含后续决定、
-提交或丢弃所需的资源；不能计算完再竞争用于提交的空间。尚未提交的独立预留可以撤销；
-已经接受的 COW、映射和传输必须履行到完成边界。
+A Session combines Context reservations with Executor credits before entering irrevocable directory preparation. Permits include the resources needed for subsequent decisions, commits, or discards—never compute first and compete for commit space afterward. Uncommitted standalone reservations may be rolled back, whereas already-accepted COWs, mappings, and transfers must run through to their completion boundary.
 
-## 提交、发布与退役
+## Commit, Publication, and Retirement
 
-| 执行事实 | 含义 |
+| Execution Fact | Meaning |
 |---|---|
-| Submitted | 执行方接管拥有型 Work 和 frame |
-| ResultReady | 候选结果可供控制侧解释；提交数据和 frame 仍在使用 |
-| CommitReceipt | 最终提交已被有序接受，Session 可以采用逻辑结果 |
-| DeviceRetired | 最后消费者结束，可以结算租约和复用存储 |
+| `Submitted` | Executor takes ownership of the owned `Work` and frame |
+| `ResultReady` | Candidate results are readable by the control side; commit data and frame are still in use |
+| `CommitReceipt` | Final commit has been accepted in order; Session may adopt logical results |
+| `DeviceRetired` | Last consumer has finished; leases may be settled and storage reused |
 
-生成先产生 provisional 结果。Frontend preview 确定符合 EOS、停止、预算和取消要求的实际前缀；
-模型接受提交后，Session 更新账本与前沿，OutputSession 才正式接受并发布输出。
-多请求打包 Prefill 允许在同一冻结成员事务中混合“完成 prompt 后缀并采样首 token 的行”与“仅推进中间块的续算行”，
-二者共用单次提交与退役边界。提交失败不能留下已经对外发布却没有模型状态支持的 token。
+Generation first produces provisional results. Frontend preview determines the actual prefix satisfying EOS, stop, budget, and cancellation rules; once the model accepts the commit, Session updates the ledger and frontier, and only then does `OutputSession` formally accept and publish the output.
+Multi-request packed Prefill allows mixing "rows completing their prompt suffix and sampling a first token" with "continuation rows advancing only intermediate chunks" within the same frozen-membership transaction, sharing a single commit and retirement boundary. A commit failure must never leave externally published tokens unsupported by model state.
 
-接受长度驱动 State fold、history 覆盖、conditioning 和计数更新。未采用后缀可能仍留有物理字节，
-但不成为可恢复内容。可观察结果返回、逻辑采用与最终异步退役各有边界；
-[观测与测量](observability.md)沿用这些事实。
+Accepted length drives State folds, history coverage, conditioning, and count updates. Unadopted suffixes may still leave physical bytes behind, but do not become recoverable content. Observable result return, logical adoption, and final asynchronous retirement each have distinct boundaries; [Observability and Measurement](observability.md) follows these facts.
 
-Context 事务则在复制、映射和必要参与者退役后发布副本或绑定。取消撤销结果采用意图，
-不提前结束 DMA、Graph、Host producer 或来源借用。不可恢复的设备、通信或账本错误使实例失败；
-清理保留首个原因，停止提交并结束在途消费者，再释放资源。
+Context transactions publish copies or bindings after copies, mappings, and required participant retirements finish. Cancellation revokes the intent to adopt results without prematurely ending DMA, Graphs, Host producers, or source borrows. Unrecoverable device, communication, or ledger errors fail the instance; cleanup preserves the first cause, halts commits, drains in-flight consumers, and only then frees resources.
 
-## 设备执行与 Graph
+## Device Execution and Graphs
 
-设备视图从 owning DeviceContext 向下传递；Tensor、Weight 和 Arena 表达实际位置与借用。
-Host scope 结束不意味着设备完成。跨 stream 的存储复用由 owner 建立依赖。
-CPU 任务池处理独立任务，CPU collective 团队服务算术；模型调度拥有它们与 CUDA 的交接。
+Device views pass downward from the owning `DeviceContext`; `Tensor`, `Weight`, and `Arena` express actual locations and borrows.
+Host scope exit does not imply device completion. Storage reuse across streams establishes explicit dependencies via its owner.
+The CPU task pool handles independent tasks, while the CPU collective team serves arithmetic; model scheduling owns handoffs between them and CUDA.
 
-Eager 与 Graph 使用同源数学组合。图绑定稳定 backing、frame 和执行表，实际请求通过 offsets、
-positions、有效长度和行映射进入。图变体只表达必要的物理几何与计算主体；采样配置、实际采用长度
-和请求身份作为数据输入。Attention/Indexer 随 `ops::ContextBucket` 变化，由
-`ContextBucketSite` 在扁平 `DecodeGraphSuite` 图内更新 `DecodeGraphKernelSlice` 的 kernel 参数，
-保持外层拓扑和 collective 次序。双槽 Host producer/hook 交接使用 `SlotPatchSite` 更新 child graph。
+Eager and Graph execution share the same mathematical composition. Graphs bind stable backing, frames, and execution tables, while concrete requests enter via offsets, positions, valid lengths, and row mappings. Graph variants express only required physical geometries and compute bodies; sampling configs, actual adopted lengths, and request identities enter as data inputs. As Attention/Indexer vary with `ops::ContextBucket`, `ContextBucketSite` updates `DecodeGraphKernelSlice` kernel parameters inside the flat `DecodeGraphSuite` graph while preserving outer topology and collective order. Dual-slot Host producer/hook handoffs use `SlotPatchSite` to update child graphs.
 
-需要 Host grammar、CPU expert 或最终接受结果的边界显式交接。可捕获的连续设备段保持完整，
-PLE 的数据来源本身不决定 Main 切图。图、事件和注册视图先于其借用的 backing 销毁。
-批次容量、物理桶、空行与存储 stride 见[并发执行合同](concurrent-execution.md)。
-各模型的组合差异见模型文档和[Speculative 执行](speculative-decoding.md)。
+Boundaries requiring Host grammar, CPU experts, or final acceptance results perform explicit handoffs. Capturable contiguous device segments remain intact, and PLE data origin itself does not dictate Main graph splitting. Graphs, events, and registered views are destroyed before the backing they borrow.
+For batch capacity, physical buckets, empty rows, and storage strides, see [Concurrent Execution Contracts](concurrent-execution.md).
+For model-specific composition differences, see the model documents and [Speculative Execution](speculative-decoding.md).
 
-## 维护入口
+## Maintainer Entry Points
 
-- [Runtime](../../src/runtime/engine/)负责生命周期、启动、调度和发布。
-- [Executor](../../src/runtime/executor/)负责执行与完成合同。
-- [Models](../../src/models/)各自维护配置、绑定、Session、Program 和层计算。
-- [Frontend](frontend.md)、[Context](context-management.md)、[分布式](distributed-execution.md)
-  与[观测](observability.md)分别维护跨模块设计。
+- [Runtime](../../src/runtime/engine/) maintains lifecycle, startup, scheduling, and publication.
+- [Executor](../../src/runtime/executor/) maintains execution and completion contracts.
+- [Models](../../src/models/) each maintain configuration, bindings, Session, Program, and layer compute.
+- [Frontend](frontend.md), [Context](context-management.md), [Distributed](distributed-execution.md), and [Observability](observability.md) maintain cross-module designs.
 
-CausalScoring 使用同一模型与执行基础，但有独立 purpose 和串行评分生命周期，
-使用临时上下文，不进入生成调度或前缀保留策略。
+`CausalScoring` uses the same model and execution foundation, but runs with a separate purpose and serial scoring lifecycle, using temporary contexts without entering generation scheduling or prefix-retention policies.

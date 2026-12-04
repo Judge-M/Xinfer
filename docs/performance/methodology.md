@@ -18,7 +18,7 @@ context/concurrency settings, and any sampling exceptions.
 
 | Setting | Value |
 |---|---|
-| Route | Persistent `ninfer-serve`, loopback OpenAI Chat Completions, `stream=false` |
+| Route | Persistent `xinfer-serve`, loopback OpenAI Chat Completions, `stream=false` |
 | CUDA Graph | Enabled |
 | Prefix reuse | Disabled |
 | Stochastic sampling | Temperature 0.6, top-p 0.95, top-k 20, min-p 0, presence penalty 1.0, frequency penalty 0 |

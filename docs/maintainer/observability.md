@@ -1,103 +1,79 @@
-# 观测与日志
+# Observability and Logging
 
-观测描述实际发生的工作、资源和时间。生产者拥有事实，公共类型承担交接，产品层决定展示。
-Pretty 日志、JSONL、metrics、monitor API 与 Engine bench 消费共同的 typed observations。
+Observability describes the work, resources, and timing that actually occurred. Producers own the facts, common types carry handoffs, and the product layer decides presentation.
+Pretty logs, JSONL, metrics, monitor APIs, and Engine benchmarks consume shared typed observations.
 
-## 所有权
+## Ownership
 
-Engine 记录请求生命周期、调度工作和协调侧执行边界；模型/Executor 记录真实工作与参与 rank
-完成；RankProgram 记录设备阶段与资源；存储 owner 报告分配和传输。消费者直接使用共同观测，
-不再根据模型名称或阶段耗时推算另一份事实。
+Engine records request lifecycles, scheduling work, and coordinator-side execution boundaries; models/Executor record true work and participating rank completion; `RankProgram` records device phases and resources; storage owners report allocations and transfers. Consumers use these shared observations directly rather than inferring a second set of facts from model names or phase durations.
 
-类型入口：[执行观测](../../include/ninfer/observability/execution.h)、
-[资源观测](../../include/ninfer/observability/resources.h)、
-[快照](../../include/ninfer/observability/snapshot.h)。字段与序列化随这些代码维护。
+Type entry points: [Execution Observability](../../include/ninfer/observability/execution.h), [Resource Observability](../../include/ninfer/observability/resources.h), and [Snapshot](../../include/ninfer/observability/snapshot.h). Fields and serialization are maintained alongside these headers.
 
-## 时间的边界
+## Timing Boundaries
 
-| 指标 | 解释 |
+| Metric | Explanation |
 |---|---|
-| 服务端 TTFT | 请求准备开始至第一个已提交生成 token，包含准备、排队与绑定 |
-| First output | 首个非空文本或工具参数增量的发布边界，与首 token 分开记录 |
-| 执行 Result | 从提交到结果可供控制侧读取 |
-| Resolution | 结果可用之后的解释、决定及提交交接区间 |
-| Retirement | 后续设备提交与最终资源退役区间 |
-| GPU stream 时间 | 对应设备事件区间，可以与 Host 或另一 stream 重叠 |
-| Host 工作时间 | 协调线程各互斥调用阶段的墙钟，包含 executor flush，另计 scheduler yield/relock |
+| Server-side TTFT | From request preparation start to the first committed generated token, including preparation, queuing, and binding |
+| First output | Publication boundary of the first non-empty text or tool-argument delta, recorded separately from the first token |
+| Execution Result | From submission until results are readable by the control side |
+| Resolution | Interpretation, decision, and commit-handoff interval after results become available |
+| Retirement | Subsequent device commit and final resource-retirement interval |
+| GPU stream time | Corresponding device event interval; may overlap with Host or another stream |
+| Host work time | Wall-clock time across mutually exclusive coordinator calls, including executor flush, with scheduler yield/relock accounted separately |
 
-分布式执行的组耗时来自完整完成边界；各 rank 的设备时间分别展示，不相加当作组延迟。
-Prefill chunk 和 decode step 使用执行样本。多请求打包 Prefill 的单个执行单元可同时推进多个请求，
-因此 `ExecutionCounters[Prefill].rows` 可大于 `units`，单请求的 `prefill_seconds` 与 Decode 相同，
-均为共享延迟暴露，不可跨并发请求直接相加。Decode 按实际 batch 分组，不能用平均 batch
-解释目标并发的延迟。Spec 的实际接受量与执行时间分开，token/s 不能代替每步计算成本。
+Distributed execution group duration comes from the complete finish boundary; per-rank device times are reported individually and never summed as group latency.
+Prefill chunks and decode steps use execution samples. A single execution unit in multi-request packed Prefill can advance multiple requests simultaneously, so `ExecutionCounters[Prefill].rows` may exceed `units`; per-request `prefill_seconds`, like Decode, reflects shared latency exposure and cannot be summed directly across concurrent requests. Decode is grouped by actual batch—never use average batch size to interpret latency at a target concurrency. Speculative actual acceptance is separated from execution time, and token/s cannot substitute for per-step compute cost.
 
-启用 speculation 的 Decode 行步按[验证长度与授予](speculative-decoding.md#逐轮验证长度与容量授予)
-互斥计入 `rounds`、`bypass_steps` 或 `fallback_steps`。`proposed_tokens` 计收窄前候选，
-`drafted_tokens` 计实际送入验证的候选。
+Decode row steps with speculation enabled are mutually exclusively accounted into `rounds`, `bypass_steps`, or `fallback_steps` per [Verification Length and Grants](speculative-decoding.md#per-round-verification-length-and-capacity-grants). `proposed_tokens` counts candidates before narrowing, while `drafted_tokens` counts candidates actually submitted for verification.
 
-首 token、结果返回、提交被接受和最后消费者退出不是同一个时刻。
-批量请求结束先发布结算后的快照，再通知请求完成；每个请求按自己的完成时点结算 Host exposure。
-Replay 单独计工作，不重复计公开输出；取消保留已经发生的工作成本。
-CPU grammar、GPU forward 和通信可以重叠，细分时间不能无条件加到总 wall time。
+First token, result return, commit acceptance, and final consumer exit are distinct moments.
+When batched requests finish, settled snapshots are published before notifying request completion; each request settles Host exposure at its own completion point.
+Replay accounts work separately without double-counting public outputs; cancellation retains work costs already incurred.
+CPU grammar, GPU forward, and communication may overlap, so sub-phase durations cannot be unconditionally summed into total wall time.
 
-计时关闭或没有样本时表示未测量，只有存在有效样本才能解释零值。
-客户端网络 TTFT 与服务端 TTFT 保持各自边界，SSE event 数不当作 token 数。
+When timing is disabled or has no samples, it is marked unmeasured; a zero value is meaningful only when valid samples exist.
+Client network TTFT and server-side TTFT keep separate boundaries, and SSE event counts must not be treated as token counts.
 
-## 资源的边界
+## Resource Boundaries
 
-显式分配、逻辑使用和物理内存快照分别报告。Workspace 中的 Vision 子区域、已注册的 Host
-来源、expert ready/target 字节、Context relocation 等都是其父项的部分，不重复相加。
+Explicit allocations, logical usage, and physical memory snapshots are reported separately. Vision sub-regions inside workspace, registered Host sources, expert ready/target bytes, and Context relocation are subsets of their parent items and must not be double-counted.
 
-Context capacity 是 KV 与 State 共享的 backing。Token capacity 展示使用模型提供的参考工作集
-与容量模型估计，说明在该配置下可承载的量级；不是划出的纯 KV 配额，也不是并发满长保证。
-ADP 的独立 owner 容量与 TP 的共同分片约束由模型聚合，展示层不自行求和或取最小值。
+Context capacity is backing shared between KV and State. Token capacity displays estimates using model-provided reference working sets and the capacity model to indicate the order of magnitude sustainable under that config—it is neither a dedicated pure-KV quota nor a guarantee of full-length concurrency.
+Independent ADP owner capacities and shared TP sharding constraints are aggregated by the model; presentation layers do not sum or take minimums on their own.
 
-Materialized live records 按用途分成互斥的 `in_use` 与 `cached`。存在请求或执行引用时归入
-`in_use`，仅由缓存持有时归入 `cached`；共享记录只计一次，KV 与 State 使用相同口径。
-`live = in_use + cached`。Reserved、待退役和布局空间分别计费，不混入 live。
-面板主百分比使用 `in_use / capacity`，同时展示 cached、free 及各 rank 的明细。
+Materialized live records are partitioned mutually exclusively by usage into `in_use` and `cached`. Records with active request or execution references count toward `in_use`, whereas records held only by the cache count toward `cached`; shared records are counted once, using the same rules for KV and State.
+`live = in_use + cached`. Reserved, pending-retirement, and layout space are accounted separately and never mixed into `live`.
+Primary dashboard percentages use `in_use / capacity`, alongside breakdowns for `cached`, `free`, and per-rank details.
 
-启动预算分列可消耗 headroom、必须保留的 Host 容量和规划余量。最后的可用物理内存不是
-规划余量，二者不可互换。Graph/通信准备的内存增长含驱动与惰性资源；Graph 释放后仍驻留的
-部分已经计入新快照，不能再当作需要重建的全部分配。
+Startup budgets itemize consumable headroom, required reserved Host capacity, and planning slack. Final available physical memory is not planning slack, and the two are not interchangeable. Memory growth during Graph/communication preparation includes driver and lazy resources; portions still resident after Graph release are already included in the new snapshot and must not be counted again as full allocations requiring rebuild.
 
-多 rank 保留每侧观测与必要总量。缺失 rank、缺少资源或没有有效时间窗口须明确表示，
-不以空对象或零值伪装成正常数据。
+Multi-rank setups preserve per-side observations alongside required totals. Missing ranks, missing resources, or absent valid time windows must be represented explicitly rather than disguised as normal data with empty objects or zeros.
 
-## 测量窗口
+## Measurement Windows
 
-Engine 的 begin/end measurement 和峰值重置在控制 worker 上执行。边界等待已有请求、Context
-事务和最后异步消费者结束，再由实际 CUDA owner 控制 profiler/计数；多 rank 等待全部确认。
-请求结果返回后遗留的正常退役工作不作为非法忙状态。
+Engine's `begin`/`end` measurement and peak resets execute on the control worker. Boundaries wait for existing requests, Context transactions, and the last asynchronous consumers to finish before the actual CUDA owner controls profilers/counters; multi-rank runs wait for all confirmations.
+Normal retirement work left over after request results return is not treated as an illegal busy state.
 
-准备输入、Graph 准备和预热放在正式窗口之外。结束覆盖最后提交，失败清理停止已经开始的
-profiler 并保留原始错误。窗口可以复用自然预热的缓存，不隐式销毁请求之外的运行时资源。
+Input preparation, Graph preparation, and warmup remain outside formal windows. Ending covers the final commit, and failure cleanup stops any started profiler while preserving the original error. Windows may reuse naturally warmed caches and do not implicitly destroy runtime resources outside requests.
 
-使用方法见[bench](../../bench/README.md)；实现见
-[Engine 测量边界](../../src/runtime/engine/engine_schedule.inl)与
-[rank 测量](../../src/runtime/executor/measurement.h)。
+For usage, see [bench](../../bench/README.md); for implementation, see [Engine Measurement Boundaries](../../src/runtime/engine/engine_schedule.inl) and [Rank Measurement](../../src/runtime/executor/measurement.h).
 
-## 日志呈现
+## Log Presentation
 
-产品持有 logging runtime 与 sink，底层通过 typed event/callback 报告事实，不依赖产品 logger。
-产品结果、机器测量、操作日志和底层紧急诊断分别有自己的用途。正常路径不解析 pretty 文本。
+The product layer owns the logging runtime and sinks, while lower layers report facts via typed events/callbacks without depending on the product logger.
+Product results, machine measurements, operational logs, and low-level emergency diagnostics each serve distinct purposes. Normal paths never parse pretty-printed text.
 
-启动进度携带 rank/node、attempt 与 phase 身份，耗时由生产者提供；嵌套阶段解释父阶段，
-不能再次相加。转发有界，失败保留最终原因，日志回调异常不改变引擎准备结果。
-自适应长度校准以 `SpeculativeCalibration` 阶段报告进度。启用 speculative backend 时，
-`StartupReport::speculative` 提供长度策略、校准结果和准备的 target 宽度。
+Startup progress carries rank/node, attempt, and phase identity, with durations provided by producers; nested phases explain parent phases and must not be summed onto them. Forwarding is bounded, failures retain the final cause, and exceptions in log callbacks never alter engine preparation results.
+Adaptive length calibration reports progress in the `SpeculativeCalibration` phase. When a speculative backend is enabled, `StartupReport::speculative` provides the length policy, calibration results, and prepared target widths.
 
-日志包含必要的标识、计数和原因，不输出凭据、prompt、生成内容或媒体载荷。
-预期请求拒绝、可恢复问题与实例失败按实际影响分类；不能用更高日志级别代替正确的错误归属。
-请求机器终态与后续响应传输错误分开，避免一次请求产生两份相互矛盾的结算。
+Logs include required identifiers, counts, and causes without printing credentials, prompts, generated content, or media payloads.
+Expected request rejections, recoverable issues, and instance failures are classified by actual impact—never use a higher log level as a substitute for proper error attribution.
+Machine request terminal states and subsequent response-transport errors are kept separate to avoid producing two contradictory settlements for one request.
 
-呈现与资源写出入口在 [product](../../src/product/)和 [serve](../../src/serve/)。
+Presentation and resource-emission entry points live in [product](../../src/product/) and [serve](../../src/serve/).
 
-## 对外监控
+## External Monitoring
 
-Serve 的 `/monitor/info` 提供实例配置与启动资源，`/monitor/snapshot` 提供当前 Engine/Service
-快照，`/monitor/events` 提供有界的实时事件流。它们与 Prometheus `/metrics` 共用生产观测；
-HTTP 合同见[Serve 指南](../serving.md#monitoring-api)。
+`xinfer-serve`'s `/monitor/info` provides instance configuration and startup resources, `/monitor/snapshot` provides the current Engine/Service snapshot, and `/monitor/events` provides a bounded live event stream. They share production observations with Prometheus `/metrics`; for the HTTP contract, see [Serve Guide](../serving.md#monitoring-api).
 
-长期采样、窗口聚合和历史存储由观察者持有。独立 [Dashboard](../../dashboard/README.md)负责
-持续采集与 SQLite 历史，Engine 只维护执行所需状态、累计计数和有界分布。
+Long-term sampling, window aggregation, and historical storage are owned by observers. The standalone [Dashboard](../../dashboard/README.md) handles continuous collection and SQLite history, while the Engine maintains only execution-required state, cumulative counters, and bounded distributions.

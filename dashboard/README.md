@@ -1,6 +1,6 @@
-# NInfer Monitor
+# Xinfer Monitor
 
-A standalone dashboard for NInfer's monitoring API. The collector runs continuously,
+A standalone dashboard for Xinfer's monitoring API. The collector runs continuously,
 including when no browser is open. Browsers share the same history.
 
 ## Docker
@@ -53,7 +53,7 @@ Requires Node.js 22.12 or newer. From this directory:
 npm ci
 npm run build
 cp config.example.json config.local.json
-# Set engine_url to the ninfer-serve coordinator URL.
+# Set engine_url to the xinfer-serve coordinator URL.
 npm start -- --config config.local.json
 ```
 
@@ -70,7 +70,7 @@ Configuration paths are relative to the configuration file. Defaults in the exam
 
 | Setting                | Meaning                                                       |
 | ---------------------- | ------------------------------------------------------------- |
-| `engine_url`           | NInfer Serve HTTP endpoint                                    |
+| `engine_url`           | Xinfer Serve HTTP endpoint                                    |
 | `host`, `port`         | Dashboard listening address, `0.0.0.0:8899`                   |
 | `database`             | Local SQLite file, `data/monitor.sqlite`                      |
 | `sampling_interval_ms` | Snapshot polling interval, 1000 ms; at least 1000 ms          |
@@ -124,7 +124,7 @@ The Context headline shows request/execution use divided by pool capacity. Bars 
 KV/State breakdown. Shared records count once, with request use taking precedence over cache
 ownership. Free space includes assigned and unassigned free capacity. Token capacity is the
 engine's estimate. The underlying accounting is defined in
-[observability](../docs/maintainer/observability.md#资源的边界).
+[observability](../docs/maintainer/observability.md#resource-boundaries).
 GPU intervals can overlap. Communication payload is the quantity passed to collectives, not
 measured network traffic.
 

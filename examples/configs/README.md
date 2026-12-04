@@ -27,9 +27,9 @@ it together. Read the startup pool size and token-capacity estimate for the actu
 The listed concurrency values are example settings. Larger resident capacities are supported when
 their required working sets fit the deployment.
 
-`ninfer-serve` defaults `speculative.length_policy` to `adaptive`. It can shorten verification
+`xinfer-serve` defaults `speculative.length_policy` to `adaptive`. It can shorten verification
 or bypass drafts when expected acceptance drops, so DFlash2 and DSpark can use `draft_tokens = 7`
-as a ceiling across mixed workloads. `ninfer` defaults to `fixed` for these examples. Pass
+as a ceiling across mixed workloads. `xinfer` defaults to `fixed` for these examples. Pass
 `--spec-length-policy adaptive` to enable the same policy in the CLI.
 
 The Inkling-2-Mini example uses `swa_kv_dtype = "bf16"` and `proposal_head = "full"`; set
@@ -86,13 +86,13 @@ Copy one of the `spark2-*.toml` examples to a personal file. Replace:
 - optional per-node environment entries selecting the local RDMA HCA for Native communication.
 
 The addresses `192.0.2.10` and `192.0.2.11` are placeholders. The worker's shared libraries must
-remain beside its build's `apps/` directory in `lib/`. Nodes use the same artifact contents;
+remain beside its build's `bin/` directory in `lib/`. Nodes use the same artifact contents;
 loading selects each rank's shard.
 
 Run once on node 0:
 
 ```bash
-./build/dgx-spark-release/apps/ninfer-serve --config ninfer.local.toml
+./build/dgx-spark-release/bin/xinfer-serve --config xinfer.local.toml
 ```
 
 The coordinator starts one local worker and the remote worker over SSH, assigns their ranks,

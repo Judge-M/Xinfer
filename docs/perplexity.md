@@ -1,6 +1,6 @@
 # Perplexity evaluation
 
-`ninfer-perplexity` measures the causal perplexity produced by a v3 `.ninfer` artifact.
+`xinfer-perplexity` (`xinfer-perplexity.exe` on Windows) measures the causal perplexity produced by a v3 `.ninfer` artifact.
 It uses the artifact's tokenizer, Text model, selected Main KV representation, final normalization,
 and main output head. It is an offline evaluator, not a serving endpoint or a logits-export API.
 Only Text weights and resources are loaded; Vision and speculative components are not required.
@@ -15,11 +15,11 @@ state, no speculative decoding, CUDA Graph or cross-request prefix reuse.
 ## Run the fixed corpus
 
 The repository includes `ninfer-ppl-1m-v1`, a fixed set of 16 independent UTF-8 streams covering
-English reference text, English long-form text, Chinese reference text, and NInfer C++/CUDA code.
+English reference text, English long-form text, Chinese reference text, and Xinfer C++/CUDA code.
 `full` selects all streams; `--quick` selects one stream from each domain.
 
 ```bash
-./build/rtx5090-release/apps/ninfer-perplexity models/qwen3_8_27b_nvfp4.ninfer \
+./build/rtx5090-release/bin/xinfer-perplexity models/qwen3_8_27b_nvfp4.ninfer \
   --corpus eval/corpora/perplexity-1m/manifest.json \
   --quick \
   --kv-dtype fp8
@@ -38,7 +38,7 @@ limit is preserved and must accommodate the scoring window. `--prefill-chunk` co
 inside a window and does not change the window/stride protocol.
 
 ```bash
-./build/rtx5090-release/apps/ninfer-perplexity models/qwen3_8_27b.ninfer \
+./build/rtx5090-release/bin/xinfer-perplexity models/qwen3_8_27b.ninfer \
   --text notes.txt \
   --context 16384 --stride 8192 \
   --kv-dtype int8
@@ -46,10 +46,10 @@ inside a window and does not change the window/stride protocol.
 
 For distributed scoring, pass the existing deployment configuration to the same product entry.
 The coordinator starts the configured workers and returns the model's complete-vocabulary scores.
-For example, with a two-Spark configuration in `ninfer.local.toml`:
+For example, with a two-Spark configuration in `xinfer.local.toml`:
 
 ```bash
-./build/dgx-spark-dev/apps/ninfer-perplexity --config ninfer.local.toml \
+./build/dgx-spark-dev/bin/xinfer-perplexity --config xinfer.local.toml \
   --corpus eval/corpora/perplexity-1m/manifest.json --quick \
   --max-context 4096 --kv-dtype fp8
 ```
@@ -58,7 +58,7 @@ Corpus, window, stride, quick mode and output-directory options are command-line
 they are not additional TOML sections. Model/deployment support is determined by the Engine's
 model implementation.
 
-Run `./build/rtx5090-release/apps/ninfer-perplexity --help` for the complete command surface. The evaluator loads
+Run `./build/rtx5090-release/bin/xinfer-perplexity --help` (or `.\build\rtx5080-win-dev\bin\xinfer-perplexity.exe --help` on Windows) for the complete command surface. The evaluator loads
 the model once, reads and tokenizes every selected stream before scoring, and writes readable
 startup, corpus, scoring, and per-stream summaries to stderr. Interactive weight loading and
 scoring use one transient progress line; redirected scoring emits persistent progress every ten

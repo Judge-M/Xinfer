@@ -12,6 +12,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -21,7 +22,7 @@ FIXTURE_ROOT = REPO_ROOT / "bench" / "fixtures" / "ttft"
 TEXT_ROOT = FIXTURE_ROOT / "text"
 MEDIA_ROOT = FIXTURE_ROOT / "media"
 DEFAULT_TOKENIZER = Path(
-    "/home/neroued/models/llm/qwen/Qwen3.8-27B/base-hf-bf16"
+    os.environ.get("XINFER_QWEN38_MODEL_DIR", str(REPO_ROOT / "models" / "Qwen3.8-27B"))
 )
 IMAGE_SIZE = 1024
 IMAGE_VISION_TOKENS = 1024

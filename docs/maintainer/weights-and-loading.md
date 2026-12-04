@@ -1,104 +1,104 @@
-# 权重表示与加载
+# Weight Representation and Loading
 
-`.ninfer` 保存模型配置、编码对象、逻辑绑定、使用许可及资源。原生模型定义层连接与状态数学，
-artifact 不保存一套可执行模型图。本文记录转换、存储与加载的分工；字段和 codec 的精确合同由代码维护。
+`.ninfer` stores model configuration, encoded objects, logical bindings, usage permissions, and resources. Native models define layer connectivity and state math;
+artifacts do not store an executable model graph. This document records the division of labor across conversion, storage, and loading; exact field and codec contracts are maintained in code.
 
-## 从源权重到执行参数
+## From Source Weights to Execution Parameters
 
 ```text
-源 checkpoint → 模型 adapter / recipe → 编码对象与 bindings / uses
-             → artifact reader / binder → 并行选择与物化 → ModelShard → Op 参数视图
+source checkpoint -> model adapter / recipe -> encoded objects & bindings / uses
+                  -> artifact reader / binder -> parallel selection & materialization -> ModelShard -> Op parameter views
 ```
 
-| 部分 | 职责 |
+| Component | Responsibility |
 |---|---|
-| Adapter / recipe | 源角色映射、精简 config、量化方法、合并矩阵、保值行序与资源选择 |
-| Artifact reader | 文件 framing、对象范围与资源读取 |
-| 模型 binder | 所选组件的逻辑参数、shape、Use 关系和资源语义 |
-| ParallelPlan | 本 rank 的逻辑切片、复制、合并与 expert 放置 |
-| Materializer | 按选择读取编码、建立稳定 backing、传输与位置归属 |
-| ModelShard / Parameters | 持有不可变本地权重 / 借用实际表示与计算参数 |
-| Op | 消费数学视图，检查本实现的表示、几何和执行要求 |
+| Adapter / recipe | Source role mapping, stripped config, quantization method, merged matrices, value-preserving row order, and resource selection |
+| Artifact reader | File framing, object ranges, and resource reading |
+| Model binder | Logical parameters, shapes, Use relationships, and resource semantics of selected components |
+| ParallelPlan | This rank's logical slicing, replication, merging, and expert placement |
+| Materializer | Reading encodings per selection, building stable backing, transfers, and location ownership |
+| ModelShard / Parameters | Holding immutable local weights / borrowing actual representations and compute parameters |
+| Op | Consuming math views and validating representation, geometry, and execution requirements of this implementation |
 
-源 checkpoint 的名称、来源文件和量化元数据不决定模型执行注册。
-同架构的不同表示通过 bindings 与 Uses 接入；同一个物理对象可以供多个逻辑角色共享。
+Source checkpoint names, source files, and quantization metadata do not determine model execution registration.
+Different representations of the same architecture plug in via bindings and Uses; the same physical object may be shared by multiple logical roles.
 
-## 对象、绑定与使用
+## Objects, Bindings, and Uses
 
-V3 的一个入口和可选续卷组成有序逻辑 payload。对象偏移属于这个地址空间，物理文件边界
-不改变对象的 codec 或身份。Reader 通过目录定位文件，调用者不从续卷名称猜参数位置。
+A V3 entry file and optional continuation volumes form an ordered logical payload. Object offsets belong to this address space, and physical file boundaries
+do not change an object's codec or identity. Readers locate files via the catalog; callers do not guess parameter locations from continuation volume names.
 
-Binding 描述逻辑参数与对象区域的关系，Use 描述它在某个输入位置的 activation permission
-和辅助值。同一权重可有不同用途；weight scale 属于权重表示，activation scale 属于使用位置。
-资源是带明确消费者的 bytes，可承载 tokenizer/template，也可承载 PLE hash controls。
+A Binding describes the relationship between a logical parameter and an object region, while a Use describes its activation permission
+and auxiliary values at a given input site. The same weight can have different uses; weight scale belongs to weight representation, while activation scale belongs to the use site.
+Resources are bytes with explicit consumers, carrying tokenizer/template data or PLE hash controls.
 
-可选组件只绑定和物化实际选择的依赖。Main head 与 optimized draft head 可以有不同表示；
-full proposal 保留 token ID 行序，indexed proposal 额外持有行映射，均不改变 target 词表。
+Optional components bind and materialize only the actually selected dependencies. The Main head and an optimized draft head may have different representations;
+full proposal retains token ID row order while indexed proposal additionally holds a row map, neither altering the target vocabulary.
 
-文件与目录由 [schema](../../src/artifact/schema.h)、[framing](../../src/artifact/framing.h)
-和 [Python writer](../../tools/artifact/)维护；模型角色由各架构 load 与 converter 维护。
+Files and catalogs are maintained by [schema](../../src/artifact/schema.h), [framing](../../src/artifact/framing.h),
+and the [Python writer](../../tools/artifact/); model roles are maintained by each architecture's load and converter.
 
-## 数值表示与物理布局
+## Numerical Representations and Physical Layouts
 
-Format 定义 codes、scales 与重建值；layout 定义这些 words 的 packing、planes 和 padding；
-转换方法定义如何从源值产生编码。这三者与 Op 私有计算精度分别管理。
+Formats define codes, scales, and reconstructed values; layouts define packing, planes, and padding of these words;
+conversion methods define how encodings are produced from source values. These three are managed separately from Op-private compute precision.
 
-| 表示 | 需要保留的数值关系 |
+| Representation | Numerical Relationship to Preserve |
 |---|---|
-| Groupwise INT | 有符号 code 乘实际存储的 FP16 group scale；group 轴与合法 code 域由格式固定 |
-| `nvfp4` | E2M1 code × E4M3 block scale ÷ FP32 matrix divisor |
-| `nvfp4_mul` | E2M1 code × E4M3 block scale × FP32 matrix multiplier |
-| MXFP8 | E4M3FN code × 每 K32 group 的 UE8M0 multiplier |
-| Row / block FP8 | E4M3 code × 对应行或块的 scale；row 使用 BF16，block 按格式保留 BF16 或 FP32 |
-| NF4 | 固定 codebook、E4M3 group scale 与 divisor；PLE 的 BF16 lookup 有精确舍入要求 |
+| Groupwise INT | Signed code multiplied by stored FP16 group scale; group axis and legal code domain are fixed by format |
+| `nvfp4` | E2M1 code x E4M3 block scale / FP32 matrix divisor |
+| `nvfp4_mul` | E2M1 code x E4M3 block scale x FP32 matrix multiplier |
+| MXFP8 | E4M3FN code x UE8M0 multiplier per K32 group |
+| Row / block FP8 | E4M3 code x corresponding row or block scale; row uses BF16, block preserves BF16 or FP32 per format |
+| NF4 | Fixed codebook, E4M3 group scale, and divisor; PLE BF16 lookup has exact rounding requirements |
 
-NVFP4 的 matrix scale 域随每个矩阵保留。将源 multiplier 导入为 divisor 会产生 FP32 reciprocal
-舍入；`nvfp4_mul` 则直接保留 multiplier。Activation divisor/multiplier 属于 Use，并可按 expert
-分别绑定，不能混用乘除语义。
+NVFP4's matrix scale domain is preserved per matrix. Importing a source multiplier as a divisor introduces FP32 reciprocal
+rounding; `nvfp4_mul` preserves the multiplier directly. Activation divisors/multipliers belong to Use and may be bound per expert;
+multiplicative and divisive semantics must not be mixed.
 
-FP4 Local 的 CSF 是 block scales 的压缩布局。转换、编码分片与设备 backing 保留压缩 planes，
-Op 在计算中直接解码所需 scales，不物化整份展开副本。CSF 的寻址、异常项及分片重组由
-[Weight views](../../src/core/weight_view.h)和 [encoded slice](../../src/artifact/encoded_slice.h)维护。
-Encoder 的 scale 舍入、零值与尾部规则由对应实现及独立数值测试维护。
+FP4 Local's CSF is a compressed layout for block scales. Conversion, encoded slicing, and device backing preserve compressed planes,
+and Ops decode required scales directly during computation without materializing an expanded full copy. CSF addressing, exceptions, and shard reassembly are maintained by
+[Weight views](../../src/core/weight_view.h) and [encoded slice](../../src/artifact/encoded_slice.h).
+Encoder scale rounding, zero values, and tail rules are maintained by the corresponding implementations and independent numerical tests.
 
-`A16Only`、`AllowA8`、`AllowA4` 表达允许的 activation 表示集合。融合共享量化取相关 Use
-的交集；许可不承诺实际执行某种 MMA。验证标准按公开许可选择，见[Op 开发](op-development.md#数值验证)。
+`A16Only`, `AllowA8`, and `AllowA4` express allowed sets of activation representations. Fused shared quantization takes the intersection of relevant Uses;
+permissions do not promise that a given MMA actually executes. Verification criteria are selected by public permission; see [Op Development](op-development.md#numerical-verification).
 
-权重格式与运行时 KV / linear attention 状态表示分开。KV 的精确编码由
-[kv_cache_format.h](../../include/ninfer/kv_cache_format.h)维护，linear attention recurrent
-State 的存储表示由 [linear_state_format.h](../../include/ninfer/linear_state_format.h)维护；
-它们不改变源权重。
-格式 registry 和布局寻址分别见 [formats](../../src/artifact/formats.cpp)、
-[layouts](../../src/artifact/layouts.cpp)和 [Weight views](../../src/core/weight_view.h)。
+Weight formats are separate from runtime KV / linear attention state representations. Exact KV encodings are maintained by
+[kv_cache_format.h](../../include/ninfer/kv_cache_format.h), and linear attention recurrent
+State storage representations are maintained by [linear_state_format.h](../../include/ninfer/linear_state_format.h);
+they do not alter source weights.
+Format registries and layout addressing are in [formats](../../src/artifact/formats.cpp),
+[layouts](../../src/artifact/layouts.cpp), and [Weight views](../../src/core/weight_view.h).
 
-## 合并与分片物化
+## Merging and Sharded Materialization
 
-合并投影按共同输入、兼容表示与元数据组织，逻辑角色仍有独立 Binding。
-优先将 history-only 计算所需行放成连续前缀，让完整投影和历史补齐直接借用同一 parent。
-LinearSplit 负责输出映射；它不决定模型的参数合并或并行切分。
+Merged projections are organized by common input, compatible representation, and metadata, while logical roles retain independent Bindings.
+Rows required for history-only computation are preferentially placed as a contiguous prefix so full projections and history backfill borrow the same parent directly.
+LinearSplit handles output mapping; it does not determine model parameter merging or parallel splitting.
 
-分片加载从逻辑参数生成矩形编码选择，直接构造本地权重，不先把完整模型放进 GPU 再裁切。
-[Encoded slice](../../src/artifact/encoded_slice.h)可以重排 scale tiles、拼接局部 GU、
-保持 divisor 域，并在必要时 refine block-FP8 scales：细块重复原 scale words，
-codes 与 represented values 不变。它是加载期的保值物化，不是再次量化。
+Sharded loading generates rectangular encoded selections from logical parameters and constructs local weights directly without placing the full model on GPU and slicing it afterward.
+[Encoded slice](../../src/artifact/encoded_slice.h) can reorder scale tiles, concatenate partial GU,
+preserve divisor domains, and refine block-FP8 scales when necessary: finer blocks repeat original scale words while
+codes and represented values remain unchanged. This is value-preserving materialization at load time, not requantization.
 
-普通零拷贝 view 继续保留原 parent 的寻址关系；不能把非连续 planes 伪装成连续 payload。
-不能保值表达的切片由所属格式处理或拒绝。模型声明逻辑选择，不在模型里另写 codec；
-执行期只消费准备好的稳定视图，不隐藏 packing 或设备分配。
+Plain zero-copy views continue preserving the original parent's addressing relationships; non-contiguous planes must not be disguised as a contiguous payload.
+Slices that cannot be expressed with value preservation are handled or rejected by the owning format. Models declare logical selections rather than reimplementing codecs inside the model;
+execution only consumes prepared stable views without hiding packing or device allocations.
 
-共享分片实现见 [parallel_weights](../../src/models/common/parallel_weights.cpp)。
-具体量化取舍与特殊连续前缀见 [Qwen4Exp](qwen4_exp-model.md)、[GLM5Next](glm5next-model.md)和[Inkling2](inkling2-model.md)。
+Shared sharding implementation is in [parallel_weights](../../src/models/common/parallel_weights.cpp).
+Specific quantization trade-offs and special contiguous prefixes are in [Qwen4Exp](qwen4_exp-model.md), [GLM5Next](glm5next-model.md), and [Inkling2](inkling2-model.md).
 
-## Backing 与传输
+## Backing and Transfers
 
-位置是运行时事实，不写入持久格式。ModelShard 持有 Device、普通 Host、registered Host
-或文件 backing；借用视图不接管其寿命。注册只提供 CUDA 可访问的传输视图，CPU 数学继续使用
-Host 地址。先结束消费者和注册，再释放来源。
+Location is a runtime fact and is not written into the persistent format. ModelShard holds Device, plain Host, registered Host,
+or file backing; borrowed views do not take over its lifetime. Registration only provides a CUDA-accessible transfer view; CPU math continues using
+Host addresses. Finish consumers and registrations before releasing the source.
 
-读取按真实文件对齐与选择范围规划，使用有界 staging；同一来源的多个目的可以共享读取。
-对象跨文件不改变数值布局。元数据校验、语义绑定和 Op 支持各由所属模块报告，
-加载路径不为已由可信 producer 建立的每个数值不变量扫描全模型。
+Reads are planned by true file alignment and selection ranges using bounded staging; multiple destinations from the same source can share reads.
+Objects spanning files do not change numerical layout. Metadata validation, semantic bindings, and Op support are each reported by the owning module;
+the loading path does not scan the entire model for every numerical invariant already established by a trusted producer.
 
-转换命令见[用户指南](../weight-conversion.md)，代码入口为
-[converter](../../tools/convert/)、[materializer](../../src/artifact/materializer.h)和
-[backing](../../src/artifact/backing.h)。
+Conversion commands are in the [User Guide](../weight-conversion.md); code entry points are
+[converter](../../tools/convert/), [materializer](../../src/artifact/materializer.h), and
+[backing](../../src/artifact/backing.h).

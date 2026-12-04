@@ -43,7 +43,7 @@ adp = 2
 
 [[distributed.nodes]]
 id = 0
-worker = "/opt/ninfer/build/dgx-spark-release/apps/ninfer-worker"
+worker = "/opt/xinfer/build/dgx-spark-release/bin/xinfer-worker"
 artifact = "/srv/models/glm5_3_flash.ninfer"
 # Native RDMA selection; use comma-separated local HCA names when needed.
 # environment = { NINFER_COMM_HCA = "your-rdma-device" }
@@ -51,7 +51,7 @@ artifact = "/srv/models/glm5_3_flash.ninfer"
 [[distributed.nodes]]
 id = 1
 ssh = "user@192.0.2.11"
-worker = "/opt/ninfer/build/dgx-spark-release/apps/ninfer-worker"
+worker = "/opt/xinfer/build/dgx-spark-release/bin/xinfer-worker"
 artifact = "/srv/models/glm5_3_flash.ninfer"
 # environment = { NINFER_COMM_HCA = "your-rdma-device" }
 

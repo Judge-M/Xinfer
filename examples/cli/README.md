@@ -17,7 +17,8 @@ use Qwen and its non-thinking mode; GLM requires thinking, and token counts depe
 Commands below start at the repository root. Media paths inside JSON are relative to each messages file:
 
 ```bash
-CLI=./build/rtx5090-release/apps/ninfer
+CLI=./build/rtx5090-release/bin/xinfer
+# On Windows: $CLI = ".\build\rtx5080-win-dev\bin\xinfer.exe"
 MODEL=models/qwen3_6_27b.ninfer
 
 $CLI "$MODEL" \
@@ -43,7 +44,7 @@ python3 -m examples.cli.send_to_serve \
   --model qwen3.6-27b --no-thinking --max-tokens 64
 ```
 
-Start `ninfer-serve` with `--vision` for media fixtures. Relative media paths use the messages
+Start `xinfer-serve` (or `xinfer-swap`) with `--vision` for media fixtures. Relative media paths use the messages
 file directory; `--media-root` explicitly overrides this base. `--dry-run`
 prints the exact converted request without contacting a server.
 

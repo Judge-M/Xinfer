@@ -1,14 +1,14 @@
-# NInfer documentation
+# Xinfer documentation
 
-Start with the [project README](../README.md) to build NInfer, download a published artifact, and
-run the CLI or HTTP server.
+Start with the [project README](../README.md) to build Xinfer, download a published artifact, and
+run the CLI, `xinfer-serve`, or `xinfer-swap`.
 
 ## User guides
 
 | Document | Purpose |
 |---|---|
 | [Startup configuration](startup-configuration.md) | shared CLI/serve TOML schema, defaults, overrides, resource controls and startup display |
-| [Deployment configurations](../examples/configs/) | RTX 5090, single Spark and dual-Spark TOML examples |
+| [Deployment configurations](../examples/configs/) | RTX 5080/5090, `xinfer-swap`, single Spark and dual-Spark TOML examples |
 | [CLI](cli.md) | text, chat-history, image/video input, output streams, sampling, speculative decoding, and common runtime options |
 | [HTTP serving](serving.md) | OpenAI Responses/Chat Completions, Anthropic Messages, state, streaming, token counting, authentication, and tool calls |
 | [Dashboard](../dashboard/README.md) | independent monitoring service, shared history, deployment and display semantics |
@@ -24,38 +24,39 @@ Published artifact downloads are listed in the [project README](../README.md).
 
 ## Internal architecture
 
-内部文档记录跨模块设计、重要数值取舍和开发方法。具体类型、接口、支持几何与 codec
-以所属代码为准，不在文档维护重复声明。
+Internal documentation records cross-module design, key numerical trade-offs, and development
+methodology. Exact types, interfaces, supported geometries, and codecs are defined by the owning
+code and are not duplicated in documentation.
 
 | Document | Responsibility |
 |---|---|
-| [Engine architecture](maintainer/engine-architecture.md) | 所有权、启动预算、请求与执行事务、提交和退役 |
-| [Concurrent execution](maintainer/concurrent-execution.md) | 驻留容量、逻辑成员、Graph 桶、ADP 行映射与 padding |
-| [Distributed execution](maintainer/distributed-execution.md) | 集中调度、rank 准备、控制与数据通信、完整完成与失败 |
-| [Context management](maintainer/context-management.md) | KV/State 统一容量、身份、预留、前缀策略、ADP 与恢复 |
-| [Frontend](maintainer/frontend.md) | 模型策略与共享文本/媒体基础、输入身份、输出与 grammar 事务 |
-| [Weights and loading](maintainer/weights-and-loading.md) | 表示、绑定、转换、保值分片物化与 backing |
-| [Qwen3.5](maintainer/qwen3_5-model.md) | Dense/MoE、Main/MTP/DFlash、Vision 与状态组合 |
-| [Qwen4Exp](maintainer/qwen4_exp-model.md) | Flash Next、HC/QSA/PLE、量化、TP/EP 与执行组合 |
-| [GLM5Next](maintainer/glm5next-model.md) | KDA/MLA/mHC、权重表示、ADP、MTP/DFlash2、Vision 与 Graph |
-| [Inkling2](maintainer/inkling2-model.md) | Looped Block-AttnRes、短卷积相对注意力、NVFP4_MUL/MXFP8 MoE、DSpark、PE-Lang Vision 与 Graph |
-| [Speculative execution](maintainer/speculative-decoding.md) | 自适应验证长度与启动校准、MTP 对齐、ReplaySSM、DFlash/DFlash2 与 DSpark 分布与接受前缀 |
-| [Expert cache](maintainer/expert-weight-cache.md) | 固定与流式缓存、CPU/GPU 分工、上传和消费寿命 |
-| [Observability](maintainer/observability.md) | 时间和资源口径、测量窗口、rank 统计与日志边界 |
-| [Op development](maintainer/op-development.md) | 语义、实现组织、数值验证与调优方法 |
-| [Build system](maintainer/build-system.md) | Target、编译与链接、源码和依赖归属 |
+| [Engine architecture](maintainer/engine-architecture.md) | ownership, startup budgets, request and execution transactions, commit, and retirement |
+| [Concurrent execution](maintainer/concurrent-execution.md) | resident capacity, logical members, Graph buckets, ADP row mapping, and padding |
+| [Distributed execution](maintainer/distributed-execution.md) | centralized scheduling, rank preparation, control and data communication, all-rank completion, and failure |
+| [Context management](maintainer/context-management.md) | unified KV/State capacity, identity, reservations, prefix policies, ADP, and recovery |
+| [Frontend](maintainer/frontend.md) | model policies and shared text/media foundation, input identity, output, and grammar transactions |
+| [Weights and loading](maintainer/weights-and-loading.md) | representation, binding, conversion, value-preserving sharded materialization, and backing |
+| [Qwen3.5](maintainer/qwen3_5-model.md) | Dense/MoE, Main/MTP/DFlash, Vision, and state combinations |
+| [Qwen4Exp](maintainer/qwen4_exp-model.md) | Flash Next, HC/QSA/PLE, quantization, TP/EP, and execution combinations |
+| [GLM5Next](maintainer/glm5next-model.md) | KDA/MLA/mHC, weight representation, ADP, MTP/DFlash2, Vision, and Graph |
+| [Inkling2](maintainer/inkling2-model.md) | Looped Block-AttnRes, short-convolution relative attention, NVFP4_MUL/MXFP8 MoE, DSpark, PE-Lang Vision, and Graph |
+| [Speculative execution](maintainer/speculative-decoding.md) | adaptive verification length and startup calibration, MTP alignment, ReplaySSM, DFlash/DFlash2 and DSpark distributions, and accepted prefixes |
+| [Expert cache](maintainer/expert-weight-cache.md) | pinned and streaming cache, CPU/GPU division of work, upload, and consumption lifetime |
+| [Observability](maintainer/observability.md) | time and resource definitions, measurement windows, rank statistics, and log boundaries |
+| [Op development](maintainer/op-development.md) | semantics, implementation organization, numerical verification, and tuning methodology |
+| [Build system](maintainer/build-system.md) | targets, compilation and linking, and source/dependency ownership |
 
 ## Development tools
 
-- [Tests](../tests/README.md)：测试组织、筛选与真实模型检查。
-- [Benchmarks](../bench/README.md)：Engine/Op 微测、roofline 与外部 profiling。
-- [Tools](../tools/README.md)：转换检查、Serve runners 与带宽工具入口。
-- [Capability evaluation](../eval/README.md)：API 评测、并发与结果恢复。
+- [Tests](../tests/README.md): test organization, filtering, and real-model checks.
+- [Benchmarks](../bench/README.md): Engine/Op microbenchmarks, roofline, and external profiling.
+- [Tools](../tools/README.md): conversion inspection, Serve runners, and bandwidth tool entry points.
+- [Capability evaluation](../eval/README.md): API evaluation, concurrency, and result recovery.
 
 ## Open work
 
-[未完成事项](issue-checklist.md)保留待处理问题与 MLA 性能工作。
-Qwen4-27B 的[架构与量化](designs/qwen4-27b-rtx5090.md)保留独立预研的几何假设与表示选择。
-Inkling-2-Mini 的[扩展 Op 规范](designs/inkling2-extended-ops-rtx5090.md)、[新增 Op 规范](designs/inkling2-new-ops-rtx5090.md)与[整模接入方案](designs/inkling2-model-integration-rtx5090.md)保留 RTX 5090 算子合同与接入设计记录；已实现的架构说明见 [Inkling2](maintainer/inkling2-model.md)。
+[Open issues](issue-checklist.md) tracks pending issues and MLA performance work.
+Qwen4-27B's [architecture and quantization](designs/qwen4-27b-rtx5090.md) preserves the geometry assumptions and representation choices from an independent feasibility study.
+Inkling-2-Mini's [extended op spec](designs/inkling2-extended-ops-rtx5090.md), [new op spec](designs/inkling2-new-ops-rtx5090.md), and [model integration plan](designs/inkling2-model-integration-rtx5090.md) preserve RTX 5090 operator contracts and integration design records; see [Inkling2](maintainer/inkling2-model.md) for the implemented architecture.
 
-Qwen3.8-Flash-Next 使用 Qwen4Exp；Qwen3.8-27B 使用 Qwen3.5；Inkling-2-Mini 使用 Inkling2。
+Qwen3.8-Flash-Next uses Qwen4Exp; Qwen3.8-27B uses Qwen3.5; Inkling-2-Mini uses Inkling2.

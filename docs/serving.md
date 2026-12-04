@@ -1,9 +1,11 @@
 # HTTP serving
 
-`ninfer-serve` exposes OpenAI- and Anthropic-compatible HTTP endpoints over one NInfer Engine.
+`xinfer-serve` exposes OpenAI- and Anthropic-compatible HTTP endpoints over one Xinfer Engine
+(and `xinfer-swap` adds automatic multi-model hot-swapping over `xinfer-serve` behind a single
+endpoint).
 The Engine can execute locally or across a configured pair of Sparks; clients use the same HTTP
 endpoint and request formats. Supported models and deployments are listed in the
-[README](../README.md#supported-models-and-deployments).
+[README](../README.md#supported-models).
 
 ## Start the server
 
@@ -11,15 +13,16 @@ Choose a [deployment configuration](../examples/configs/), edit its paths and ne
 and launch it on the coordinator:
 
 ```bash
-./build/rtx5090-release/apps/ninfer-serve --config ninfer.local.toml
+./build/rtx5090-release/bin/xinfer-serve --config xinfer.local.toml
 ```
 
-Use `build/dgx-spark-release/apps/ninfer-serve` on Spark. Dual-node deployments automatically start
+On Windows, preset builds output `.\build\rtx5080-win-dev\bin\xinfer-serve.exe` (and
+`xinfer-swap.exe`); use `build/dgx-spark-release/bin/xinfer-serve` on Spark. Dual-node deployments automatically start
 local and remote workers; see [distributed launch](startup-configuration.md#distributed-deployment).
 A minimal command without a file is:
 
 ```bash
-./build/rtx5090-release/apps/ninfer-serve models/qwen3_8_27b_nvfp4.ninfer \
+./build/rtx5090-release/bin/xinfer-serve models/qwen3_8_27b_nvfp4.ninfer \
   --host 127.0.0.1 --port 8080 --max-context 8192 --kv-dtype fp8
 ```
 
@@ -77,7 +80,7 @@ change generated text, event ordering, usage, stored Responses, or request logs.
 connections also use TCP keepalive and a 15-second `TCP_USER_TIMEOUT`; together with the heartbeat,
 a dead or unacknowledging peer is normally cancelled within about 20 seconds, including while the
 request is waiting or prefilling. A peer whose TCP stack remains connected and acknowledges data
-cannot be distinguished from a reading application; proxies must close their upstream NInfer
+cannot be distinguished from a reading application; proxies must close their upstream Xinfer
 connection when the downstream client disappears.
 
 ## OpenAI Chat Completions
@@ -124,7 +127,7 @@ Options whose observable behavior the Engine cannot provide are rejected when th
 behavior. This includes nonzero `logit_bias`, requested log probabilities,
 audio/file input or audio output, explicit low/high image detail, web search,
 moderation, low/high verbosity, stored Chat Completions, and non-empty legacy `functions`.
-Each capability rejection identifies the affected field and the guarantee NInfer cannot provide.
+Each capability rejection identifies the affected field and the guarantee Xinfer cannot provide.
 
 JSON mode and JSON Schema use the standard protocol fields:
 
@@ -151,7 +154,7 @@ and scientific notation with up to 17 significant digits. Bounds must retain the
 schema is parsed; numbers requiring greater precision receive `unsupported_json_schema`.
 These capabilities also apply to strict tool parameters.
 
-GBNF, choice and regex are available through the NInfer extension `structured_outputs`
+GBNF, choice and regex are available through the Xinfer extension `structured_outputs`
 on Chat Completions, Responses and Anthropic Messages. Supply exactly one member:
 
 ```json
@@ -185,7 +188,7 @@ Output constraints reject custom stops. OpenAI errors use
 legal next token. Anthropic reports these through its `invalid_request_error` envelope.
 The `grammar` and `guided_*` aliases are not accepted.
 
-Constrained responses include a NInfer `constraint` observation. `branch` is `undecided`, `content`,
+Constrained responses include an Xinfer `constraint` observation. `branch` is `undecided`, `content`,
 or `tools`; `complete` means the committed language can end, and `terminated` means it accepted EOS.
 A complete JSON value can therefore have `complete:true`, `terminated:false` and a length finish
 reason. The observation also includes `cache` (`hit`, `built`, `waited`), `mask_positions`,
@@ -232,7 +235,7 @@ and non-JSON booleans such as `True` are not repaired or omitted.
 Unknown names and unsupported type hints use parameter-buffered inference: trim outer format
 whitespace, retain valid JSON text, otherwise encode it as a string. An opening `{`, `[` or `"`
 does not commit an inferred parameter to JSON before its delimiter. These ambiguous parameters can
-still have parameter-sized output delays. NInfer does not apply defaults, enforce required fields,
+still have parameter-sized output delays. Xinfer does not apply defaults, enforce required fields,
 or perform recursive JSON Schema validation on this non-strict route.
 
 On Qwen's unconstrained route, string parameters preserve function/tool-call markers and balanced nested
@@ -326,7 +329,7 @@ GLM and Inkling-2-Mini render developer turns as system turns in place.
 Prompt-bearing JSON objects retain their received member order through request parsing and prompt
 rendering, including tool schemas and historical tool inputs. Canonical model-origin tool arguments
 retain that member order in aggregate and streaming responses, so an unmodified replay reconstructs
-the same ordered tool call. NInfer does not canonicalize semantically equivalent JSON: if a client
+the same ordered tool call. Xinfer does not canonicalize semantically equivalent JSON: if a client
 reorders members, inserts defaults, or otherwise rewrites a tool object, the changed rendered input
 does not match the model-held endpoint and can reuse only an earlier exact checkpoint.
 Generated token segmentation can also differ from re-encoding the same text, limiting prefix reuse.
@@ -508,12 +511,12 @@ request to repeat a marker.
 
 These fields are optimization hints. A legal boundary that cannot be represented as an exact
 rendered-token frontier is ignored without changing prompt content. `prompt_cache_key` is not an
-Engine session key or prefix identity. Valid TTL/retention values are accepted, but NInfer does not
+Engine session key or prefix identity. Valid TTL/retention values are accepted, but Xinfer does not
 promise their wall-clock residency; physical retention follows the resource scheduler.
 
 ## OpenAI Responses Core
 
-NInfer implements the typed-Item and semantic-event core of the OpenAI
+Xinfer implements the typed-Item and semantic-event core of the OpenAI
 [Responses API](https://developers.openai.com/api/reference/resources/responses/overview). All
 supported model instances use this same adapter and Engine route. It is intentionally not
 advertised as full parity with OpenAI-hosted tools, durable cloud storage, background jobs,
@@ -553,7 +556,7 @@ wire response contains typed `output` Items.
 
 ### Create request fields
 
-| Field | NInfer Responses Core contract |
+| Field | Xinfer Responses Core contract |
 |---|---|
 | `model` | required non-empty string; must equal the artifact-derived public model ID or explicit `--model-id` override |
 | `input` | string or typed Item array; it may be omitted or empty only when `previous_response_id` already supplies a user query |
@@ -573,7 +576,7 @@ wire response contains typed `output` Items.
 | `tools` | direct function definitions or namespace groups containing function definitions; see below |
 | `tool_choice` | `auto`, `none`, `required`, a named function, or function-only `allowed_tools` with mode `auto`/`required`; namespaced selection carries both `namespace` and `name` |
 | `parallel_tool_calls` | `true` by default; `false` enforces at most one call |
-| `max_tool_calls` | non-negative integer accepted as a hosted-tool no-op; NInfer does not execute hosted tools |
+| `max_tool_calls` | non-negative integer accepted as a hosted-tool no-op; Xinfer does not execute hosted tools |
 | `truncation` | omitted or `disabled`; overlong input fails instead of silently dropping Items |
 | `top_logprobs` | omitted or `0` |
 | `service_tier` | omitted, `auto`, or `default`; the response reports `default` |
@@ -596,7 +599,7 @@ String `input` is normalized to one user `message` with an `input_text` part. Ar
 | `output_text` | assistant-message replay part containing string `text` |
 | `refusal` | assistant-message replay part; its text enters assistant history |
 | `input_image` | user- or assistant-message part with HTTP(S) or data-URI `image_url`; detail omitted or `auto`; requires server `--vision` |
-| `input_video` | NInfer extension with HTTP(S) or data-URI `video_url`; requires server `--vision` |
+| `input_video` | Xinfer extension with HTTP(S) or data-URI `video_url`; requires server `--vision` |
 | `reasoning` | raw replay Item with `reasoning_text` content; summary/encrypted metadata may accompany raw text but cannot replace it |
 | `function_call` | completed assistant call with optional `id` and namespace, plus required `call_id`, `name`, and JSON-object string `arguments` |
 | `function_call_output` | completed result with required `call_id` and optional matching name/namespace assertion; `output` may be a string or a non-empty array of `input_text`/`input_image` parts |
@@ -656,12 +659,12 @@ They may also be grouped in a Responses namespace:
 }
 ```
 
-NInfer gives each namespace/function pair a distinct internal Engine identity and restores the
+Xinfer gives each namespace/function pair a distinct internal Engine identity and restores the
 separate `namespace` and `name` fields in aggregate output, SSE events, and replayed Items. The same
 function name may therefore appear in different namespaces. Namespace members remain ordinary
 client-executed functions; this does not add a remote MCP executor.
 
-NInfer renders these definitions through the model template and parses model output into separate
+Xinfer renders these definitions through the model template and parses model output into separate
 `function_call` output Items. Each output has a protocol Item `id` (`fc_...`) and a distinct
 `call_id` (`call_...`). The client executes the function and sends a `function_call_output` Item in
 a later request. Selection and strict argument enforcement follow the common tool contract above.
@@ -672,7 +675,7 @@ caller restrictions that exclude direct invocation remain unsupported.
 ### Response object and usage
 
 A terminal wire response has `object: "response"`, one of `completed`, `incomplete`, or
-`cancelled` in `status`, and a typed `output` array. NInfer may emit:
+`cancelled` in `status`, and a typed `output` array. Xinfer may emit:
 
 - a `reasoning` Item containing raw `reasoning_text` and an empty summary;
 - an assistant `message` containing an `output_text` part;
@@ -815,14 +818,14 @@ Assistant prefill cannot contain media, Thinking, or tool calls and cannot start
 enabled.
 
 Claude Code may place its attribution metadata in the first block of a top-level System array. If
-that block is a text block beginning exactly with `x-anthropic-billing-header:`, NInfer consumes the
+that block is a text block beginning exactly with `x-anthropic-billing-header:`, Xinfer consumes the
 whole block before token counting, prompt preparation, and cache identity construction. The rule is
 positional: a string-form System value, a later array block, or an inline System message with the
 same text remains ordinary prompt content. A `cache_control` marker attached to the consumed block
 is consumed with it rather than moved to adjacent content.
 
 `max_tokens` is optional for local clients and otherwise uses `--max-tokens`; a positive
-value is the complete output budget. `max_tokens:0` is rejected because NInfer does not expose a
+value is the complete output budget. `max_tokens:0` is rejected because Xinfer does not expose a
 completed zero-output cache-prewarm lifecycle. `temperature`, `top_p`, `top_k`, and
 `stop_sequences` enter Engine execution. A matched custom stop is returned as
 `stop_reason:"stop_sequence"` together with the actual `stop_sequence`; context exhaustion returns
@@ -835,8 +838,8 @@ Thinking is returned with an opaque compatibility signature; SSE emits its `sign
 before closing the block. Request lowering reconstructs the local prompt from the visible
 `thinking` text and treats `signature` as non-semantic transport metadata, so retained history
 remains usable across serve restarts.
-`display:"omitted"` is rejected because NInfer cannot provide Anthropic's
-encrypted hidden-reasoning restore semantics. `preserve_thinking` remains a NInfer extension for
+`display:"omitted"` is rejected because Xinfer cannot provide Anthropic's
+encrypted hidden-reasoning restore semantics. `preserve_thinking` remains an Xinfer extension for
 closed-turn reasoning history. `output_config.effort` passes its protocol-validated value to the
 selected template. `output_config.format` accepts JSON Schema output as described above.
 
@@ -863,7 +866,7 @@ breakpoint at the same target and TTL, conflicts at the same target with a diffe
 an available fifth slot when four different explicit targets already exist. TTL must be `5m` or
 `1h`; it is a protocol hint, not a wall-clock residency guarantee.
 
-NInfer maps representable boundaries to exact prompt frontiers and ignores a legal but
+Xinfer maps representable boundaries to exact prompt frontiers and ignores a legal but
 unrepresentable advisory boundary without changing the prompt. Reuse still requires exact rendered
 identity and can read an existing owner without another `cache_control`. Aggregate usage reports
 verified reused tokens in `cache_read_input_tokens` and leaves cache creation unknown. Streaming
@@ -910,7 +913,7 @@ curl http://127.0.0.1:8080/v1/models \
 ## Server options
 
 The shared [startup configuration reference](startup-configuration.md) owns every field, CLI
-spelling, default and override rule. `ninfer-serve --config FILE` reads TOML; explicit command-line
+spelling, default and override rule. `xinfer-serve --config FILE` reads TOML; explicit command-line
 settings override the file. The root [ninfer.example.toml](../ninfer.example.toml) includes all
 settings and can also be used by the CLI. Local TOML files are ignored by Git.
 
@@ -923,7 +926,7 @@ values; request fields override process settings. See [sampling defaults](cli.md
 Cache capacity and optional context-cost presets are described in the
 [startup reference](startup-configuration.md#context-and-memory).
 
-Run `./build/rtx5090-release/apps/ninfer-serve --help` for the exact option contract.
+Run `./build/rtx5090-release/bin/xinfer-serve --help` (or `.\build\rtx5080-win-dev\bin\xinfer-serve.exe --help` on Windows) for the exact option contract.
 
 Serve writes human-readable operational records to stderr using
 `YYYY-MM-DD HH:MM:SS.mmm  LEVEL  message`. Normal output covers material startup milestones,
@@ -1015,7 +1018,7 @@ rate(ninfer_spec_decode_accepted_tokens_total[1m])
 
 The handler copies published snapshots and formats them outside the Engine worker. Scraping does
 not reset counters or initiate device work. Detailed per-request records remain available through
-the JSONL log. Monitoring tools with engine-specific metric names need an NInfer adapter.
+the JSONL log. Monitoring tools with engine-specific metric names need an Xinfer adapter.
 
 ## Structured request log
 
@@ -1156,7 +1159,7 @@ and control work. `throughput.speculative` reports interval deltas for `proposed
 `drafted_tokens`, `accepted_tokens`, `rounds`, `bypass_steps`, and `fallback_steps`. Its `acceptance`
 is accepted tokens divided by verified drafts, or `null` when no drafts were verified. Aggregate
 token/s also depends on speculative acceptance. For decode cost at a particular actual batch size,
-use [ninfer_bench](../bench/README.md#engine-微测).
+use [ninfer_bench](../bench/README.md#engine-microbenchmarks).
 
 By default the server persistently reports aggregate activity every five seconds. `prefill` counts
 prompt suffix tokens actually computed during the interval, excluding prefix-cache hits; `decode`
@@ -1252,7 +1255,7 @@ a following compatible turn can reuse it. Output-limit and context-capacity fini
 `length`/ `max_tokens`; ordinary model or string stops map to `stop`/ `end_turn`.
 
 Function tools are rendered into the model prompt and generated calls are parsed into protocol
-responses. NInfer does not execute tools. Tool framing and argument constraints follow the
+responses. Xinfer does not execute tools. Tool framing and argument constraints follow the
 [Tool constraints](#tool-constraints) contract.
 
 Prompt-token usage includes chat-template and expanded media tokens. Generated-token usage comes
