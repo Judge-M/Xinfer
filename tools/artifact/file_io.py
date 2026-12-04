@@ -3,10 +3,58 @@
 from __future__ import annotations
 
 import os
+import threading
 
 IO_CHUNK_BYTES = 8 * 1024 * 1024
 WRITEBACK_BYTES = 64 * 1024 * 1024
 _PAGE_BYTES = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+BINARY_RDONLY = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+_IO_LOCK = threading.RLock()
+
+
+def pread(fd: int, count: int, offset: int) -> bytes:
+    """Positioned binary read portable across POSIX and Windows."""
+    if hasattr(os, "pread"):
+        return os.pread(fd, count, offset)
+    with _IO_LOCK:
+        os.lseek(fd, offset, os.SEEK_SET)
+        chunks: list[bytes] = []
+        remaining = count
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+
+def pread_into(fd: int, buf: bytearray | memoryview, offset: int) -> int:
+    """Positioned read into a preallocated buffer, portable across POSIX and Windows."""
+    if hasattr(os, "preadv"):
+        return os.preadv(fd, [buf], offset)
+    view = memoryview(buf).cast("B")
+    total = len(view)
+    done = 0
+    with _IO_LOCK:
+        os.lseek(fd, offset, os.SEEK_SET)
+        while done < total:
+            chunk = os.read(fd, total - done)
+            if not chunk:
+                break
+            n = len(chunk)
+            view[done : done + n] = chunk
+            done += n
+    return done
+
+
+def pwrite(fd: int, data: bytes | bytearray | memoryview, offset: int) -> int:
+    """Positioned binary write portable across POSIX and Windows."""
+    if hasattr(os, "pwrite"):
+        return os.pwrite(fd, data, offset)
+    with _IO_LOCK:
+        os.lseek(fd, offset, os.SEEK_SET)
+        return os.write(fd, data)
 
 
 def discard_cached_pages(fd: int, offset: int = 0, count: int | None = None) -> None:

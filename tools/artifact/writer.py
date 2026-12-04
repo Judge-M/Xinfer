@@ -19,7 +19,7 @@ from .framing import (
     XINFER_PART_MAGIC,
 )
 from .layouts import align_up
-from .file_io import IO_CHUNK_BYTES, Writeback
+from .file_io import IO_CHUNK_BYTES, pwrite, Writeback
 from .schema import (
     ArtifactError,
     ArtifactObject,
@@ -192,7 +192,7 @@ class ArtifactWriter:
     def _write_file(self, fd: int, offset: int, data: bytes | memoryview) -> None:
         view = memoryview(data).cast("B")
         while view:
-            count = os.pwrite(fd, view[:IO_CHUNK_BYTES], offset)
+            count = pwrite(fd, view[:IO_CHUNK_BYTES], offset)
             if count <= 0:
                 raise OSError(f"short write at file offset {offset}")
             view = view[count:]

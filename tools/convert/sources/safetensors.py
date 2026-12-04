@@ -12,7 +12,7 @@ import struct
 
 import torch
 
-from tools.artifact.file_io import discard_cached_pages
+from tools.artifact.file_io import BINARY_RDONLY, discard_cached_pages, pread_into
 from .logical import LogicalSource
 
 _DTYPES = {
@@ -121,7 +121,7 @@ class SafetensorsSource:
             _, fd = self._fds.popitem(last=False)
             discard_cached_pages(fd)
             os.close(fd)
-        fd = os.open(path, os.O_RDONLY)
+        fd = os.open(path, BINARY_RDONLY)
         self._fds[path] = fd
         return fd
 
@@ -149,7 +149,7 @@ class SafetensorsSource:
         fd = self._file(info.file)
         offset = info.offset + begin * word_bytes
         raw = bytearray(count)
-        if os.preadv(fd, [raw], offset) != count:
+        if pread_into(fd, raw, offset) != count:
             raise ValueError(f"{name}: short source read")
         self.bytes_read += count
         discard_cached_pages(fd, offset, count)
