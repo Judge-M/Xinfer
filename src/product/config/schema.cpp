@@ -11,7 +11,7 @@ namespace ninfer::product::config_detail {
 namespace {
 
 constexpr FieldSpec kFields[] = {
-    {Field::ModelPath, "model.path", "", "", "FILE", "Model artifact (.ninfer).", Scope::Common},
+    {Field::ModelPath, "model.path", "", "", "FILE", "Model artifact (.xinfer / .ninfer).", Scope::Common},
     {Field::ChatTemplate, "model.chat_template", "--chat-template", "", "FILE",
      "Chat template override; empty uses the artifact."},
     {Field::Vision, "model.vision", "--vision", "--no-vision", "", "Load Vision resources."},

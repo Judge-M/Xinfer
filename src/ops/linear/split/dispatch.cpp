@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <ranges>
 #include <stdexcept>
+#include <string>
 
 namespace ninfer::ops::detail::linear_split {
 namespace {
@@ -15,7 +16,19 @@ const SplitShape& match(std::span<const SplitShape* const> shapes, ProjectionPro
             (!weights.second || weights.second->k == shape->input_rows) &&
             std::ranges::equal(shape->segments, rows))
             return *shape;
-    throw std::invalid_argument("linear_split: unsupported parent geometry or output segmentation");
+    std::string detail = "n=" + std::to_string(weights.first.n) +
+                         " k=" + std::to_string(weights.first.k);
+    if (weights.second) detail += " n2=" + std::to_string(weights.second->n);
+    detail += " rows=[";
+    bool first = true;
+    for (const auto r : rows) {
+        if (!first) detail += ",";
+        detail += std::to_string(r);
+        first = false;
+    }
+    detail += "]";
+    throw std::invalid_argument(
+        "linear_split: unsupported parent geometry or output segmentation (" + detail + ")");
 }
 
 const SplitShape& select(ProjectionProfile weights, const auto& rows) {
@@ -72,7 +85,9 @@ const SplitShape& select(ProjectionProfile weights, const auto& rows) {
             &kQ8SplitN8192K2560,  &kQ8SplitN6144K2560,  &kQ8SplitN12288K4096,
 #endif
             &kQ8SplitN12288K2560, &kQ8SplitN16384K2560, &kQ8SplitN9216K2048,
-            &kQ8SplitN6144K2048,  &kQ8SplitN6144K5120,  &kQ8SplitN12288K2048};
+            &kQ8SplitN6144K2048,  &kQ8SplitN6144K5120,  &kQ8SplitN12288K2048,
+            &kQ8SplitN8192K2048,  &kQ8SplitN1664K2048,  &kQ8SplitN9856K2048,
+            &kQ8SplitN1152K2048};
         return match(shapes, weights, rows);
     }
     case QType::FP8_E4M3FN_ROW_BF16: {

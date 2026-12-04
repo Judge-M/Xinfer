@@ -8,7 +8,9 @@ inline constexpr int kWidth = 2560, kRank = 320;
 inline constexpr int kResidualWidth = kWidth * kStreams;
 enum class Kind { Block, Final };
 
-constexpr int down_rows(Kind kind) { return kRank + (kind == Kind::Block ? kStreams : 0); }
+constexpr int down_rows(Kind kind, int rank = kRank) {
+    return rank + (kind == Kind::Block ? kStreams : 0);
+}
 
 struct Weights {
     Kind kind;
@@ -23,7 +25,11 @@ struct Operands {
     void* output;
     float* injection;
     std::int32_t columns;
+    int width = kWidth;
+    int rank  = kRank;
 };
+
+int resolve_width(Weights weights);
 
 void describe_weights(Weights weights);
 void validate_interval(std::int32_t first, std::int32_t last);

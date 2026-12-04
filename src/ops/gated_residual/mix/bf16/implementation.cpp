@@ -13,8 +13,8 @@ void execute(Weights weights, const Tensor& normalized, MemoryArena& workspace, 
     const auto o = validate(weights, normalized, output, injection, execution);
     const auto p = select_plan(weights.kind, o.columns);
     auto scope   = workspace.scope();
-    const auto scratch =
-        allocate_workspace(workspace, layout(weights.kind, o.columns, split_factor(p.down)));
+    const auto scratch = allocate_workspace(
+        workspace, layout(weights.kind, o.columns, split_factor(p.down), o.rank));
     validate_scratch(weights, normalized, output, injection, scratch.storage);
     launch(weights.kind, o, p, scratch, execution);
 }

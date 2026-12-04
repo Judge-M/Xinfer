@@ -58,6 +58,7 @@ std::span<const io::FileView> Table::files() const noexcept { return impl_->back
 
 TableGeometry Table::geometry() const noexcept {
     TableGeometry out{impl_->max_segments};
+    out.row_elements = impl_->parameters.row_elements;
     for (const auto file : files()) {
         out.memory_alignment = std::max(out.memory_alignment, std::size_t(file.memory_alignment));
         out.read_alignment   = std::max({out.read_alignment, std::size_t(file.offset_alignment),

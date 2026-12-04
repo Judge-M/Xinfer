@@ -659,7 +659,7 @@ ParsedLaunchOptions parse_launch_options(int argc, char** argv, EntryPoint entry
 
 std::string startup_usage_text(std::string_view executable, EntryPoint entry) {
     std::ostringstream out;
-    out << "usage: " << executable << " [--config FILE] [model.ninfer] [options]\n\n"
+    out << "usage: " << executable << " [--config FILE] [model.xinfer|model.ninfer] [options]\n\n"
         << "Command-line values override TOML settings. See ninfer.example.toml.\n"
         << "Configuration is logged automatically before startup.\n";
     std::string_view previous;

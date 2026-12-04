@@ -115,7 +115,7 @@ void launch(const SparseGqaInput<Ragged>& arguments, SparseGqaPlan plan,
 } // namespace
 
 template <class Arguments>
-void launch_sparse_gqa_instance(Arguments a, KvCacheStorage storage, int kv_heads,
+void launch_sparse_gqa_instance(Arguments a, KvCacheStorage storage, int kv_heads, int,
                                 SparseGqaPlan plan, SparseGqaLaunchPlan selected, int queries,
                                 CudaExecutionView execution) {
     constexpr bool Ragged = std::is_same_v<Arguments, RaggedSparseGqaArguments>;
@@ -153,9 +153,10 @@ void launch_sparse_gqa_instance(Arguments a, KvCacheStorage storage, int kv_head
     }
 }
 
-template void launch_sparse_gqa_instance(SparseGqaArguments, KvCacheStorage, int, SparseGqaPlan,
-                                         SparseGqaLaunchPlan, int, CudaExecutionView);
-template void launch_sparse_gqa_instance(RaggedSparseGqaArguments, KvCacheStorage, int,
+template void launch_sparse_gqa_instance(SparseGqaArguments, KvCacheStorage, int, int,
+                                         SparseGqaPlan, SparseGqaLaunchPlan, int,
+                                         CudaExecutionView);
+template void launch_sparse_gqa_instance(RaggedSparseGqaArguments, KvCacheStorage, int, int,
                                          SparseGqaPlan, SparseGqaLaunchPlan, int,
                                          CudaExecutionView);
 

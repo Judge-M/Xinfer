@@ -20,13 +20,21 @@ constexpr ShapeEntry shape(ShapeSelector select) {
     return {Geometry::kOutputRows, Geometry::kInputRows, select};
 }
 
+Q8Launch select_q8_k2048_default(std::int32_t tokens) {
+    if (tokens <= 13) return launch_q8_a16_simt_r8_t4;
+    if (tokens <= 128) return launch_q8_a16_mma_r32_t128;
+    return launch_q8_a16_mma_r64_t128;
+}
+
 constexpr std::array kShapes{
 #if NINFER_TARGET_SPARK
     shape<Q8N4096K16384>(select_q8_n4096_k16384), shape<Q8N4096K1024>(select_q8_n4096_k1024),
     shape<Q8N4096K4096>(select_q8_n4096_k4096),   shape<Q8N12288K4096>(select_q8_n12288_k4096),
     shape<Q8N2560K3072>(select_q8_n2560_k3072),   shape<Q8N8192K2560>(select_q8_n8192_k2560),
 #endif
-    shape<Q8N1024K2048>(select_q8_n1024_k2048),   shape<Q8N1024K5120>(select_q8_n1024_k5120),
+    shape<Q8N1024K2048>(select_q8_n1024_k2048),   shape<Q8N1152K2048>(select_q8_k2048_default),
+    shape<Q8N2048K2048>(select_q8_k2048_default), shape<Q8N10240K2048>(select_q8_k2048_default),
+    shape<Q8N1024K5120>(select_q8_n1024_k5120),
     shape<Q8N2048K4096>(select_q8_n2048_k4096),   shape<Q8N2048K4608>(select_q8_n2048_k4608),
     shape<Q8N2048K16384>(select_q8_n2048_k16384), shape<Q8N2560K6144>(select_q8_n2560_k6144),
     shape<Q8N4608K4608>(select_q8_n4608_k4608),   shape<Q8N5120K4608>(select_q8_n5120_k4608),

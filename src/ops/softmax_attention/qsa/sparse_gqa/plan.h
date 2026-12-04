@@ -64,8 +64,8 @@ struct SparseGqaWorkspace {
 
 template <class Arguments>
 void launch_sparse_gqa_instance(Arguments arguments, KvCacheStorage storage, int kv_heads,
-                                SparseGqaPlan plan, SparseGqaLaunchPlan launch, int queries,
-                                CudaExecutionView execution);
+                                int query_heads, SparseGqaPlan plan, SparseGqaLaunchPlan launch,
+                                int queries, CudaExecutionView execution);
 
 void launch_sparse_gqa(const Tensor& query, const Tensor& gate,
                        const ConstPagedKVBatchLayerView& cache, const QsaBatchView& batch,

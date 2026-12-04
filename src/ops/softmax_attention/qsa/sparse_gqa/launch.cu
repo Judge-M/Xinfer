@@ -55,7 +55,8 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate,
             NINFER_TARGET_RTX5090 && bucket > ContextBucket::K2 && launch.splits > 1;
         launch_sparse_gqa_instance(
             RaggedSparseGqaArguments{a, i32(*token_to_seq), window_queries, adjacent},
-            cache.storage, cache.num_kv_heads, plan, launch, window_queries, execution);
+            cache.storage, cache.num_kv_heads, query.ne[1], plan, launch, window_queries,
+            execution);
     } else {
         const auto queries = std::int64_t(a.tokens) * a.batch;
         for (a.begin = 0; a.begin < queries; a.begin += kSparseGqaSlab) {
@@ -63,8 +64,8 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate,
             const auto selected_launch =
                 select_sparse_gqa_launch(cache.storage, cache.num_kv_heads, bucket, plan, n,
                                          a.batch, execution.multiprocessor_count(), vector_cache);
-            launch_sparse_gqa_instance(a, cache.storage, cache.num_kv_heads, plan, selected_launch,
-                                       n, execution);
+            launch_sparse_gqa_instance(a, cache.storage, cache.num_kv_heads, query.ne[1], plan,
+                                       selected_launch, n, execution);
         }
     }
     CUDA_CHECK(cudaGetLastError());

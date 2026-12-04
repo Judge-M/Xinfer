@@ -6,6 +6,9 @@
 namespace ninfer::ops::detail {
 
 using Q8N1024K2048   = Q8LinearGeometry<1024, 2048>;
+using Q8N1152K2048   = Q8LinearGeometry<1152, 2048>;
+using Q8N2048K2048   = Q8LinearGeometry<2048, 2048>;
+using Q8N10240K2048  = Q8LinearGeometry<10240, 2048>;
 using Q8N1024K5120   = Q8LinearGeometry<1024, 5120>;
 using Q8N2048K4096   = Q8LinearGeometry<2048, 4096>;
 using Q8N2048K4608   = Q8LinearGeometry<2048, 4608>;

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
 #include <stdexcept>
 
 namespace ninfer {
@@ -104,11 +105,12 @@ ExpertCacheRequirements describe_expert_cache(std::span<const ExpertBankSource> 
             const auto validate_upload = [](const WeightBankView& matrix, CudaHostView upload) {
                 validate_memory(upload.host);
                 if (upload.host.data != matrix.parent->data ||
-                    upload.host.bytes < matrix.parent->geometry.bytes || !upload.host.host_pinned ||
-                    upload.host.device != Device::cpu() || !upload.device_address ||
-                    upload.cuda_device.type() != DeviceType::CUDA) {
+                    upload.host.bytes < matrix.parent->geometry.bytes ||
+                    upload.host.device != Device::cpu() ||
+                    upload.cuda_device.type() != DeviceType::CUDA ||
+                    (upload.host.host_pinned && !upload.device_address)) {
                     throw std::invalid_argument(
-                        "Host expert source requires registered transfer backing");
+                        "Host expert source requires registered or staged transfer backing");
                 }
             };
             validate_upload(bank.gate_up, bank.gate_up_upload);
@@ -140,17 +142,18 @@ struct ExpertCache::Impl {
     };
 
     struct Slot {
-        PinnedHostBuffer index_snapshot;
-        CudaHostView index_source;
+        PinnedHostBuffer index_snapshot, data_staging;
+        CudaHostView index_source, data_staging_view;
         CudaHostCopyBatch data_copies, index_copies;
         CudaCompletionEvent done;
         std::size_t payload_bytes = 0;
         bool pending              = false;
         std::uint64_t generation = 0, wait_epoch = 0;
 
-        Slot(const ExpertCacheRequirements& req, const DeviceContext& ctx)
-            : index_snapshot(req.offset_bytes),
+        Slot(const ExpertCacheRequirements& req, const DeviceContext& ctx, std::size_t staging_bytes)
+            : index_snapshot(req.offset_bytes), data_staging(staging_bytes),
               index_source(index_snapshot.cuda_view(ctx.device())),
+              data_staging_view(data_staging.cuda_view(ctx.device())),
               data_copies(ctx.device(), req.config.max_batch_copies),
               index_copies(ctx.device(), req.entry_count), done(ctx) {}
     };
@@ -182,7 +185,8 @@ struct ExpertCache::Impl {
     std::uint64_t acquire_epoch = 0, writer_epoch = 0;
     std::size_t next_slot = 0;
     ExpertCacheUsage counters;
-    bool failed = false;
+    bool has_unpinned_source = false;
+    bool failed              = false;
 
     Impl(std::span<const ExpertBankSource> input, const ExpertCacheRequirements& req,
          const DeviceContext& ctx, CudaExecutionView upload, std::span<const ExpertPlacement> fixed)
@@ -191,6 +195,14 @@ struct ExpertCache::Impl {
           pool(ctx.device(), requirements.config.capacity_bytes),
           offsets(ctx.device(), requirements.offset_bytes),
           divisors(ctx.device(), requirements.divisor_bytes) {
+        for (std::size_t b = 0; b < sources.size(); ++b) {
+            if (!requirements.banks[b].resident &&
+                (!sources[b].gate_up_upload.host.host_pinned ||
+                 !sources[b].down_upload.host.host_pinned)) {
+                has_unpinned_source = true;
+                break;
+            }
+        }
         // The description is a capacity promise; execution recomputes it from the actual sources.
         if (req != requirements) {
             throw std::invalid_argument("expert cache requirements differ from sources");
@@ -256,8 +268,12 @@ struct ExpertCache::Impl {
             }
         }
         if (requirements.entry_count) {
+            const std::size_t staging_bytes =
+                has_unpinned_source
+                    ? std::min<std::size_t>(requirements.config.max_batch_bytes, 16ULL * 1024 * 1024)
+                    : 0;
             for (std::uint32_t i = 0; i < requirements.config.upload_slots; ++i) {
-                slots.push_back(std::make_unique<Slot>(requirements, ctx));
+                slots.push_back(std::make_unique<Slot>(requirements, ctx, staging_bytes));
             }
         }
         for (std::uint32_t i = 0; i < requirements.config.max_in_flight_uses; ++i) {
@@ -463,10 +479,19 @@ struct ExpertCache::Impl {
             if (entry.copied >= plane_begin && entry.copied < plane_end &&
                 slot.payload_bytes < limit &&
                 slot.data_copies.size() < slot.data_copies.capacity()) {
-                const auto from  = entry.copied - plane_begin;
-                const auto count = std::min(bytes - from, limit - slot.payload_bytes);
+                const auto from     = entry.copied - plane_begin;
+                const auto count    = std::min(bytes - from, limit - slot.payload_bytes);
+                const auto src_view = [&]() -> CudaHostView {
+                    if (source.host.host_pinned) return source.subspan(offset + from, count);
+                    auto* dst_staging =
+                        static_cast<std::byte*>(slot.data_staging.data()) + slot.payload_bytes;
+                    std::memcpy(dst_staging,
+                                static_cast<const std::byte*>(source.host.data) + offset + from,
+                                count);
+                    return slot.data_staging_view.subspan(slot.payload_bytes, count);
+                }();
                 slot.data_copies.append(pool.span().subspan(entry.offset + target + from, count),
-                                        source.subspan(offset + from, count));
+                                        src_view);
                 entry.copied += count;
                 slot.payload_bytes += count;
             }
@@ -566,8 +591,9 @@ struct ExpertCache::Impl {
             const bool required_pending =
                 std::any_of(required.begin(), required.end(),
                             [&](auto i) { return entries[i].state != State::Published; });
-            const auto limit   = std::min(requirements.config.max_batch_bytes,
-                                          budget.max_bytes - result.submitted_bytes);
+            auto limit = std::min(requirements.config.max_batch_bytes,
+                                  budget.max_bytes - result.submitted_bytes);
+            if (has_unpinned_source) limit = std::min(limit, slot.data_staging_view.host.bytes);
             slot.payload_bytes = 0;
             slot.data_copies.clear();
             bool whole_experts = true;
@@ -597,7 +623,7 @@ struct ExpertCache::Impl {
                     if (!append(i, true)) break;
                 }
             }
-            const bool affine = whole_experts && affine_batch();
+            const bool affine = !has_unpinned_source && whole_experts && affine_batch();
             counters.planning_nanoseconds += std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                  std::chrono::steady_clock::now() - planning_start)
                                                  .count();

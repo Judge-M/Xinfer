@@ -297,6 +297,17 @@ void feed_token_bytes(DecoderState& state, std::string_view bytes, const StopPol
     feed_decoded_text(state, text, policy, emitted, committed_tokens, best_match);
 }
 
+std::string_view visible_token_bytes(const DecoderState& state,
+                                     const ninfer::text::DecodedTokenView& decoded,
+                                     bool preserve_special) noexcept {
+    // Allow special reasoning-close tokens (such as Qwen4's </think>) to close reasoning mode
+    // before stripping other special tokens in non-raw presentation mode.
+    const bool is_reasoning_close = state.in_reasoning && !state.reasoning_close.empty() &&
+                                    decoded.bytes == state.reasoning_close;
+    return (!preserve_special && decoded.special && !is_reasoning_close) ? std::string_view{}
+                                                                         : decoded.bytes;
+}
+
 void terminalize(DecoderState& state, const StopPolicy& policy, DecodedOutput& emitted,
                  std::uint32_t committed_tokens) {
     if (!state.utf8_pending.empty()) {
@@ -699,7 +710,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
 
         StopMatch match;
         const std::string_view bytes =
-            !impl_->preserve_special && decoded.special ? std::string_view{} : decoded.bytes;
+            visible_token_bytes(impl_->preview_state, decoded, impl_->preserve_special);
         feed_token_bytes(impl_->preview_state, bytes, impl_->policy, impl_->preview_output, count,
                          &match);
 
@@ -810,7 +821,7 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
         if (impl_->preview_state.in_reasoning) { ++impl_->preview_state.reasoning_tokens; }
         feed_semantic_thinking(impl_->preview_semantic, decoded.bytes);
         const std::string_view presentation_bytes =
-            !impl_->preserve_special && decoded.special ? std::string_view{} : decoded.bytes;
+            visible_token_bytes(impl_->preview_state, decoded, impl_->preserve_special);
         feed_token_bytes(impl_->preview_state, presentation_bytes, impl_->policy,
                          impl_->preview_output, static_cast<std::uint32_t>(index + 1), nullptr);
     }

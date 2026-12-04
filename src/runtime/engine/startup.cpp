@@ -14,6 +14,7 @@
 #endif
 
 #include <atomic>
+#include <cctype>
 #include <stdexcept>
 
 namespace ninfer::runtime {
@@ -24,8 +25,12 @@ void validate_options(const EngineOptions& options) {
     if (options.artifact_path.empty()) {
         throw std::invalid_argument("Engine artifact_path must not be empty");
     }
-    if (options.artifact_path.extension() != ".ninfer") {
-        throw std::invalid_argument("NInfer accepts only .ninfer artifacts");
+    auto ext = options.artifact_path.extension().string();
+    for (char& ch : ext) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (ext != ".ninfer" && ext != ".xinfer") {
+        throw std::invalid_argument("Xinfer accepts only .xinfer or .ninfer artifacts");
     }
     if (options.max_context == 0) {
         throw std::invalid_argument("Engine max_context must be nonzero");

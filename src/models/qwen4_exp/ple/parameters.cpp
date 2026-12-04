@@ -19,12 +19,21 @@ LookupParameters load_lookup_parameters(const artifact::Reader& reader,
     if (table.parts.empty()) throw ArtifactError("PLE table has no shards");
     LookupParameters result{};
     result.shards.reserve(table.parts.size());
+    result.row_elements = 0;
     for (const auto& part : table.parts) {
         const auto& geometry = reader.geometry(part.object);
         if (geometry.format != QType::NF4_G16_E4M3FN ||
             geometry.layout != QuantLayout::RowPagedG16_4K || geometry.shape.size() != 2 ||
-            geometry.shape[1] != kRowElements || part.begin || part.end != geometry.elements) {
-            throw ArtifactError("PLE requires complete NF4 shards with width 160");
+            geometry.shape[1] > kMaxRowElements ||
+            !valid_ple_row_elements(static_cast<std::uint32_t>(geometry.shape[1])) || part.begin ||
+            part.end != geometry.elements) {
+            throw ArtifactError("PLE requires complete NF4 shards with supported row width");
+        }
+        const auto width = static_cast<std::uint32_t>(geometry.shape[1]);
+        if (!result.row_elements) {
+            result.row_elements = width;
+        } else if (result.row_elements != width) {
+            throw ArtifactError("PLE shards must share one consistent row width");
         }
         result.rows = checked_add(result.rows, geometry.shape[0], "PLE rows");
         std::array<std::byte, 4> word{};
@@ -38,7 +47,7 @@ LookupParameters load_lookup_parameters(const artifact::Reader& reader,
         result.shards.push_back({part.object, geometry, result.rows, divisor});
     }
     if (result.rows > std::numeric_limits<std::uint32_t>::max() ||
-        checked_mul(result.rows, kRowElements, "PLE elements") != table.elements) {
+        checked_mul(result.rows, result.row_elements, "PLE elements") != table.elements) {
         throw ArtifactError("PLE table logical extent is inconsistent");
     }
     if (controls.size() != 280) throw ArtifactError("invalid PLE hash controls resource");

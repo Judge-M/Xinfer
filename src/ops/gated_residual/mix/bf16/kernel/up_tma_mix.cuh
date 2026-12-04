@@ -6,14 +6,17 @@
 #include <type_traits>
 
 namespace ninfer::ops::detail::hc::mix::bf16 {
+template <int Width = kWidth, int Rank = kRank>
 struct StripedTmaWeightAccess {
+    static constexpr int kResidual = Width * kStreams;
+
     template <class Schedule>
     static CUtensorMap map(const Bf16A16Operands& p) {
-        if (p.rows != kResidualWidth || p.k != kRank)
+        if (p.rows != kResidual || p.k != Rank)
             throw std::invalid_argument("hc_mix: invalid native striped Up geometry");
         CUtensorMap result{};
-        const std::uint64_t dimensions[]{64, kRank / 64, kWidth, kStreams};
-        const std::uint64_t strides[]{128, kRank * 2, std::uint64_t(kWidth) * kRank * 2};
+        const std::uint64_t dimensions[]{64, Rank / 64, Width, kStreams};
+        const std::uint64_t strides[]{128, Rank * 2, std::uint64_t(Width) * Rank * 2};
         const std::uint32_t box[]{64, Schedule::kBlockK / 64, Schedule::kBlockRows / kStreams,
                                   kStreams};
         const std::uint32_t steps[]{1, 1, 1, 1};
@@ -39,7 +42,9 @@ struct StripedTmaWeightAccess {
     }
 };
 
+template <int Width = kWidth, int Rank = kRank>
 struct TmaMixEpilogue {
+    static constexpr int kResidual      = Width * kStreams;
     static constexpr bool kTmaCollective = true;
     const __nv_bfloat16* normalized;
     template <class Schedule>
@@ -62,7 +67,7 @@ struct TmaMixEpilogue {
             if (FullTokens || token_begin + t < tokens) {
                 const int s = r / Features, d = feature_begin + r % Features;
                 const float z = __bfloat162float(
-                    normalized[std::int64_t(token_begin + t) * kResidualWidth + s * kWidth + d]);
+                    normalized[std::int64_t(token_begin + t) * kResidual + s * Width + d]);
                 partial[at(r, t)] = common::sigmoid_approx(value) * z;
             }
         };
@@ -110,7 +115,9 @@ struct TmaMixEpilogue {
     }
 };
 
+template <int Width = kWidth, int Rank = kRank>
 struct TmaPrefetchedMixEpilogue {
+    static constexpr int kResidual      = Width * kStreams;
     static constexpr bool kTmaCollective = true;
     const __nv_bfloat16* normalized;
     template <class Schedule>
@@ -148,8 +155,8 @@ struct TmaPrefetchedMixEpilogue {
                 if (FullTokens || token_begin + t < tokens) {
                     const int stream = r / Features, feature = feature_begin + r % Features;
                     words = common::load_vec<uint4>(normalized +
-                                                    std::int64_t(token_begin + t) * kResidualWidth +
-                                                    stream * kWidth + feature);
+                                                    std::int64_t(token_begin + t) * kResidual +
+                                                    stream * Width + feature);
                 }
                 common::store_vec(z_tile + z_at(r, t), words);
             }
@@ -214,7 +221,12 @@ struct TmaPrefetchedMixEpilogue {
     }
 };
 
-struct TmaEarlyMixEpilogue : TmaPrefetchedMixEpilogue {
+template <int Width = kWidth, int Rank = kRank>
+struct TmaEarlyMixEpilogue : TmaPrefetchedMixEpilogue<Width, Rank> {
+    using Base = TmaPrefetchedMixEpilogue<Width, Rank>;
+    template <class S>
+    using PreparedInputs = typename Base::template PreparedInputs<S>;
+
     template <class S, bool FullTokens>
     __device__ __forceinline__ PreparedInputs<S> prepare_tile(int row_begin, int token_begin, int,
                                                               int tokens) const {
@@ -229,8 +241,8 @@ struct TmaEarlyMixEpilogue : TmaPrefetchedMixEpilogue {
                 if (FullTokens || token_begin + t < tokens) {
                     const int stream = r / Features, feature = row_begin / kStreams + r % Features;
                     result.words[i] = common::load_vec<uint4>(
-                        normalized + std::int64_t(token_begin + t) * kResidualWidth +
-                        stream * kWidth + feature);
+                        this->normalized + std::int64_t(token_begin + t) * Base::kResidual +
+                        stream * Width + feature);
                 }
             }
         }

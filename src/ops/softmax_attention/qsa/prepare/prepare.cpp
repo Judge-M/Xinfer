@@ -90,8 +90,9 @@ void validate_queries(const detail::qsa::ViewValidation& v, const QsaProjectionV
                       QsaRawRecordWriteView records, const Tensor& query, const Tensor& index_query,
                       const RaggedSequenceView* ragged = nullptr,
                       const QsaTailStateView* after    = nullptr) {
-    const int tokens = p.key.ne[2], rows = p.key.ne[3],
-              query_heads = detail::qsa::registered_query_heads(p.key.ne[1]);
+    const int tokens = p.key.ne[2], rows = p.key.ne[3], kv_heads = p.key.ne[1],
+              query_heads = p.query.ne[1];
+    v.require(detail::qsa::supports_head_geometry(kv_heads, query_heads), "query/KV heads");
     v.dense(p.query, DType::BF16, {256, query_heads, tokens, rows}, 16, "query projection");
     v.dense(p.index_query, DType::BF16, {128, 4, tokens, rows}, 16, "index-query projection");
     v.dense(query, DType::BF16, {256, query_heads, tokens, rows}, 16, "query output");

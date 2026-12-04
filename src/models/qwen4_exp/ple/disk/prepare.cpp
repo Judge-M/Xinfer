@@ -12,13 +12,13 @@
 namespace ninfer::models::qwen4_exp::ple::disk {
 namespace {
 
-PrepareOptions checked_options(PrepareOptions options, std::span<const MemorySpan> outputs,
-                               std::int32_t eos) {
+PrepareOptions checked_options(const Table& table, PrepareOptions options,
+                               std::span<const MemorySpan> outputs, std::int32_t eos) {
     if (!options.max_positions || !options.max_rows || options.max_rows > options.max_positions ||
         options.max_positions > UINT32_MAX / kHeads || outputs.empty() ||
         outputs.size() > UINT32_MAX || eos < 0)
         throw std::invalid_argument("invalid PLE preparation capacity");
-    const auto bytes = std::size_t(options.max_positions) * kEmbeddingBytes;
+    const auto bytes = std::size_t(options.max_positions) * table.parameters().embedding_bytes();
     for (std::size_t i = 0; i < outputs.size(); ++i) {
         const auto output = outputs[i];
         validate_memory(output);
@@ -71,7 +71,8 @@ struct PrepareService::Impl {
 
     Impl(const Table& table, std::int32_t eos, PrepareOptions options,
          std::span<const MemorySpan> outputs)
-        : table(table), eos(eos), options(checked_options(std::move(options), outputs, eos)),
+        : table(table), eos(eos),
+          options(checked_options(table, std::move(options), outputs, eos)),
           windows(outputs.size()),
           reader(table, outputs.size(), this->options.max_positions * kHeads,
                  this->options.io_depth, this->options.cache_bytes) {
@@ -136,7 +137,8 @@ struct PrepareService::Impl {
             if (!w.bound && !w.cancelled) {
                 reader.begin(i,
                              {static_cast<std::uint16_t*>(w.output.data),
-                              std::size_t(w.tokens) * w.batch * kEmbeddingElements},
+                              std::size_t(w.tokens) * w.batch *
+                                  table.parameters().embedding_elements()},
                              w.required);
                 w.bound    = true;
                 w.promoted = w.required;
@@ -152,13 +154,14 @@ struct PrepareService::Impl {
                 w.promoted = true;
             }
             if (w.sealed && !w.seal_applied) {
+                const auto emb_elems = table.parameters().embedding_elements();
                 for (std::uint32_t b = 0; b < w.batch; ++b) {
                     const auto first = b * w.tokens + w.valid[b];
                     const auto end   = (b + 1) * w.tokens;
                     reader.cancel(i, first * kHeads, end * kHeads);
                     auto* output = static_cast<std::uint16_t*>(w.output.data);
-                    std::fill(output + std::size_t(first) * kEmbeddingElements,
-                              output + std::size_t(end) * kEmbeddingElements, 0);
+                    std::fill(output + std::size_t(first) * emb_elems,
+                              output + std::size_t(end) * emb_elems, 0);
                 }
                 w.seal_applied = true;
             }
@@ -392,7 +395,8 @@ HostEmbedding PrepareService::embedding(Ticket ticket) const {
         throw std::logic_error("PLE embedding is not HostReady");
     return {
         ticket,
-        w.output.subspan(0, std::size_t(w.tokens) * w.batch * kEmbeddingBytes),
+        w.output.subspan(0,
+                         std::size_t(w.tokens) * w.batch * impl_->table.parameters().embedding_bytes()),
         {w.tokens, w.batch, w.ragged ? std::span(&w.tokens, 1) : std::span(w.valid).first(w.batch),
          std::span(w.identities).first(w.logical_rows),
          w.ragged ? std::span(w.offsets).first(w.logical_rows) : std::span<const std::uint32_t>{}}};

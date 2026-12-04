@@ -79,11 +79,20 @@ struct DirectStorage14Engine::Impl {
 
     bool init_d3d12_and_fence() {
         int current_device = 0;
-        if (cudaGetDevice(&current_device) != cudaSuccess) return false;
+        if (cudaGetDevice(&current_device) != cudaSuccess) {
+            std::cerr << "[warning] ninfer: [directstorage] cudaGetDevice failed\n";
+            return false;
+        }
         cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, current_device) != cudaSuccess) return false;
+        if (cudaGetDeviceProperties(&prop, current_device) != cudaSuccess) {
+            std::cerr << "[warning] ninfer: [directstorage] cudaGetDeviceProperties failed\n";
+            return false;
+        }
 
-        if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&dxgi_factory)))) return false;
+        if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&dxgi_factory)))) {
+            std::cerr << "[warning] ninfer: [directstorage] CreateDXGIFactory2 failed\n";
+            return false;
+        }
 
         ComPtr<IDXGIAdapter1> matched;
         ComPtr<IDXGIAdapter1> adapter;
@@ -97,14 +106,21 @@ struct DirectStorage14Engine::Impl {
             adapter.Reset();
         }
         if (!matched) dxgi_factory->EnumAdapters1(0, &matched);
-        if (!matched) return false;
+        if (!matched) {
+            std::cerr << "[warning] ninfer: [directstorage] no DXGI adapter matched\n";
+            return false;
+        }
 
-        if (FAILED(D3D12CreateDevice(matched.Get(), D3D_FEATURE_LEVEL_11_0,
-                                     IID_PPV_ARGS(&d3d12_device)))) {
+        const HRESULT d3d_hr =
+            D3D12CreateDevice(matched.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d3d12_device));
+        if (FAILED(d3d_hr)) {
+            std::cerr << "[warning] ninfer: [directstorage] D3D12CreateDevice failed (hr=0x"
+                      << std::hex << static_cast<unsigned long>(d3d_hr) << std::dec << ")\n";
             return false;
         }
         if (FAILED(d3d12_device->CreateFence(0, D3D12_FENCE_FLAG_SHARED,
                                              IID_PPV_ARGS(&d3d12_fence)))) {
+            std::cerr << "[warning] ninfer: [directstorage] CreateFence failed\n";
             return false;
         }
         fence_value = 0;
@@ -113,6 +129,7 @@ struct DirectStorage14Engine::Impl {
         if (FAILED(d3d12_device->CreateSharedHandle(d3d12_fence.Get(), nullptr, GENERIC_ALL,
                                                     nullptr, &shared_fence)) ||
             !shared_fence) {
+            std::cerr << "[warning] ninfer: [directstorage] CreateSharedHandle(fence) failed\n";
             return false;
         }
         cudaExternalSemaphoreHandleDesc sem_desc{};
@@ -120,12 +137,28 @@ struct DirectStorage14Engine::Impl {
         sem_desc.handle.win32.handle = shared_fence;
         const cudaError_t cerr       = cudaImportExternalSemaphore(&cuda_fence_sem, &sem_desc);
         ::CloseHandle(shared_fence);
+        if (cerr != cudaSuccess) {
+            std::cerr << "[warning] ninfer: [directstorage] cudaImportExternalSemaphore failed: "
+                      << cudaGetErrorString(cerr) << "\n";
+        }
         return cerr == cudaSuccess;
     }
 
+    bool init_zstd_codec() {
+        if (zstd_codec) return true;
+        if (::LoadLibraryW(L"dstorage.dll") == nullptr) {
+            std::cerr << "[warning] ninfer: [directstorage] LoadLibraryW(dstorage.dll) failed: "
+                      << ::GetLastError() << "\n";
+            return false;
+        }
+        const HRESULT hr =
+            DStorageCreateCompressionCodec(DSTORAGE_COMPRESSION_FORMAT_ZSTD, 0,
+                                           IID_PPV_ARGS(&zstd_codec));
+        return SUCCEEDED(hr) && zstd_codec != nullptr;
+    }
+
     bool init_direct_storage() {
-        // dstorage.dll is delay-loaded; probe explicitly for clean diagnostics.
-        if (::LoadLibraryW(L"dstorage.dll") == nullptr) return false;
+        if (!init_zstd_codec()) return false;
 
         DSTORAGE_CONFIGURATION2 cfg{};
         cfg.DisableGpuDecompression = FALSE;
@@ -133,7 +166,10 @@ struct DirectStorage14Engine::Impl {
         cfg.CreatorID               = kNInferCreatorId;
         (void)DStorageSetConfiguration2(&cfg);
 
-        if (FAILED(DStorageGetFactory(IID_PPV_ARGS(&ds_factory))) || !ds_factory) return false;
+        if (FAILED(DStorageGetFactory(IID_PPV_ARGS(&ds_factory))) || !ds_factory) {
+            std::cerr << "[warning] ninfer: [directstorage] DStorageGetFactory failed\n";
+            return false;
+        }
 
         ds_factory->SetDebugFlags(DSTORAGE_DEBUG_SHOW_ERRORS);
         (void)ds_factory->SetStagingBufferSize(DSTORAGE_STAGING_BUFFER_SIZE_32MB);
@@ -148,6 +184,7 @@ struct DirectStorage14Engine::Impl {
         dev_desc.UsesGaclShuffleTransform = FALSE;
         if (FAILED(ds_factory->CreateQueue1(&dev_desc, IID_PPV_ARGS(&ds_device_queue))) ||
             !ds_device_queue) {
+            std::cerr << "[warning] ninfer: [directstorage] CreateQueue1(device) failed\n";
             return false;
         }
 
@@ -180,8 +217,6 @@ struct DirectStorage14Engine::Impl {
             return false;
         }
 
-        (void)DStorageCreateCompressionCodec(DSTORAGE_COMPRESSION_FORMAT_ZSTD, 0,
-                                             IID_PPV_ARGS(&zstd_codec));
         zstd_support = ds_device_queue->GetCompressionSupport(DSTORAGE_COMPRESSION_FORMAT_ZSTD);
         return true;
     }
@@ -362,8 +397,12 @@ DirectStorage14Engine& DirectStorage14Engine::instance() {
 }
 
 DirectStorage14Engine::DirectStorage14Engine() : impl_(std::make_unique<Impl>()) {
+    (void)impl_->init_zstd_codec();
     if (!impl_->init_d3d12_and_fence() || !impl_->init_direct_storage()) {
+        // Keep the standalone CPU Zstd codec alive even if GPU DirectStorage/D3D12 init fails.
+        auto kept_codec = std::move(impl_->zstd_codec);
         impl_->cleanup();
+        impl_->zstd_codec = std::move(kept_codec);
         return;
     }
     impl_->initialized.store(true, std::memory_order_release);
@@ -441,12 +480,23 @@ bool DirectStorage14Engine::compress_zstd(std::span<const std::byte> src,
 
 bool DirectStorage14Engine::decompress_zstd_cpu(std::span<const std::byte> src,
                                                 std::span<std::byte> dst) {
-    if (!impl_->zstd_codec || src.empty() || dst.empty()) return false;
+    if (!impl_->zstd_codec || src.empty() || dst.empty()) {
+        std::cerr << "[warning] ninfer: [directstorage] decompress_zstd_cpu precheck failed (codec="
+                  << (impl_->zstd_codec ? 1 : 0) << ", src=" << src.size()
+                  << ", dst=" << dst.size() << ")\n";
+        return false;
+    }
     std::lock_guard<std::mutex> lock(impl_->codec_mutex);
     std::size_t written = 0;
     const HRESULT hr    = impl_->zstd_codec->DecompressBuffer(src.data(), src.size(), dst.data(),
                                                               dst.size(), &written);
-    return SUCCEEDED(hr) && written == dst.size();
+    if (FAILED(hr) || written != dst.size()) {
+        std::cerr << "[warning] ninfer: [directstorage] DecompressBuffer failed hr=0x" << std::hex
+                  << static_cast<unsigned long>(hr) << std::dec << " written=" << written
+                  << " expected=" << dst.size() << " src=" << src.size() << "\n";
+        return false;
+    }
+    return true;
 }
 
 DirectStorageStatus DirectStorage14Engine::stream_to_device(

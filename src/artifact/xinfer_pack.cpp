@@ -14,6 +14,7 @@
 #include <random>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <variant>
 
 namespace ninfer::artifact {
@@ -41,13 +42,32 @@ bool contains_ci(std::string_view haystack, std::string_view needle) {
     return false;
 }
 
-bool is_compress_eligible(const Object& object) {
+std::unordered_set<std::string> collect_uncompressed_ids(const Directory& dir) {
+    std::unordered_set<std::string> excluded;
+    for (const auto& [param_name, binding] : dir.bindings) {
+        if (!contains_ci(param_name, "ple") && !contains_ci(param_name, "per_layer") &&
+            !contains_ci(param_name, "embed")) {
+            continue;
+        }
+        for (const auto& part : binding.parts) {
+            if (part.object.index < dir.objects.size()) {
+                excluded.insert(object_id(dir.objects[part.object.index]));
+            }
+        }
+    }
+    return excluded;
+}
+
+bool is_compress_eligible(const Object& object,
+                          const std::unordered_set<std::string>& excluded_ids) {
     if (!std::holds_alternative<TensorObject>(object)) return false;
     const auto& t = std::get<TensorObject>(object);
     if (t.bytes < 65536ULL) return false;
     // Keep random-access NVMe Disk PLE, host-pinned embeddings, and CSF tables raw 4K-aligned.
-    if (contains_ci(t.id, "ple") || contains_ci(t.id, "per_layer") ||
-        contains_ci(t.id, "embed") || t.layout.find("csf") != std::string::npos) {
+    if (excluded_ids.contains(t.id) || contains_ci(t.id, "ple") ||
+        contains_ci(t.id, "per_layer") || contains_ci(t.id, "embed") ||
+        t.layout == "row_paged_g16_4k_v1" || t.format == "nf4_g16_e4m3fn" ||
+        t.layout.find("csf") != std::string::npos) {
         return false;
     }
     return true;
@@ -162,12 +182,13 @@ XinferPackStats pack_xinfer(const std::filesystem::path& input_path,
         bool compress_eligible      = false;
     };
     std::vector<PlannedSpan> spans;
+    const auto excluded_ids = collect_uncompressed_ids(dir);
     std::uint64_t cursor = 0;
     for (std::size_t i = 0; i < dir.objects.size(); ++i) {
         const auto& obj        = dir.objects[i];
         const auto obj_begin   = object_offset(obj);
         const auto obj_end     = obj_begin + object_bytes(obj);
-        const bool eligible    = is_compress_eligible(obj);
+        const bool eligible    = is_compress_eligible(obj, excluded_ids);
         if (obj_begin > cursor) {
             // Keep inter-object padding attached to an uncompressed span.
             if (!spans.empty() && !spans.back().compress_eligible) {

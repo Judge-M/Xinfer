@@ -12,13 +12,14 @@ using FoldedUpSchedule =
 
 // Native rows s*H+d are gathered into four shared tiles. One CTA owns the complete four-stream
 // projection/mixing result. No weight repacking, global logits, contributions, or atomics.
-template <int Features, int Tokens>
+template <int Features, int Tokens, int Width = kWidth, int Rank = kRank>
 __launch_bounds__(FoldedUpSchedule<Features, Tokens>::kThreads) __global__
     void up_mma_mix_kernel(Operands o, const __nv_bfloat16* activation, int token_offset) {
     using S          = FoldedUpSchedule<Features, Tokens>;
     constexpr int BK = S::kBlockK, Rows = kStreams * Features, Stages = S::kStages;
-    static_assert(kWidth % Features == 0 && S::kMmaRows == 1 && S::kMmaTokens == 1);
-    const int feature_tiles = kWidth / Features;
+    constexpr int ResidualWidth = Width * kStreams;
+    static_assert(Width % Features == 0 && S::kMmaRows == 1 && S::kMmaTokens == 1);
+    const int feature_tiles = Width / Features;
     const int d0            = (int(blockIdx.x) % feature_tiles) * Features;
     const int token0        = token_offset + (int(blockIdx.x) / feature_tiles) * Tokens;
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
@@ -31,23 +32,23 @@ __launch_bounds__(FoldedUpSchedule<Features, Tokens>::kThreads) __global__
         auto* bs = b + slot * Tokens * BK;
         for (int i = tid; i < Rows * (BK / 8); i += S::kThreads) {
             const int row = i / (BK / 8), k8 = i % (BK / 8);
-            const int native_row = (row / Features) * kWidth + d0 + row % Features;
+            const int native_row = (row / Features) * Width + d0 + row % Features;
             common::cp_async<16, S::kWeightCache>(
                 as + row * BK + bf16_mma_shared_col<S>(row, k8 * 8),
-                static_cast<const __nv_bfloat16*>(o.up) + std::int64_t(native_row) * kRank +
+                static_cast<const __nv_bfloat16*>(o.up) + std::int64_t(native_row) * Rank +
                     group * BK + k8 * 8);
         }
         for (int i = tid; i < Tokens * (BK / 8); i += S::kThreads) {
             const int token = i / (BK / 8), k8 = i % (BK / 8);
             const bool valid = token0 + token < o.columns;
             const auto source =
-                valid ? std::int64_t(token0 + token) * kRank + group * BK + k8 * 8 : 0;
+                valid ? std::int64_t(token0 + token) * Rank + group * BK + k8 * 8 : 0;
             common::cp_async_zfill<16, S::kActivationCache>(
                 bs + token * BK + bf16_mma_shared_col<S>(token, k8 * 8), activation + source,
                 valid ? 16 : 0);
         }
     };
-    constexpr int groups = kRank / BK;
+    constexpr int groups = Rank / BK;
 #pragma unroll
     for (int slot = 0; slot < Stages; ++slot) {
         stage_inputs(slot, slot);
@@ -76,7 +77,7 @@ __launch_bounds__(FoldedUpSchedule<Features, Tokens>::kThreads) __global__
         const int s = r / Features, d = d0 + r % Features;
         if (token0 + t < o.columns) {
             const auto z            = __bfloat162float(static_cast<const __nv_bfloat16*>(
-                o.normalized)[std::int64_t(token0 + t) * kResidualWidth + s * kWidth + d]);
+                o.normalized)[std::int64_t(token0 + t) * ResidualWidth + s * Width + d]);
             contributions[at(r, t)] = common::sigmoid_approx(value) * z;
         }
     };
@@ -92,7 +93,7 @@ __launch_bounds__(FoldedUpSchedule<Features, Tokens>::kThreads) __global__
                 float sum = 0;
 #pragma unroll
                 for (int s = 0; s < kStreams; ++s) sum += contributions[at(s * Features + d, t)];
-                static_cast<__nv_bfloat16*>(o.output)[std::int64_t(token0 + t) * kWidth + d0 + d] =
+                static_cast<__nv_bfloat16*>(o.output)[std::int64_t(token0 + t) * Width + d0 + d] =
                     __float2bfloat16_rn(sum * 0.25F);
             }
         };

@@ -90,10 +90,11 @@ template <bool Ragged>
 using SparseGqaInput = std::conditional_t<Ragged, RaggedSparseGqaArguments, SparseGqaArguments>;
 
 // Head geometry stays constant through the contraction and output address calculations.
-template <int KvHeads, bool Ragged = false>
+template <int KvHeads, bool Ragged = false, int Ratio = (KvHeads == 4 ? 6 : 12)>
 struct SparseGqaKernelArguments : SparseGqaInput<Ragged> {
-    static constexpr int kv_heads = KvHeads, query_heads = HeadGeometry<KvHeads>::query_heads,
-                         ratio = HeadGeometry<KvHeads>::ratio;
+    static constexpr int kv_heads    = KvHeads,
+                         query_heads = HeadGeometry<KvHeads, Ratio>::query_heads,
+                         ratio       = HeadGeometry<KvHeads, Ratio>::ratio;
 
     __device__ static unsigned group_query(unsigned x) { return x / kv_heads; }
 
@@ -111,17 +112,18 @@ struct SparseGqaKernelArguments : SparseGqaInput<Ragged> {
 };
 
 // Split-minor blocks keep the partitions of one query near each other in a resident wave.
-template <bool Ragged, int KvHeads>
+template <bool Ragged, int KvHeads, int Ratio>
 __device__ __forceinline__ unsigned
-sparse_gqa_group_block(const SparseGqaKernelArguments<KvHeads, Ragged>& a, unsigned x) {
+sparse_gqa_group_block(const SparseGqaKernelArguments<KvHeads, Ragged, Ratio>& a, unsigned x) {
     if constexpr (Ragged)
         if (a.adjacent_splits) return x / a.splits;
     return x;
 }
 
-template <bool Ragged, int KvHeads>
-__device__ __forceinline__ int sparse_gqa_split(const SparseGqaKernelArguments<KvHeads, Ragged>& a,
-                                                unsigned x, unsigned y) {
+template <bool Ragged, int KvHeads, int Ratio>
+__device__ __forceinline__ int
+sparse_gqa_split(const SparseGqaKernelArguments<KvHeads, Ragged, Ratio>& a, unsigned x,
+                 unsigned y) {
     if constexpr (Ragged)
         if (a.adjacent_splits) return x % a.splits;
     return y;

@@ -15,9 +15,26 @@ namespace ninfer::models::qwen4_exp::ple {
 enum class Placement { Disk, Device };
 
 inline constexpr std::uint32_t kHeads             = 16;
-inline constexpr std::uint32_t kRowElements       = 160;
-inline constexpr std::uint32_t kEmbeddingElements = kHeads * kRowElements;
+inline constexpr std::uint32_t kMaxRowElements    = 160;
+inline constexpr std::uint32_t kRowElements       = kMaxRowElements;
+inline constexpr std::uint32_t kEmbeddingElements = kHeads * kMaxRowElements;
 inline constexpr std::size_t kEmbeddingBytes      = kEmbeddingElements * sizeof(std::uint16_t);
+
+constexpr bool valid_ple_row_elements(std::uint32_t row_elements) noexcept {
+    return row_elements > 0 && row_elements <= kMaxRowElements && (row_elements % 16) == 0;
+}
+
+constexpr std::uint32_t ple_embedding_elements(std::uint32_t row_elements) noexcept {
+    return kHeads * row_elements;
+}
+
+constexpr std::size_t ple_embedding_bytes(std::uint32_t row_elements) noexcept {
+    return std::size_t(kHeads) * row_elements * sizeof(std::uint16_t);
+}
+
+constexpr std::size_t ple_row_bytes(std::uint32_t row_elements) noexcept {
+    return row_elements / 2 + row_elements / 16;
+}
 
 struct HashGeometry {
     std::uint32_t ngram_size, heads_per_ngram;
@@ -42,10 +59,21 @@ struct LookupParameters {
     HashControls hash;
     std::vector<TableShard> shards;
     std::uint64_t rows;
+    std::uint32_t row_elements = kMaxRowElements;
+
+    [[nodiscard]] constexpr std::size_t row_bytes() const noexcept {
+        return ple_row_bytes(row_elements);
+    }
+    [[nodiscard]] constexpr std::uint32_t embedding_elements() const noexcept {
+        return ple_embedding_elements(row_elements);
+    }
+    [[nodiscard]] constexpr std::size_t embedding_bytes() const noexcept {
+        return ple_embedding_bytes(row_elements);
+    }
 };
 
 // Parses controls and reads divisors, without materializing table rows or opening I/O backing.
-// The supported representation is complete NF4_G16_E4M3FN/RowPagedG16_4K shards of width 160.
+// Supported representations are complete NF4_G16_E4M3FN/RowPagedG16_4K shards with valid PLE width.
 [[nodiscard]] LookupParameters load_lookup_parameters(const artifact::Reader&,
                                                       const artifact::Binding& table,
                                                       std::span<const std::byte> controls,

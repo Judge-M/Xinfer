@@ -6,7 +6,7 @@
 #include <cuda_bf16.h>
 
 namespace ninfer::ops::detail::hc::mix::bf16 {
-template <Kind Form>
+template <Kind Form, int Rank = kRank>
 struct DownOutput {
     __nv_bfloat16* activation;
     float* injection;
@@ -14,14 +14,14 @@ struct DownOutput {
     // Public FP32 injection uses expf sigmoid; BF16 mixing uses the tanh approximation.
     __device__ __forceinline__ void store(int row, int token, float dot) const {
         if constexpr (Form == Kind::Block) {
-            if (row >= kRank) {
-                injection[std::int64_t(token) * kStreams + row - kRank] =
+            if (row >= Rank) {
+                injection[std::int64_t(token) * kStreams + row - Rank] =
                     2.F * common::sigmoid(dot * 0.25F);
                 return;
             }
         }
         const float a = dot * 0.25F;
-        activation[std::int64_t(token) * kRank + row] =
+        activation[std::int64_t(token) * Rank + row] =
             __float2bfloat16_rn(a * common::sigmoid_approx(a));
     }
 };

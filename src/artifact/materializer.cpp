@@ -232,13 +232,15 @@ MaterializedArtifact& MaterializedArtifact::operator=(MaterializedArtifact&& oth
         host_registration_ = {};
         resources_.clear();
         tensors_.clear();
-        host_storage_      = std::move(other.host_storage_);
-        host_registration_ = std::move(other.host_registration_);
-        device_storage_    = std::move(other.device_storage_);
-        resources_         = std::move(other.resources_);
-        tensors_           = std::move(other.tensors_);
-        object_storage_    = std::move(other.object_storage_);
-        stats_             = other.stats_;
+        host_storage_        = std::move(other.host_storage_);
+        host_registration_   = std::move(other.host_registration_);
+        transfer_device_     = std::exchange(other.transfer_device_, std::nullopt);
+        transfer_host_bytes_ = std::exchange(other.transfer_host_bytes_, 0);
+        device_storage_      = std::move(other.device_storage_);
+        resources_           = std::move(other.resources_);
+        tensors_             = std::move(other.tensors_);
+        object_storage_      = std::move(other.object_storage_);
+        stats_               = other.stats_;
     }
     return *this;
 }
@@ -246,11 +248,17 @@ MaterializedArtifact& MaterializedArtifact::operator=(MaterializedArtifact&& oth
 CudaHostView MaterializedArtifact::host_transfer_view(ObjectHandle handle) const {
     const auto& parent    = host_parent(handle);
     const auto registered = host_registration_.view();
-    if (!registered.host.bytes) { return {}; }
+    if (registered.host.bytes) {
+        const auto offset =
+            static_cast<std::size_t>(parent.data - static_cast<const std::byte*>(registered.host.data));
+        if (offset >= registered.host.bytes) { return {}; }
+        return registered.subspan(offset, parent.geometry.bytes);
+    }
+    if (!transfer_host_bytes_ || !transfer_device_) { return {}; }
     const auto offset =
-        static_cast<std::size_t>(parent.data - static_cast<const std::byte*>(registered.host.data));
-    if (offset >= registered.host.bytes) { return {}; }
-    return registered.subspan(offset, parent.geometry.bytes);
+        static_cast<std::size_t>(parent.data - static_cast<const std::byte*>(host_storage_.data()));
+    if (offset >= transfer_host_bytes_) { return {}; }
+    return {{parent.data, parent.geometry.bytes, Device::cpu(), false}, nullptr, *transfer_device_};
 }
 
 const WeightParent& MaterializedArtifact::device_parent(ObjectHandle handle) const {
@@ -338,14 +346,23 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     if (cuda) { out.device_storage_ = DeviceBuffer(plan.device, plan.device_capacity_bytes); }
     populate_host_pages(out.host_storage_.span());
     if (plan.registered_host_bytes) {
-        // Pin the populated destination before direct I/O, keeping page faults out of reads.
-        const auto registration_start = std::chrono::steady_clock::now();
-        out.host_registration_        = CudaHostRegistration(
-            out.host_storage_.span().subspan(0, plan.registered_host_bytes), execution->device());
-        out.stats_.registered_host_bytes = plan.registered_host_bytes;
-        out.stats_.host_registration_seconds =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - registration_start)
-                .count();
+        out.transfer_device_     = execution->device();
+        out.transfer_host_bytes_ = plan.registered_host_bytes;
+        try {
+            // Pin the populated destination before direct I/O, keeping page faults out of reads.
+            const auto registration_start = std::chrono::steady_clock::now();
+            out.host_registration_        = CudaHostRegistration(
+                out.host_storage_.span().subspan(0, plan.registered_host_bytes), execution->device());
+            out.stats_.registered_host_bytes = plan.registered_host_bytes;
+            out.stats_.host_registration_seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - registration_start)
+                    .count();
+        } catch (const std::exception&) {
+            // Windows WDDM caps total locked host memory; ExpertCache stages unpinned banks via
+            // bounded per-slot pinned buffers when whole-bank registration is unavailable.
+            out.host_registration_           = {};
+            out.stats_.registered_host_bytes = 0;
+        }
     }
     for (auto& resource : plan.resources.objects) {
         reader.validate_object(resource.object);

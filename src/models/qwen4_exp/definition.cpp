@@ -86,6 +86,8 @@ std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& r
         {c.ple.ngram_size, c.ple.heads_per_ngram});
     if (lookup.shards.size() != c.ple.shards)
         throw artifact::ArtifactError("PLE table shard count differs from config");
+    if (lookup.row_elements != c.ple.row_width)
+        throw artifact::ArtifactError("PLE table row width differs from config");
     for (const auto& shard : lookup.shards)
         if (shard.geometry.shape[0] != c.ple.rows_per_shard)
             throw artifact::ArtifactError("PLE shard rows differ from config");

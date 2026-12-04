@@ -44,9 +44,16 @@ std::array<common::operand::Range, 3> input_ranges(Weights weights, const Tensor
 }
 } // namespace
 
+int resolve_width(Weights weights) {
+    if (weights.up.n == 2048 * kStreams && weights.up.k == 256) return 2048;
+    return kWidth;
+}
+
 void describe_weights(Weights weights) {
-    describe_matrix(weights.down, down_rows(weights.kind), kResidualWidth);
-    describe_matrix(weights.up, kResidualWidth, kRank);
+    const int width = resolve_width(weights);
+    const int rank  = width == 2048 ? 256 : kRank;
+    describe_matrix(weights.down, down_rows(weights.kind, rank), width * kStreams);
+    describe_matrix(weights.up, width * kStreams, rank);
 }
 
 void validate_interval(std::int32_t first, std::int32_t last) {
@@ -56,6 +63,8 @@ void validate_interval(std::int32_t first, std::int32_t last) {
 Operands validate(Weights weights, const Tensor& normalized, Tensor& output, Tensor* injection,
                   CudaExecutionView execution) {
     describe_weights(weights);
+    const int width = resolve_width(weights);
+    const int rank  = width == 2048 ? 256 : kRank;
     common::operand::device(weights.down.device, execution.device(), kOp, "down weight");
     common::operand::device(weights.up.device, execution.device(), kOp, "up weight");
     require(common::operand::aligned(weights.down.qdata, 16) &&
@@ -63,8 +72,8 @@ Operands validate(Weights weights, const Tensor& normalized, Tensor& output, Ten
             "weights require aligned device backing");
     const int m = normalized.ne[2];
     require(m > 0, "columns must be positive");
-    (void)tensor(normalized, DType::BF16, kWidth, kStreams, m, execution.device());
-    const auto out    = tensor(output, DType::BF16, kWidth, m, 1, execution.device());
+    (void)tensor(normalized, DType::BF16, width, kStreams, m, execution.device());
+    const auto out    = tensor(output, DType::BF16, width, m, 1, execution.device());
     const auto inputs = input_ranges(weights, normalized);
     for (const auto input : inputs) common::operand::disjoint(out, input, kOp);
     if (injection) {
@@ -77,7 +86,9 @@ Operands validate(Weights weights, const Tensor& normalized, Tensor& output, Ten
             weights.up.qdata,
             output.data,
             injection ? static_cast<float*>(injection->data) : nullptr,
-            m};
+            m,
+            width,
+            rank};
 }
 
 void validate_scratch(Weights weights, const Tensor& normalized, const Tensor& output,

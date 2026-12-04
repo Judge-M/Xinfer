@@ -140,6 +140,16 @@ def _dense_groupwise_5080(model, recipe):
         else:
             format = Q5
         _assign(recipe, name, format)
+    # Keep Q4/Q5 projection splits paired as (query, key) + (gate, value) / (value, z) even on
+    # layers where both halves use Q4, matching kQ4Q5SplitN7168N7168K5120 / kQ4Q5SplitN4096N12288K5120.
+    for layer_idx, kind in enumerate(model.config["layer_types"]):
+        p = f"text/layers/{layer_idx}/"
+        if kind == "full_attention":
+            recipe.group((p + "attention/query", p + "attention/key"))
+            recipe.group((p + "attention/gate", p + "attention/value"))
+        else:
+            recipe.group((p + "gdn/query", p + "gdn/key"))
+            recipe.group((p + "gdn/value", p + "gdn/z"))
 
 
 def qwen3_6_27b_5080(model, recipe, sources):

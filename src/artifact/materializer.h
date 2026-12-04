@@ -63,6 +63,8 @@ private:
 
     HostBuffer host_storage_;
     CudaHostRegistration host_registration_;
+    std::optional<Device> transfer_device_;
+    std::uint64_t transfer_host_bytes_ = 0;
     DeviceBuffer device_storage_;
     std::vector<std::vector<std::byte>> resources_;
     std::vector<TensorStorage> tensors_;
