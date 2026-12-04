@@ -6,10 +6,12 @@ import os
 
 IO_CHUNK_BYTES = 8 * 1024 * 1024
 WRITEBACK_BYTES = 64 * 1024 * 1024
-_PAGE_BYTES = os.sysconf("SC_PAGE_SIZE")
+_PAGE_BYTES = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
 
 
 def discard_cached_pages(fd: int, offset: int = 0, count: int | None = None) -> None:
+    if not hasattr(os, "posix_fadvise"):
+        return
     if count is None:
         os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
     elif count > 0:
@@ -32,8 +34,9 @@ class Writeback:
             self.flush()
 
     def flush(self) -> None:
+        sync_fn = os.fdatasync if hasattr(os, "fdatasync") else os.fsync
         for fd in self._fds:
-            os.fdatasync(fd)
+            sync_fn(fd)
             discard_cached_pages(fd)
         self._fds.clear()
         self._bytes = 0

@@ -6,34 +6,17 @@ errors in FP64, so the common 1/divisor**2 factor need not be evaluated.
 
 from __future__ import annotations
 
-from functools import lru_cache
-from pathlib import Path
 import struct
 
 import numpy as np
 import torch
 
 from tools.artifact.formats import NF4_CODEBOOK, valid_positive_fp32_word
-from .groupwise import QuantizedMatrix
+from .groupwise import QuantizedMatrix, load_cuda_extension
 
 
-@lru_cache(maxsize=1)
 def _cuda_module():
-    from torch.utils.cpp_extension import load
-
-    return load(
-        name="ninfer_stored_scale",
-        sources=[
-            str(Path(__file__).with_name("stored_scale" + suffix))
-            for suffix in (".cpp", ".cu")
-        ],
-        extra_cuda_cflags=[
-            "-O3",
-            "--fmad=false",
-        ],
-        extra_cflags=["-O3"],
-        verbose=False,
-    )
+    return load_cuda_extension("ninfer_stored_scale", __file__, "stored_scale")
 
 
 def _cpu_words(values: np.ndarray, divisor: float, nf4: bool):
@@ -90,10 +73,11 @@ def quantize_stored_scale(
     values = weight.detach().to(device=target).float().contiguous()
     if not bool(torch.isfinite(values).all()):
         raise ValueError("stored-scale source contains NaN or infinity")
-    if target.type == "cuda":
-        codes, scales = _cuda_module().quantize(values, d, format == "nf4_g16_e4m3fn")
-    elif target.type == "cpu":
-        codes, scales = _cpu_words(values.numpy(), d, format == "nf4_g16_e4m3fn")
+    cuda_mod = _cuda_module() if target.type == "cuda" else None
+    if cuda_mod is not None:
+        codes, scales = cuda_mod.quantize(values, d, format == "nf4_g16_e4m3fn")
+    elif target.type in ("cpu", "cuda"):
+        codes, scales = _cpu_words(values.detach().cpu().numpy(), d, format == "nf4_g16_e4m3fn")
         codes, scales = torch.from_numpy(codes), torch.from_numpy(scales)
     else:
         raise ValueError("stored-scale MSE supports CPU or CUDA")

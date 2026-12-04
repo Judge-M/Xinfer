@@ -11,7 +11,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+import os
 from pathlib import Path
+import shutil
 
 import numpy as np
 import torch
@@ -30,23 +32,26 @@ class QuantizedMatrix:
     scales: torch.Tensor
 
 
-@lru_cache(maxsize=1)
-def _cuda_module():
-    from torch.utils.cpp_extension import load
+@lru_cache(maxsize=8)
+def load_cuda_extension(name: str, anchor_file: str, stem: str):
+    if os.name == "nt" and (not shutil.which("cl") or not shutil.which("nvcc")):
+        return None
+    try:
+        from torch.utils.cpp_extension import load
 
-    return load(
-        name="ninfer_groupwise_mse",
-        sources=[
-            str(Path(__file__).with_name("groupwise" + suffix))
-            for suffix in (".cpp", ".cu")
-        ],
-        extra_cuda_cflags=[
-            "-O3",
-            "--fmad=false",
-        ],
-        extra_cflags=["-O3"],
-        verbose=False,
-    )
+        return load(
+            name=name,
+            sources=[str(Path(anchor_file).with_name(stem + suffix)) for suffix in (".cpp", ".cu")],
+            extra_cuda_cflags=["-O3", "--fmad=false"],
+            extra_cflags=["-O3"],
+            verbose=False,
+        )
+    except Exception:
+        return None
+
+
+def _cuda_module():
+    return load_cuda_extension("ninfer_groupwise_mse", __file__, "groupwise")
 
 
 @lru_cache(maxsize=1)
@@ -290,11 +295,12 @@ def quantize_matrix(
         logical = physical
 
     grouped = logical.reshape(-1, spec.group_size).contiguous()
-    if target.type == "cuda":
-        codes, scales = _cuda_module().quantize(grouped, spec.bits)
-    elif target.type == "cpu":
+    cuda_mod = _cuda_module() if target.type == "cuda" else None
+    if cuda_mod is not None:
+        codes, scales = cuda_mod.quantize(grouped, spec.bits)
+    elif target.type in ("cpu", "cuda"):
         codes_np, scales_np = _cpu_quantize_groups(
-            grouped.numpy(), spec.qmin, spec.qmax
+            grouped.detach().cpu().numpy(), spec.qmin, spec.qmax
         )
         codes = torch.from_numpy(codes_np)
         scales = torch.from_numpy(scales_np)
