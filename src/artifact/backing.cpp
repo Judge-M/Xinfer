@@ -49,6 +49,22 @@ FileBacking prepare_file_backing(const Reader& reader, std::span<const ObjectHan
         if (out.objects.contains(handle.index)) continue;
         reader.validate_object(handle);
         const auto& object = reader.directory().object(handle);
+        if (reader.has_xinfer_chunks()) {
+            const auto obj_begin = object_offset(object);
+            const auto obj_end   = obj_begin + object_bytes(object);
+            const auto& chunks   = reader.directory().xinfer_chunks;
+            auto it = std::upper_bound(chunks.begin(), chunks.end(), obj_begin,
+                                       [](std::uint64_t pos, const XinferChunk& c) {
+                                           return pos < c.logical_begin;
+                                       });
+            if (it != chunks.begin()) --it;
+            for (; it != chunks.end() && it->logical_begin < obj_end; ++it) {
+                if (it->compressed) {
+                    throw ArtifactError(object_id(object) +
+                                        ": disk-backed object cannot reside in compressed chunk");
+                }
+            }
+        }
         FileBacking::Impl::Object entry{
             object_bytes(object), {}, reader.segments(object_offset(object), object_bytes(object))};
         if (std::holds_alternative<TensorObject>(object)) entry.geometry = reader.geometry(handle);

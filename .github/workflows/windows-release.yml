@@ -60,7 +60,7 @@ jobs:
 
       - name: Build Xinfer Binaries & Tests
         run: |
-          cmake --build build/rtx5080-win-dev --target xinfer xinfer-serve xinfer-swap xinfer-perplexity xinfer_swap_test ninfer_ds14_test --parallel
+          cmake --build build/rtx5080-win-dev --target xinfer xinfer-serve xinfer-swap xinfer-perplexity xinfer-pack xinfer_swap_test ninfer_ds14_test --parallel
 
       - name: Run CPU-Safe Swap & DirectStorage Tests
         run: |

@@ -1,3 +1,9 @@
+#include "artifact/backing.h"
+#include "artifact/binder.h"
+#include "artifact/framing.h"
+#include "artifact/materializer.h"
+#include "artifact/reader.h"
+#include "artifact/xinfer_pack.h"
 #include "artifact/zstd_weight_cache.h"
 #include "core/device.h"
 #include "core/io/direct_storage_14.h"
@@ -394,6 +400,160 @@ void test_disk_kv_bridge(const TempDir& tmp, cudaStream_t stream) {
     }
 }
 
+void test_xinfer_v1_pack_and_materialize(const TempDir& tmp) {
+    using namespace ninfer;
+    using namespace ninfer::artifact;
+
+    // Build a valid minimal v3 .ninfer artifact: resource + uncompressed embed + uncompressed PLE + compressible mlp/gate.
+    const std::string res_bytes = R"({"version":"1.0"})";
+    const auto embed_data       = make_pattern(8192, 11);
+    const auto ple_data         = make_pattern(8192, 29);
+    // Highly compressible BF16 weight pattern (524,288 bytes >= 64 KiB threshold)
+    std::vector<std::byte> mlp_data(524288);
+    for (std::size_t i = 0; i < mlp_data.size(); ++i) {
+        mlp_data[i] = static_cast<std::byte>((i / 64) & 0x0FU);
+    }
+
+    const std::uint64_t off_res   = 0;
+    const std::uint64_t off_embed = 4096;
+    const std::uint64_t off_ple   = 4096 + embed_data.size();
+    const std::uint64_t off_mlp   = off_ple + ple_data.size();
+    const std::uint64_t pay_len   = off_mlp + mlp_data.size();
+
+    nlohmann::json dir_json = {
+        {"components",
+         {{"text",
+           {{"config", {{"architectures", {"Qwen3_5ForCausalLM"}}}},
+            {"resources", {{"tokenizer.json", "resource/text/tokenizer.json"}}}}}}},
+        {"objects",
+         {
+             {{"id", "resource/text/tokenizer.json"},
+              {"kind", "resource"},
+              {"encoding", "raw_bytes_v1"},
+              {"offset", off_res},
+              {"bytes", res_bytes.size()}},
+             {{"id", "embed/tokens"},
+              {"kind", "tensor"},
+              {"shape", {32, 128}},
+              {"format", "bf16"},
+              {"layout", "contiguous_le_v1"},
+              {"offset", off_embed},
+              {"bytes", embed_data.size()}},
+             {{"id", "ple/table"},
+              {"kind", "tensor"},
+              {"shape", {32, 128}},
+              {"format", "bf16"},
+              {"layout", "contiguous_le_v1"},
+              {"offset", off_ple},
+              {"bytes", ple_data.size()}},
+             {{"id", "mlp/gate"},
+              {"kind", "tensor"},
+              {"shape", {1024, 256}},
+              {"format", "bf16"},
+              {"layout", "contiguous_le_v1"},
+              {"offset", off_mlp},
+              {"bytes", mlp_data.size()}},
+         }},
+        {"bindings",
+         {
+             {"model.embed", {{"object", "embed/tokens"}}},
+             {"model.ple", {{"object", "ple/table"}}},
+             {"model.mlp", {{"object", "mlp/gate"}}},
+         }},
+        {"uses", nlohmann::json::array()},
+        {"files", {{{"path", nullptr}, {"payload_bytes", pay_len}}}},
+        {"metadata", {{"model_id", "xinfer-unit-test"}}},
+        {"provenance", nlohmann::json::object()},
+    };
+
+    const std::string json_str     = dir_json.dump();
+    const std::uint64_t json_len   = json_str.size();
+    const std::uint64_t pay_start  = ((kHeaderBytes + json_len + 4095ULL) / 4096ULL) * 4096ULL;
+    std::vector<std::byte> raw_buf(static_cast<std::size_t>(pay_start + pay_len), std::byte{0});
+    std::copy_n(kEntryMagic.begin(), 8, raw_buf.begin());
+    for (unsigned i = 0; i < 8; ++i) {
+        raw_buf[8 + i] = static_cast<std::byte>((json_len >> (8 * i)) & 0xFFU);
+    }
+    raw_buf[16] = std::byte{0x42};
+    std::memcpy(raw_buf.data() + kHeaderBytes, json_str.data(), json_len);
+    std::memcpy(raw_buf.data() + pay_start + off_res, res_bytes.data(), res_bytes.size());
+    std::memcpy(raw_buf.data() + pay_start + off_embed, embed_data.data(), embed_data.size());
+    std::memcpy(raw_buf.data() + pay_start + off_ple, ple_data.data(), ple_data.size());
+    std::memcpy(raw_buf.data() + pay_start + off_mlp, mlp_data.data(), mlp_data.size());
+
+    const auto src_ninfer = tmp.path / "sample.ninfer";
+    const auto dst_xinfer = tmp.path / "sample.xinfer";
+    write_file(src_ninfer, raw_buf);
+
+    const auto pstats = pack_xinfer(
+        src_ninfer, dst_xinfer,
+        XinferPackOptions{
+            .max_file_bytes     = 256ULL * 1024 * 1024,
+            .recommended_preset = "16GB Blackwell Dense 27B",
+            .extra_args         = {"--embedding-host", "--kv-dtype", "nvfp4"},
+            .compress           = true,
+        });
+    require(pstats.chunks_compressed >= 1, "expected at least one Zstd-compressed chunk in .xinfer");
+    require(std::filesystem::file_size(dst_xinfer) < std::filesystem::file_size(src_ninfer),
+            "expected packed .xinfer file to be smaller than raw .ninfer");
+
+    Reader xreader(dst_xinfer);
+    require(xreader.is_xinfer(), "Reader::is_xinfer should return true");
+    require(xreader.has_xinfer_chunks(), "Reader::has_xinfer_chunks should return true");
+    require(xreader.directory().metadata.at("xinfer").at("recommended_preset") ==
+                "16GB Blackwell Dense 27B",
+            "embedded .xinfer preset mismatch");
+
+    // Verify uncompressed DiskPLE random-access FileBacking still opens cleanly.
+    const auto ple_handle = xreader.find("ple/table");
+    const std::array<ObjectHandle, 1> backing_objs{ple_handle};
+    const auto fb = prepare_file_backing(xreader, backing_objs);
+    require(!fb.files().empty(), "expected FileBacking on uncompressed .xinfer PLE tensor");
+
+    // Materialize mlp/gate onto CUDA (DS14 GPU Zstd directly from .xinfer) + embed/tokens onto CPU!
+    DeviceContext dev(0);
+    Binder binder(xreader);
+    const auto res_h   = binder.resource("text", "tokenizer.json");
+    const auto embed_h = xreader.find("embed/tokens");
+    const auto mlp_h   = xreader.find("mlp/gate");
+    require(binder.resource_bytes(res_h).size() == res_bytes.size(), "resource read mismatch");
+
+    const std::array requests{
+        PlacementRequest{embed_h, Device::cpu()},
+        PlacementRequest{mlp_h, dev.device()},
+    };
+    const auto mat = materialize(
+        xreader, plan_materialization(xreader, requests, std::move(binder).finish()),
+        dev.transfer_view());
+
+    const auto& host_emb = mat.host_parent(embed_h);
+    require(std::memcmp(host_emb.data, embed_data.data(), embed_data.size()) == 0,
+            "Host embed_tokens bytes mismatch from .xinfer");
+
+    const auto& dev_mlp = mat.device_parent(mlp_h);
+    std::vector<std::byte> actual_mlp(mlp_data.size());
+    require(cudaMemcpy(actual_mlp.data(), dev_mlp.data, actual_mlp.size(),
+                       cudaMemcpyDeviceToHost) == cudaSuccess,
+            "cudaMemcpy .xinfer mlp/gate readback failed");
+    require(actual_mlp == mlp_data, "GPU Zstd decompressed .xinfer mlp/gate mismatch");
+
+    // CPU-only materialization check on the same Zstd-compressed mlp/gate!
+    {
+        Binder cb(xreader);
+        const auto ch_mlp = xreader.find("mlp/gate");
+        const std::array cpu_req{PlacementRequest{ch_mlp, Device::cpu()}};
+        const auto cmat =
+            materialize(xreader, plan_materialization(xreader, cpu_req, std::move(cb).finish()));
+        require(std::memcmp(cmat.host_parent(ch_mlp).data, mlp_data.data(), mlp_data.size()) == 0,
+                "CPU Zstd decompressed .xinfer mlp/gate mismatch");
+    }
+
+    std::cout << "[PASS] .xinfer v1 DirectStorage GPU & CPU Zstd pack/materialize: "
+              << std::filesystem::file_size(src_ninfer) << " B -> "
+              << std::filesystem::file_size(dst_xinfer) << " B (" << pstats.chunks_compressed
+              << "/" << pstats.chunks_total << " compressed chunks)\n";
+}
+
 } // namespace
 
 int main() {
@@ -412,6 +572,7 @@ int main() {
         test_zstd_weight_cache(tmp, stream);
         test_direct_read_queue(tmp);
         test_disk_kv_bridge(tmp, stream);
+        test_xinfer_v1_pack_and_materialize(tmp);
 
         cudaStreamDestroy(stream);
         std::cout << "ALL DIRECTSTORAGE 1.4.0 TESTS PASSED\n";

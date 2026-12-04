@@ -87,8 +87,18 @@ struct Component {
 
 struct FileRecord {
     std::optional<std::string> path;
-    std::uint64_t payload_bytes = 0;
-    std::uint64_t logical_begin = 0;
+    std::uint64_t payload_bytes  = 0;
+    std::uint64_t physical_bytes = 0; // Same as payload_bytes when uncompressed.
+    std::uint64_t logical_begin  = 0;
+};
+
+struct XinferChunk {
+    std::uint64_t logical_begin      = 0;
+    std::uint32_t uncompressed_bytes = 0;
+    std::size_t file_index           = 0;
+    std::uint64_t file_offset        = 0;
+    std::uint32_t stored_bytes       = 0;
+    bool compressed                  = false;
 };
 
 struct Directory {
@@ -99,6 +109,7 @@ struct Directory {
     std::map<std::pair<std::string, std::string>, Use> uses;
     std::vector<FileRecord> files;
     std::uint64_t payload_bytes = 0;
+    std::vector<XinferChunk> xinfer_chunks;
     Json metadata               = Json::object();
     Json provenance             = Json::object();
 

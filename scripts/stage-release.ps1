@@ -33,7 +33,8 @@ $ProductExes = @(
     "xinfer.exe",
     "xinfer-serve.exe",
     "xinfer-swap.exe",
-    "xinfer-perplexity.exe"
+    "xinfer-perplexity.exe",
+    "xinfer-pack.exe"
 )
 foreach ($exe in $ProductExes) {
     $src = Join-Path $BinDir $exe

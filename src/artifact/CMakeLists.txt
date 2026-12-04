@@ -11,6 +11,7 @@ add_library(ninfer_artifact STATIC
   materializer.cpp
   views.cpp
   zstd_weight_cache.cpp
+  xinfer_pack.cpp
 )
 ninfer_internal_includes(ninfer_artifact)
 target_link_libraries(ninfer_artifact PUBLIC ninfer_core ninfer::json)

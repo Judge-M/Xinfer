@@ -513,9 +513,9 @@ export default function App() {
               <section className="card">
                 <div className="card-header">
                   <div>
-                    <h2 className="card-title">Scan Local .ninfer Artifacts</h2>
+                    <h2 className="card-title">Scan Local .xinfer / .ninfer Artifacts</h2>
                     <div className="muted">
-                      Detects v3 models, 16 GiB fit, and legacy v2 artifacts needing a lossless upgrade.
+                      Detects DirectStorage-packed .xinfer v1 models, v3 artifacts, and legacy v2 files needing upgrade.
                     </div>
                   </div>
                   <div className="row">
@@ -545,11 +545,12 @@ export default function App() {
                               className="btn primary"
                               onClick={() =>
                                 void registerModel(
-                                  art.model_name || art.filename.replace(/\.ninfer$/i, ""),
+                                  art.model_name || art.filename.replace(/\.(xinfer|ninfer)$/i, ""),
                                   art.path,
                                   art.recommended_preset.includes("MoE") ? "moe_16gb_32gb" : "dense_16gb",
                                   art.filename.toLowerCase().includes("uncensored") ||
                                     art.filename.toLowerCase().includes("abliterated"),
+                                  art.extra_args && art.extra_args.length > 0 ? art.extra_args : undefined,
                                 )
                               }
                             >

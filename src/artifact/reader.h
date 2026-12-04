@@ -31,6 +31,8 @@ public:
 
     [[nodiscard]] const Directory& directory() const noexcept;
     [[nodiscard]] const ArtifactId& artifact_id() const noexcept;
+    [[nodiscard]] bool is_xinfer() const noexcept;
+    [[nodiscard]] bool has_xinfer_chunks() const noexcept;
     [[nodiscard]] std::uint64_t file_bytes() const noexcept;
     [[nodiscard]] std::uint64_t payload_read_bytes() const noexcept;
     [[nodiscard]] ObjectHandle find(std::string_view id) const;

@@ -48,10 +48,12 @@ export interface ScannedArtifact {
   path: string;
   bytes: number;
   version: string;
+  format?: string;
   model_name: string;
   architecture: string;
   components: string[];
   recommended_preset: string;
+  extra_args?: string[];
   compatible_16gb: boolean;
   valid: boolean;
   error: string;

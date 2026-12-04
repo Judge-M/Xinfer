@@ -40,7 +40,10 @@ bool ends_with_ci(std::string_view value, std::string_view suffix) {
 bool should_download_repo_file(std::string_view rel_path, bool only_ninfer) {
     if (rel_path.empty() || rel_path.starts_with(".git")) return false;
     if (only_ninfer) {
-        return ends_with_ci(rel_path, ".ninfer") || rel_path.find(".ninfer.part-") != std::string_view::npos;
+        return ends_with_ci(rel_path, ".xinfer") ||
+               rel_path.find(".xinfer.part-") != std::string_view::npos ||
+               ends_with_ci(rel_path, ".ninfer") ||
+               rel_path.find(".ninfer.part-") != std::string_view::npos;
     }
     if (ends_with_ci(rel_path, ".gguf") || ends_with_ci(rel_path, ".png") ||
         ends_with_ci(rel_path, ".jpg") || ends_with_ci(rel_path, ".svg") ||
@@ -412,7 +415,9 @@ HfDownloadResult download_hf_repo(const HfDownloadOptions& options,
 
         bytes_done_before += t.size;
         result.files.push_back(dest);
-        if (ends_with_ci(t.rel_path, ".ninfer") && result.primary_ninfer_file.empty()) {
+        if (ends_with_ci(t.rel_path, ".xinfer")) {
+            result.primary_ninfer_file = dest;
+        } else if (ends_with_ci(t.rel_path, ".ninfer") && result.primary_ninfer_file.empty()) {
             result.primary_ninfer_file = dest;
         }
     }

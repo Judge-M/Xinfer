@@ -692,10 +692,12 @@ void SwapServer::handle_scan_models(const httplib::Request& req, httplib::Respon
             {"path", item.path.string()},
             {"bytes", item.bytes},
             {"version", item.version},
+            {"format", item.format},
             {"model_name", item.model_name},
             {"architecture", item.architecture},
             {"components", item.components},
             {"recommended_preset", item.recommended_preset},
+            {"extra_args", item.extra_args},
             {"compatible_16gb", item.compatible_16gb},
             {"valid", item.valid},
             {"error", item.error},
@@ -1057,13 +1059,22 @@ void SwapServer::handle_create_task(const httplib::Request& req, httplib::Respon
                     raw_task->phase        = "converting";
                     raw_task->current_file = "tools.convert (" + recipe + ")";
                 }
-                const auto out_ninfer  = base_models_dir / (model_id + ".ninfer");
+                const auto out_raw    = base_models_dir / (model_id + ".raw.ninfer");
+                const auto out_xinfer = base_models_dir / (model_id + ".xinfer");
+                const auto out_ninfer = base_models_dir / (model_id + ".ninfer");
+                std::filesystem::path packer;
+                if (!config_.serve_binary.empty()) {
+                    const auto candidate = config_.serve_binary.parent_path() / "xinfer-pack.exe";
+                    std::error_code pec;
+                    if (std::filesystem::is_regular_file(candidate, pec)) packer = candidate;
+                }
+                const std::filesystem::path conv_target = packer.empty() ? out_ninfer : out_raw;
                 const std::string dev  = env.cuda_available ? "cuda" : "cpu";
                 std::string conv_cmd   = quote_shell(env.python_executable) +
                                        " -m tools.convert --model " + quote_shell(out_dir.string()) +
                                        " --recipe " + quote_shell(recipe) + " --components " +
                                        quote_shell(comps) + " --device " + dev + " --proposal --name " +
-                                       quote_shell(model_id) + " --out " + quote_shell(out_ninfer.string());
+                                       quote_shell(model_id) + " --out " + quote_shell(conv_target.string());
                 if (!tpl.empty()) conv_cmd += " --resource chat_template.jinja=" + quote_shell(tpl);
                 if (!companion_dir.empty()) {
                     conv_cmd += " --source " + comp_role + "=" + quote_shell(companion_dir.string());
@@ -1078,15 +1089,45 @@ void SwapServer::handle_create_task(const httplib::Request& req, httplib::Respon
                     return;
                 }
 
+                std::filesystem::path final_artifact = conv_target;
+                if (!packer.empty()) {
+                    {
+                        std::lock_guard lock(raw_task->mutex);
+                        raw_task->phase        = "packing_xinfer";
+                        raw_task->current_file = out_xinfer.filename().string();
+                    }
+                    std::string pack_cmd = quote_shell(packer.string()) + " " +
+                                           quote_shell(out_raw.string()) + " " +
+                                           quote_shell(out_xinfer.string());
+                    if (!base_spec.preset.empty()) {
+                        pack_cmd += " --preset " + quote_shell(base_spec.preset);
+                    }
+                    for (const auto& ea : base_spec.extra_args) {
+                        pack_cmd += " --extra-arg " + quote_shell(ea);
+                    }
+                    raw_task->append_log("Packing DirectStorage 1.4.0 Zstd .xinfer package...");
+                    const int pk_rc = run_subprocess(raw_task, pack_cmd, repo);
+                    if (pk_rc == 0 && std::filesystem::exists(out_xinfer)) {
+                        std::error_code rm_ec;
+                        std::filesystem::remove(out_raw, rm_ec);
+                        final_artifact = out_xinfer;
+                    } else {
+                        std::error_code mv_ec;
+                        std::filesystem::rename(out_raw, out_ninfer, mv_ec);
+                        final_artifact = mv_ec ? out_raw : out_ninfer;
+                        raw_task->append_log("Warning: xinfer-pack fell back to uncompressed artifact.");
+                    }
+                }
+
                 {
                     std::lock_guard lock(raw_task->mutex);
                     raw_task->phase = "registering";
                 }
                 SwapModelSpec spec = base_spec;
                 spec.id            = model_id;
-                spec.model_path    = out_ninfer;
+                spec.model_path    = final_artifact;
                 upsert_model_spec(std::move(spec));
-                raw_task->append_log("Registered " + model_id + " -> " + out_ninfer.string());
+                raw_task->append_log("Registered " + model_id + " -> " + final_artifact.string());
                 std::lock_guard lock(raw_task->mutex);
                 raw_task->registered_model_id = model_id;
                 raw_task->exit_code           = 0;

@@ -10,7 +10,14 @@ import tempfile
 from typing import Iterable, Sequence
 from uuid import uuid4
 
-from .framing import HEADER, MAGIC, PART_MAGIC, PAYLOAD_ALIGNMENT
+from .framing import (
+    HEADER,
+    MAGIC,
+    PART_MAGIC,
+    PAYLOAD_ALIGNMENT,
+    XINFER_MAGIC,
+    XINFER_PART_MAGIC,
+)
 from .layouts import align_up
 from .file_io import IO_CHUNK_BYTES, Writeback
 from .schema import (
@@ -167,8 +174,11 @@ class ArtifactWriter:
                 self._temporary.append(Path(temporary))
                 start = self.payload_offset if index == 0 else PAYLOAD_ALIGNMENT
                 os.ftruncate(fd, integer(start + file.payload_bytes, "file bytes"))
+                is_xinfer = self.path.suffix.lower() == ".xinfer"
+                entry_magic = XINFER_MAGIC if is_xinfer else MAGIC
+                part_magic = XINFER_PART_MAGIC if is_xinfer else PART_MAGIC
                 header = HEADER.pack(
-                    MAGIC if index == 0 else PART_MAGIC,
+                    entry_magic if index == 0 else part_magic,
                     len(encoded) if index == 0 else index,
                     self.artifact_id,
                 )

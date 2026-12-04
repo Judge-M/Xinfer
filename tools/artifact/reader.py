@@ -7,7 +7,14 @@ import os
 from pathlib import Path
 from typing import Iterator
 
-from .framing import HEADER, MAGIC, PART_MAGIC, PAYLOAD_ALIGNMENT
+from .framing import (
+    HEADER,
+    MAGIC,
+    PART_MAGIC,
+    PAYLOAD_ALIGNMENT,
+    XINFER_MAGIC,
+    XINFER_PART_MAGIC,
+)
 from .layouts import align_up
 from .file_io import discard_cached_pages, IO_CHUNK_BYTES
 from .schema import (
@@ -39,8 +46,9 @@ class Artifact:
             if len(raw) != HEADER.size:
                 raise ArtifactError("truncated v3 entry header")
             magic, json_bytes, self.artifact_id = HEADER.unpack(raw)
-            if magic != MAGIC:
-                raise ArtifactError("expected NInfer v3 entry magic")
+            if magic not in (MAGIC, XINFER_MAGIC):
+                raise ArtifactError("expected Xinfer v1 or NInfer v3 entry magic")
+            self._part_magic = XINFER_PART_MAGIC if magic == XINFER_MAGIC else PART_MAGIC
             integer(json_bytes, "json_bytes", positive=True)
             if json_bytes > entry_bytes - HEADER.size:
                 raise ArtifactError("directory JSON exceeds entry file")
@@ -105,7 +113,7 @@ class Artifact:
                 raise ArtifactError(f"{path}: truncated continuation header")
             magic, actual_index, artifact_id = HEADER.unpack(raw)
             if (
-                magic != PART_MAGIC
+                magic != self._part_magic
                 or actual_index != index
                 or artifact_id != self.artifact_id
             ):

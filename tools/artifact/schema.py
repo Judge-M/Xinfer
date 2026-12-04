@@ -114,6 +114,13 @@ ArtifactObject: TypeAlias = TensorObject | ResourceObject
 class FileRecord:
     path: str | None
     payload_bytes: int
+    physical_bytes: int | None = None
+
+    def to_json(self) -> dict:
+        out = {"path": self.path, "payload_bytes": self.payload_bytes}
+        if self.physical_bytes is not None:
+            out["physical_bytes"] = self.physical_bytes
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,7 +143,7 @@ class Directory:
             "objects": [obj.to_json() for obj in self.objects],
             "bindings": self.bindings,
             "uses": list(self.uses),
-            "files": [asdict(file) for file in self.files],
+            "files": [file.to_json() for file in self.files],
             "metadata": self.metadata,
             "provenance": self.provenance,
         }
@@ -291,7 +298,7 @@ def _files(values: object, entry_name: str | None) -> tuple[FileRecord, ...]:
     seen = {entry_name} if entry_name is not None else set()
     total = 0
     for index, value in enumerate(values):
-        members(value, {"path", "payload_bytes"}, set(), f"files[{index}]")
+        members(value, {"path", "payload_bytes"}, {"physical_bytes"}, f"files[{index}]")
         name = value["path"]
         if index == 0:
             if name is not None:
@@ -306,8 +313,13 @@ def _files(values: object, entry_name: str | None) -> tuple[FileRecord, ...]:
         size = integer(
             value["payload_bytes"], f"files[{index}] payload bytes", positive=True
         )
+        phys = (
+            integer(value["physical_bytes"], f"files[{index}] physical bytes", positive=True)
+            if "physical_bytes" in value
+            else None
+        )
         total = integer(total + size, "total payload bytes", positive=True)
-        result.append(FileRecord(name, size))
+        result.append(FileRecord(name, size, phys))
     return tuple(result)
 
 

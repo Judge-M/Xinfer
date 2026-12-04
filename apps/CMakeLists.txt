@@ -30,7 +30,12 @@ ninfer_internal_includes(xinfer-perplexity)
 target_link_libraries(xinfer-perplexity PRIVATE
   ninfer_engine ninfer_product_config ninfer_product_logging ninfer::json)
 
+add_executable(xinfer-pack pack/main.cpp)
+ninfer_internal_includes(xinfer-pack)
+target_link_libraries(xinfer-pack PRIVATE ninfer_artifact)
+
 ninfer_stage_runtime_dlls(xinfer)
 ninfer_stage_runtime_dlls(xinfer-serve)
 ninfer_stage_runtime_dlls(xinfer-swap)
 ninfer_stage_runtime_dlls(xinfer-perplexity)
+ninfer_stage_runtime_dlls(xinfer-pack)

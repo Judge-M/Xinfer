@@ -397,6 +397,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     place(plan.ordinary_host_objects, out.host_storage_.span().subspan(plan.registered_host_bytes),
           false);
     place(plan.device_objects, out.device_storage_.span(), true);
+    const bool xinfer_chunked = reader.has_xinfer_chunks();
     std::vector<CopyRange> ranges;
     for (std::size_t i = 0; i < out.tensors_.size(); ++i) {
         auto& object       = out.tensors_[i];
@@ -414,16 +415,25 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                 checked_add(checked_mul(copy.count - 1, copy.destination_stride, "copy extent"),
                             copy.bytes, "copy extent") > tensor.geometry.bytes - copy.destination)
                 throw ArtifactError("encoded copy exceeds backing");
-            for (const auto& segment : reader.segments(source.offset + copy.source, extent)) {
-                const auto address = [&](const std::optional<WeightParent>& parent) {
-                    return parent ? const_cast<std::byte*>(parent->data) + copy.destination
-                                  : nullptr;
-                };
+            const auto address = [&](const std::optional<WeightParent>& parent) {
+                return parent ? const_cast<std::byte*>(parent->data) + copy.destination
+                              : nullptr;
+            };
+            if (xinfer_chunked) {
+                const auto begin = checked_add(source.offset, copy.source, "chunk copy begin");
                 ranges.push_back(
-                    {segment.file_index, segment.file_offset, segment.file_offset + segment.bytes,
+                    {0, begin, checked_add(begin, extent, "chunk copy end"),
                      address(object.host), address(object.device), copy.destination,
-                     tensor.geometry.matrix_scale_offset, matrix_scales, segment.destination_offset,
+                     tensor.geometry.matrix_scale_offset, matrix_scales, 0,
                      copy.bytes, copy.count, copy.source_stride, copy.destination_stride});
+            } else {
+                for (const auto& segment : reader.segments(source.offset + copy.source, extent)) {
+                    ranges.push_back(
+                        {segment.file_index, segment.file_offset, segment.file_offset + segment.bytes,
+                         address(object.host), address(object.device), copy.destination,
+                         tensor.geometry.matrix_scale_offset, matrix_scales, segment.destination_offset,
+                         copy.bytes, copy.count, copy.source_stride, copy.destination_stride});
+                }
             }
         }
     }
@@ -432,21 +442,43 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     });
     std::vector<std::unique_ptr<io::ReadOnlyFile>> files(reader.directory().files.size());
     std::vector<io::FileView> file_views(files.size());
-    for (const auto& range : ranges) {
-        if (files[range.file]) continue;
-        files[range.file] =
-            std::make_unique<io::ReadOnlyFile>(reader.open_file(range.file, io::ReadMode::Direct));
-        file_views[range.file] = files[range.file]->view();
-    }
-    const auto spans           = plan_reads(ranges, file_views);
+    std::vector<ReadSpan> spans;
+    std::vector<XinferChunk> active_chunks;
     std::uint64_t staged_bytes = 0;
     std::size_t slot_bytes = 0, slot_alignment = 1;
-    for (const auto& span : spans) {
-        if (span.host_destination) continue;
-        const auto file = file_views[span.file];
-        staged_bytes    = checked_add(staged_bytes, span.window.bytes, "staging bytes");
-        slot_bytes      = std::max(slot_bytes, span.block_bytes(file));
-        slot_alignment  = std::max(slot_alignment, file.memory_alignment);
+    if (xinfer_chunked) {
+        const auto& all_chunks = reader.directory().xinfer_chunks;
+        std::size_t ri         = 0;
+        for (const auto& c : all_chunks) {
+            const auto c_end = checked_add(c.logical_begin, c.uncompressed_bytes, "chunk end");
+            while (ri < ranges.size() && ranges[ri].end <= c.logical_begin) ++ri;
+            if (ri < ranges.size() && ranges[ri].begin < c_end) {
+                active_chunks.push_back(c);
+                staged_bytes = checked_add(staged_bytes, c.uncompressed_bytes, "xinfer staging");
+                slot_bytes   = std::max<std::size_t>(slot_bytes, c.uncompressed_bytes);
+                if (!files[c.file_index]) {
+                    files[c.file_index] = std::make_unique<io::ReadOnlyFile>(
+                        reader.open_file(c.file_index, io::ReadMode::Buffered));
+                    file_views[c.file_index] = files[c.file_index]->view();
+                }
+            }
+        }
+        slot_alignment = kPayloadAlignment;
+    } else {
+        for (const auto& range : ranges) {
+            if (files[range.file]) continue;
+            files[range.file] = std::make_unique<io::ReadOnlyFile>(
+                reader.open_file(range.file, io::ReadMode::Direct));
+            file_views[range.file] = files[range.file]->view();
+        }
+        spans = plan_reads(ranges, file_views);
+        for (const auto& span : spans) {
+            if (span.host_destination) continue;
+            const auto file = file_views[span.file];
+            staged_bytes    = checked_add(staged_bytes, span.window.bytes, "staging bytes");
+            slot_bytes      = std::max(slot_bytes, span.block_bytes(file));
+            slot_alignment  = std::max(slot_alignment, file.memory_alignment);
+        }
     }
     std::size_t slot_count = slot_bytes ? 1 : 0;
     if (cuda && slot_bytes) {
@@ -553,6 +585,104 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         phase.progress(copied, total);
     };
 
+    if (xinfer_chunked) {
+        std::vector<bool> chunk_streamed_ds14(active_chunks.size(), false);
+#if defined(_WIN32) && defined(NINFER_DIRECTSTORAGE)
+        if (cuda && !active_chunks.empty()) {
+            auto& ds = io::DirectStorage14Engine::instance();
+            if (ds.available() && ds.prepare_device_staging()) {
+                std::vector<std::size_t> ds_chunk_indices;
+                std::vector<io::DirectStorageSegment> ds_segments;
+                std::uint64_t planned_read_bytes = 0;
+                std::size_t scan_range           = 0;
+                for (std::size_t ci = 0; ci < active_chunks.size(); ++ci) {
+                    const auto& c   = active_chunks[ci];
+                    const auto c_end = c.logical_begin + c.uncompressed_bytes;
+                    while (scan_range < ranges.size() && ranges[scan_range].end <= c.logical_begin)
+                        ++scan_range;
+                    bool device_only = true;
+                    bool has_device  = false;
+                    for (auto ri = scan_range; ri < ranges.size() && ranges[ri].begin < c_end; ++ri) {
+                        const auto& r = ranges[ri];
+                        if (r.host || !r.matrix_scales.empty() || !r.device) {
+                            device_only = false;
+                            break;
+                        }
+                        has_device = true;
+                    }
+                    if (!device_only || !has_device) continue;
+                    ds_chunk_indices.push_back(ci);
+                    ds_segments.push_back(io::DirectStorageSegment{
+                        .file_index         = static_cast<std::uint32_t>(c.file_index),
+                        .file_offset        = c.file_offset,
+                        .source_bytes       = c.stored_bytes,
+                        .uncompressed_bytes = c.uncompressed_bytes,
+                        .compression        = c.compressed ? io::DirectStorageCompression::Zstd
+                                                           : io::DirectStorageCompression::None,
+                    });
+                    planned_read_bytes += c.stored_bytes;
+                    chunk_streamed_ds14[ci] = true;
+                }
+                if (!ds_segments.empty()) {
+                    std::vector<std::filesystem::path> file_paths(files.size());
+                    for (std::size_t fi = 0; fi < files.size(); ++fi) {
+                        if (files[fi]) file_paths[fi] = files[fi]->path();
+                    }
+                    const auto ds_status = ds.stream_to_device(
+                        file_paths, ds_segments, stream,
+                        [&](const std::byte* d_staging, std::size_t first_seg,
+                            std::span<const std::size_t> segment_offsets) {
+                            for (std::size_t i = 0; i < segment_offsets.size(); ++i) {
+                                const auto& c = active_chunks[ds_chunk_indices[first_seg + i]];
+                                apply_chunk(0, c.logical_begin, d_staging + segment_offsets[i],
+                                            c.uncompressed_bytes, true, nullptr);
+                            }
+                            return true;
+                        });
+                    if (ds_status == io::DirectStorageStatus::Ok) {
+                        out.stats_.read_bytes = checked_add(out.stats_.read_bytes,
+                                                            planned_read_bytes, "DS14 read bytes");
+                    } else {
+                        std::fill(chunk_streamed_ds14.begin(), chunk_streamed_ds14.end(), false);
+                    }
+                }
+                ds.release_device_resources();
+            }
+        }
+#endif
+        next_range = 0;
+        std::vector<std::byte> zbuf;
+        for (std::size_t ci = 0; ci < active_chunks.size(); ++ci) {
+            if (chunk_streamed_ds14[ci]) continue;
+            const auto& c = active_chunks[ci];
+            auto* slot    = slots[next_slot++ % slot_count].get();
+            slot->wait();
+            if (!c.compressed) {
+                try {
+                    files[c.file_index]->read_exact(c.file_offset,
+                                                    {slot->data(), c.uncompressed_bytes});
+                } catch (const std::system_error& e) { throw ArtifactError(e.what()); }
+                out.stats_.read_bytes =
+                    checked_add(out.stats_.read_bytes, c.uncompressed_bytes, "read bytes");
+            } else {
+#if defined(_WIN32) && defined(NINFER_DIRECTSTORAGE)
+                zbuf.resize(c.stored_bytes);
+                try {
+                    files[c.file_index]->read_exact(c.file_offset, zbuf);
+                } catch (const std::system_error& e) { throw ArtifactError(e.what()); }
+                out.stats_.read_bytes =
+                    checked_add(out.stats_.read_bytes, c.stored_bytes, "read bytes");
+                if (!io::DirectStorage14Engine::instance().decompress_zstd_cpu(
+                        zbuf, {slot->data(), c.uncompressed_bytes})) {
+                    throw ArtifactError("failed to decompress Zstd .xinfer chunk");
+                }
+#else
+                throw ArtifactError("compressed .xinfer chunks require DirectStorage Zstd support");
+#endif
+            }
+            apply_chunk(0, c.logical_begin, slot->data(), c.uncompressed_bytes, false, slot);
+        }
+    } else {
     std::vector<bool> span_streamed_ds14(spans.size(), false);
 #if defined(_WIN32) && defined(NINFER_DIRECTSTORAGE)
     if (cuda && !spans.empty()) {
@@ -727,6 +857,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             out.stats_.read_bytes = checked_add(out.stats_.read_bytes, received, "read bytes");
             apply_chunk(span.file, source, destination, received, false, slot);
         }
+    }
     }
     const auto metadata_read_begin = reader.payload_read_bytes();
     for (std::size_t i = 0; i < plan.tensors.size(); ++i) {

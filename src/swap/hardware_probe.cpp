@@ -113,7 +113,7 @@ std::vector<ScannedArtifact> scan_ninfer_directory(const std::filesystem::path& 
              dir, std::filesystem::directory_options::skip_permission_denied, ec)) {
         if (ec || !entry.is_regular_file(ec)) continue;
         const std::string name = entry.path().filename().string();
-        if (!has_suffix_ci(name, ".ninfer")) continue;
+        if (!has_suffix_ci(name, ".xinfer") && !has_suffix_ci(name, ".ninfer")) continue;
 
         ScannedArtifact item;
         item.filename = name;
@@ -124,9 +124,12 @@ std::vector<ScannedArtifact> scan_ninfer_directory(const std::filesystem::path& 
             ninfer::artifact::Reader reader(entry.path());
             const auto& d = reader.directory();
             item.bytes    = reader.file_bytes();
-            item.version  = "v3";
+            item.version  = reader.is_xinfer() ? "xinfer-v1" : "v3";
+            item.format   = reader.is_xinfer() ? "xinfer-v1" : "ninfer-v3";
             if (d.metadata.contains("model_id") && d.metadata["model_id"].is_string()) {
                 item.model_name = d.metadata["model_id"].get<std::string>();
+            } else if (d.metadata.contains("name") && d.metadata["name"].is_string()) {
+                item.model_name = d.metadata["name"].get<std::string>();
             }
             for (const auto& [comp_name, comp] : d.components) {
                 item.components.push_back(comp_name);
@@ -136,16 +139,31 @@ std::vector<ScannedArtifact> scan_ninfer_directory(const std::filesystem::path& 
                     item.architecture = comp.config["architectures"][0].get<std::string>();
                 }
             }
+            if (d.metadata.contains("xinfer") && d.metadata["xinfer"].is_object()) {
+                const auto& xm = d.metadata["xinfer"];
+                if (xm.contains("recommended_preset") && xm["recommended_preset"].is_string()) {
+                    item.recommended_preset = xm["recommended_preset"].get<std::string>();
+                }
+                if (xm.contains("extra_args") && xm["extra_args"].is_array()) {
+                    for (const auto& a : xm["extra_args"]) {
+                        if (a.is_string()) item.extra_args.push_back(a.get<std::string>());
+                    }
+                }
+            }
             const bool is_moe = item.architecture.find("Moe") != std::string::npos ||
                                 item.architecture.find("Qwen4Exp") != std::string::npos ||
                                 item.architecture.find("Glm5Next") != std::string::npos ||
                                 item.architecture.find("Inkling2") != std::string::npos;
             if (is_moe) {
-                item.recommended_preset = "16GB + 32GB MoE Offload";
-                item.compatible_16gb    = true;
+                if (item.recommended_preset.empty()) {
+                    item.recommended_preset = "16GB + 32GB MoE Offload";
+                }
+                item.compatible_16gb = true;
             } else {
-                item.recommended_preset = "16GB Blackwell Dense 27B";
-                item.compatible_16gb    = item.bytes <= (18ULL << 30);
+                if (item.recommended_preset.empty()) {
+                    item.recommended_preset = "16GB Blackwell Dense 27B";
+                }
+                item.compatible_16gb = item.bytes <= (18ULL << 30);
             }
         } catch (const std::exception& err) {
             std::ifstream f(entry.path(), std::ios::binary);

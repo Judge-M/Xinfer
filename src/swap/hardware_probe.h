@@ -14,10 +14,12 @@ struct ScannedArtifact {
     std::filesystem::path path;
     std::uint64_t bytes = 0;
     std::string version = "v3";
+    std::string format  = "ninfer-v3";
     std::string model_name;
     std::string architecture;
     std::vector<std::string> components;
     std::string recommended_preset;
+    std::vector<std::string> extra_args;
     bool compatible_16gb = true;
     bool valid           = true;
     std::string error;

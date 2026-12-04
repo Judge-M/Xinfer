@@ -186,7 +186,7 @@ void parse_files(Directory& out, const Json& files, std::string_view entry_name)
     }
     std::set<std::string, std::less<>> names{std::string(entry_name)};
     for (const auto& value : files) {
-        require_members(value, {"path", "payload_bytes"}, {}, "file");
+        require_members(value, {"path", "payload_bytes"}, {"physical_bytes"}, "file");
         FileRecord file;
         if (out.files.empty()) {
             if (!value.at("path").is_null()) { throw ArtifactError("files[0].path must be null"); }
@@ -198,7 +198,10 @@ void parse_files(Directory& out, const Json& files, std::string_view entry_name)
                 throw ArtifactError("invalid or duplicate sibling filename: " + path);
             }
         }
-        file.payload_bytes = require_u64(value.at("payload_bytes"), "file payload bytes", true);
+        file.payload_bytes  = require_u64(value.at("payload_bytes"), "file payload bytes", true);
+        file.physical_bytes = value.contains("physical_bytes")
+                                  ? require_u64(value.at("physical_bytes"), "file physical bytes", true)
+                                  : file.payload_bytes;
         file.logical_begin = out.payload_bytes;
         out.payload_bytes =
             checked_add(out.payload_bytes, file.payload_bytes, "total payload bytes");
@@ -362,6 +365,43 @@ Directory parse_directory(const Json& root, std::string_view entry_name) {
     }
     if (out.metadata.contains("name")) {
         (void)require_id(out.metadata.at("name"), "metadata.name");
+    }
+    if (out.metadata.contains("xinfer") && out.metadata["xinfer"].is_object()) {
+        const auto& xmeta = out.metadata["xinfer"];
+        if (xmeta.contains("chunks")) {
+            const auto& raw_chunks = xmeta.at("chunks");
+            if (!raw_chunks.is_array() || raw_chunks.empty()) {
+                throw ArtifactError("metadata.xinfer.chunks must be a nonempty array");
+            }
+            out.xinfer_chunks.reserve(raw_chunks.size());
+            std::uint64_t expected_logical = 0;
+            for (const auto& entry : raw_chunks) {
+                if (!entry.is_array() || entry.size() != 6) {
+                    throw ArtifactError("xinfer chunk entry must have 6 integers");
+                }
+                XinferChunk c;
+                c.logical_begin = require_u64(entry[0], "xinfer chunk logical_begin");
+                const auto ubytes = require_u64(entry[1], "xinfer chunk uncompressed_bytes", true);
+                const auto findex = require_u64(entry[2], "xinfer chunk file_index");
+                c.file_offset     = require_u64(entry[3], "xinfer chunk file_offset");
+                const auto sbytes = require_u64(entry[4], "xinfer chunk stored_bytes", true);
+                const auto comp   = require_u64(entry[5], "xinfer chunk compressed");
+                if (c.logical_begin != expected_logical || ubytes > std::numeric_limits<std::uint32_t>::max() ||
+                    sbytes > std::numeric_limits<std::uint32_t>::max() ||
+                    findex >= out.files.size() || comp > 1 || (!comp && sbytes != ubytes)) {
+                    throw ArtifactError("invalid xinfer chunk descriptor");
+                }
+                c.uncompressed_bytes = static_cast<std::uint32_t>(ubytes);
+                c.file_index         = static_cast<std::size_t>(findex);
+                c.stored_bytes       = static_cast<std::uint32_t>(sbytes);
+                c.compressed         = (comp != 0);
+                expected_logical     = checked_add(c.logical_begin, ubytes, "xinfer logical span");
+                out.xinfer_chunks.push_back(c);
+            }
+            if (expected_logical != out.payload_bytes) {
+                throw ArtifactError("xinfer chunks do not cover full logical payload");
+            }
+        }
     }
     return out;
 }
