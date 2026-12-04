@@ -11,6 +11,7 @@ in the [weight table](../../README.md#get-weights). Flash Next and GLM require e
 | [Xinfer Multi-Model Switcher](xinfer-swap.example.toml) | Windows Gaming PC (16GB/12GB Blackwell + 32GB RAM) | Per-model | On-demand swap | Auto-managed |
 | [Qwen3.8-27B (16GB Blackwell)](rtx5080-qwen3_8-27b-5080.toml) | RTX 5080 / 5070 Ti / 5060 Ti 16GB + 32GB RAM | 65,536 | 1 | MTP3 |
 | [Qwen3.6-35B-A3B MoE Offload](rtx5080-qwen3_6-35b-a3b-moe.toml) | RTX 5080 / 5070 Ti / 5060 Ti 16GB + 32GB RAM | 32,768 | 1 | MTP3 |
+| [Qwen4-35B-A3B MoE + Disk PLE](rtx5080-qwen4-35b-a3b-moe.toml) | RTX 5080 / 5070 Ti / 5060 Ti 16GB + 32GB RAM | 65,536 | 1 | MTP3 |
 | [Qwen3.6-35B-A3B](rtx5090-qwen3_6-35b-a3b.toml) | RTX 5090 | 262,144 | 8 | MTP3 |
 | [Qwen3.8-27B NVFP4](rtx5090-qwen3_8-27b-nvfp4.toml) | RTX 5090 | 240,000 | 2 | MTP3 |
 | [Qwen3.8-27B groupwise](rtx5090-qwen3_8-27b-groupwise.toml) | RTX 5090 | 262,144 | 2 | MTP3 |

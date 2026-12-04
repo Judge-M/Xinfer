@@ -205,6 +205,8 @@ def main(argv=None):
             "Qwen3_5MoeForConditionalGeneration": build_qwen3_5,
             "Qwen4ExpForCausalLM": build_qwen4_exp,
             "Qwen4ExpForConditionalGeneration": build_qwen4_exp,
+            "Qwen4MoeForCausalLM": build_qwen4_exp,
+            "Qwen4MoeForConditionalGeneration": build_qwen4_exp,
         }
         if len(architectures) != 1 or architectures[0] not in adapters:
             raise ValueError(f"unsupported source architectures: {architectures!r}")

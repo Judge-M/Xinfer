@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .model import LogicalSource
 from .methods import (
     AuxiliaryValue,
     cast_direct,
@@ -439,6 +440,235 @@ def qwen3_8_flash_next(model, recipe, sources):
         )
 
 
+def _bank_expert_slice(source, rows: int, cols: int, offset: int) -> LogicalSource:
+    return LogicalSource(
+        (rows, cols),
+        f"{source.label}[{offset}:{offset + rows * cols}]",
+        lambda begin, end, src=source, base=offset: src.values(
+            base + begin, base + end
+        ),
+    )
+
+
+def _pack_groupwise_moe_banks(
+    model,
+    recipe,
+    prefix: str,
+    *,
+    experts: int,
+    hidden: int,
+    intermediate: int,
+    gate_up_format: str,
+    down_format: str,
+    order_prefix: tuple[int, ...],
+):
+    width = hidden * intermediate
+    gate_up_parts, down_parts = [], []
+    for expert in range(experts):
+        first, last = expert * width, (expert + 1) * width
+        for role in ("gate", "up"):
+            gate_up_parts.append(
+                (
+                    prefix + role,
+                    first,
+                    last,
+                    _bank_expert_slice(
+                        model.parameters[prefix + role].source,
+                        intermediate,
+                        hidden,
+                        first,
+                    ),
+                )
+            )
+        down_parts.append(
+            (
+                prefix + "down",
+                first,
+                last,
+                _bank_expert_slice(
+                    model.parameters[prefix + "down"].source,
+                    hidden,
+                    intermediate,
+                    first,
+                ),
+            )
+        )
+    for parts, shape, fmt, idx in (
+        (gate_up_parts, (experts * 2 * intermediate, hidden), gate_up_format, 0),
+        (down_parts, (experts * hidden, intermediate), down_format, 1),
+    ):
+        recipe.parent(
+            parts,
+            shape=shape,
+            format=fmt,
+            layout="row_split_k128_v1",
+            method=grouped_mse,
+            order=(*order_prefix, idx),
+        )
+
+
+def qwen4_35b_a3b(model, recipe, sources):
+    """Qwen4-35B-A3B: Q4/Q5 routed experts (GPU+RAM offload), Q8 dense/shared, DirectStorage NF4 PLE."""
+    recipe.provenance.update(
+        mapping="qwen4_exp_v1",
+        q_gate_order="all_query_heads_then_all_gate_heads",
+        convolution_order="tap_channel",
+    )
+    cfg = model.config
+    expected = {
+        "architectures": ["Qwen4ExpForCausalLM"],
+        "hidden_size": 2048,
+        "vocab_size": 248320,
+        "num_hidden_layers": 40,
+        "num_experts": 256,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+        "hc_count": 4,
+        "hc_lowrank": 256,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "indexer_n_heads": 4,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 128,
+        "ple_layer_ids": [1],
+        "split_ngram_parts": 128,
+        "ple_embed_dim": 2048,
+        "layer_types": [
+            "indexed_attention" if l % 4 == 3 else "linear_attention" for l in range(40)
+        ],
+    }
+    for key, value in expected.items():
+        if cfg.get(key) != value:
+            raise ValueError(f"qwen4_35b_a3b requires {key}={value!r}")
+
+    recipe.place("text/*", (0,))
+    for component in ("vision", "mtp"):
+        if component in model.components:
+            recipe.place(component + "/*", (1 if component == "vision" else 2, 0))
+
+    # Vision uses the same groupwise-int profile as Qwen3.5/Qwen3.8.
+    for name, parameter in model.parameters.items():
+        if not name.startswith("vision/") or not parameter.projection:
+            continue
+        if name == "vision/patch_embedding":
+            fmt = Q6
+        elif name.startswith("vision/merger/"):
+            fmt = Q8
+        elif name.endswith(
+            ("/attention/query", "/attention/key", "/attention/value", "/mlp/fc1")
+        ):
+            fmt = Q4
+        else:
+            fmt = Q5
+        _assign(recipe, name, fmt)
+
+    # text/token_embedding remains BF16 as required by Qwen4Exp weight loading.
+    _assign(recipe, "text/output_head", Q6)
+    for name, parameter in model.parameters.items():
+        if not name.startswith("text/layers/") or not parameter.projection:
+            continue
+        if name.endswith(
+            (
+                "/gdn/query",
+                "/gdn/key",
+                "/gdn/value",
+                "/gdn/z",
+                "/gdn/output",
+                "/attention/query",
+                "/attention/output_gate",
+                "/attention/key",
+                "/attention/value",
+                "/attention/index_query",
+                "/attention/index_key",
+                "/attention/output",
+                "/ple/key",
+                "/ple/value",
+                "/moe/shared/gate",
+                "/moe/shared/up",
+                "/moe/shared/down",
+            )
+        ):
+            _assign(recipe, name, Q8)
+
+    h, intermediate, experts = 2048, 512, 256
+    for layer in range(40):
+        moe_prefix = f"text/layers/{layer}/moe/"
+        recipe.group((moe_prefix + "router", moe_prefix + "shared_score"))
+        recipe.group((moe_prefix + "shared/gate", moe_prefix + "shared/up"))
+        _pack_groupwise_moe_banks(
+            model,
+            recipe,
+            moe_prefix + "experts/",
+            experts=experts,
+            hidden=h,
+            intermediate=intermediate,
+            gate_up_format=Q4,
+            down_format=Q5,
+            order_prefix=(3, layer),
+        )
+
+    if "mtp" in model.components:
+        for role in ("token_embedding", "output_head"):
+            recipe.share("mtp/" + role, "text/" + role)
+        for name, parameter in model.parameters.items():
+            if not name.startswith("mtp/") or not parameter.projection:
+                continue
+            if name in ("mtp/fc_embedding", "mtp/fc_hidden") or name.endswith(
+                (
+                    "/attention/query",
+                    "/attention/output_gate",
+                    "/attention/key",
+                    "/attention/value",
+                    "/attention/index_query",
+                    "/attention/index_key",
+                    "/attention/output",
+                    "/moe/shared/gate",
+                    "/moe/shared/up",
+                    "/moe/shared/down",
+                )
+            ):
+                _assign(recipe, name, Q8)
+        mtp_moe = "mtp/layers/0/moe/"
+        recipe.group((mtp_moe + "router", mtp_moe + "shared_score"))
+        recipe.group((mtp_moe + "shared/gate", mtp_moe + "shared/up"))
+        _pack_groupwise_moe_banks(
+            model,
+            recipe,
+            mtp_moe + "experts/",
+            experts=experts,
+            hidden=h,
+            intermediate=intermediate,
+            gate_up_format=Q4,
+            down_format=Q5,
+            order_prefix=(2, 1),
+        )
+
+    rows, k = cfg["ple_shard_shape"]
+    for shard in range(cfg["split_ngram_parts"]):
+        name = f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{shard}.weight"
+        source = tensor_source(sources["base"], name, (rows, k))
+        recipe.parent(
+            [
+                (
+                    "text/layers/1/ple/table",
+                    shard * rows * k,
+                    (shard + 1) * rows * k,
+                    source,
+                )
+            ],
+            shape=(rows, k),
+            format="nf4_g16_e4m3fn",
+            method=stored_scale_mse,
+            order=(4, shard),
+        )
+
+
 def _glm_dflash2(model, recipe):
     if "dflash2" not in model.components:
         return
@@ -810,4 +1040,5 @@ RECIPES = {
     "qwen3_8_27b_nvfp4": qwen3_8_27b_nvfp4,
     "qwen3_6_35b_a3b": qwen3_6_35b_a3b,
     "qwen3_8_flash_next": qwen3_8_flash_next,
+    "qwen4_35b_a3b": qwen4_35b_a3b,
 }

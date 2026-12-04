@@ -25,8 +25,10 @@ def text_config(source):
     if source.get("architectures") not in (
         ["Qwen4ExpForConditionalGeneration"],
         ["Qwen4ExpForCausalLM"],
+        ["Qwen4MoeForConditionalGeneration"],
+        ["Qwen4MoeForCausalLM"],
     ):
-        raise ValueError("expected Qwen4Exp architecture")
+        raise ValueError("expected Qwen4Exp / Qwen4Moe architecture")
     raw = source.get("text_config", source)
     keys = (
         "hidden_size",
@@ -558,10 +560,16 @@ def build_model(
             layer_types=["indexed_attention"],
         )
         records["mtp"] = {"config": m, "target": "text"}
+    src_arch = (base.config.get("architectures") or [""])[0]
+    default_template = (
+        "qwen4_35b_a3b.jinja"
+        if src_arch.startswith("Qwen4Moe")
+        else "qwen3_8_flash_next.jinja"
+    )
     overrides = {
         "chat_template.jinja": Path(__file__).resolve().parents[1]
         / "chat_templates"
-        / "qwen3_8_flash_next.jinja",
+        / default_template,
         **(resource_overrides or {}),
     }
     refs, res, count, special = load_qwen_resources(

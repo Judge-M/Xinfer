@@ -70,6 +70,7 @@ All model architectures below run in Xinfer with text generation (`xinfer`), Ope
 | **Qwen3.8-27B (`qwen3_8_27b_5080`)** | Qwen3.5 Dense | **Full GPU (~11.6 GiB VRAM w/ `--embedding-host`)** | Up to ~127K NVFP4 KV pool (`mtp` or `dflash2`) |
 | **Qwen3.6-27B (`qwen3_6_27b_5080`)** | Qwen3.5 Dense | **Full GPU (~11.6 GiB VRAM w/ `--embedding-host`)** | Up to ~127K NVFP4 KV pool (`mtp`) |
 | **Qwen3.6-35B-A3B** | Qwen3.5 MoE | **16 GiB/12 GiB GPU + 32 GiB RAM (`HostExperts` + GPU LRU expert cache + `--disk-kv-path`)** | Keeps active layers in VRAM and KV cache on NVMe via DirectStorage (`mtp` / `dflash`) |
+| **Qwen4-35B-A3B (`qwen4_35b_a3b`)** | Qwen4Moe (`Qwen4Exp`, 256 experts + Disk PLE) | **16 GiB/12 GiB GPU + 32 GiB RAM (`Q4`/`Q5` `HostExperts` + DirectStorage NF4 PLE on NVMe + `--disk-kv-path`)** | Native 1M context architecture; MTP & Vision supported cleanly |
 | **Inkling-2-Mini** | Inkling2 MoE | **Fits 16 GiB VRAM / MoE offload (`nvfp4_mul` / `mxfp8`)** | Sparse 26.4B / 3.4B active w/ `dspark` (`K=7`) |
 | **Qwen3.8-Flash-Next** | Qwen4Exp (512 experts, Disk PLE) | **Runs via DirectStorage 1.4.0 NVMe Disk PLE + Host/NVMe offload on 32 GiB RAM + 16 GiB/12 GiB Blackwell (RTX 5080/5070 Ti/5060 Ti 16GB/5070)** | `mtp`; pair with `--weight-zstd-cache` & `--disk-kv-path` on fast NVMe SSD |
 | **GLM-5.3-Flash** | GLM5Next MoE | **Runs via `HostExperts` + DirectStorage 1.4.0 weight/KV streaming (`glm5next` / `glm5next_fp4_local`)** | `mtp` or `dflash2` |
@@ -103,6 +104,7 @@ Xinfer's converter works directly with architecture-matching community abliterat
 | **Qwen3.8-27B** | [huihui-ai/Huihui-Qwen3.8-27B-abliterated](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated) | `qwen3_8_27b_5080` | **~11.6 GiB VRAM** w/ `--embedding-host`; MTP & Vision intact |
 | **Qwen3.6-27B** | [llmfan46/Qwen3.6-27B-uncensored-heretic-v2](https://huggingface.co/llmfan46/Qwen3.6-27B-uncensored-heretic-v2) | `qwen3_6_27b_5080` | **~11.6 GiB VRAM** w/ `--embedding-host`; MPOA abliteration |
 | **Qwen3.6-35B-A3B** | [huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated](https://huggingface.co/huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated) (or [llmfan46/Qwen3.6-35B-A3B-uncensored-heretic](https://huggingface.co/llmfan46/Qwen3.6-35B-A3B-uncensored-heretic)) | `qwen3_6_35b_a3b` | `HostExperts` + GPU expert cache + DirectStorage L3 Disk KV on 32 GiB RAM |
+| **Qwen4-35B-A3B** | [OpenUncensored/Qwen4-35B-A3B-Uncensored](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored) (or [kitaniai/Qwen4-35B-A3B-Uncensored](https://huggingface.co/kitaniai/Qwen4-35B-A3B-Uncensored)) | `qwen4_35b_a3b` | `Q4`/`Q5` `HostExperts` + DirectStorage NF4 Disk PLE + `qwen4_35b_a3b.jinja` |
 | **Inkling-2-Mini** | [huihui-ai/Huihui-Inkling-2-Mini-abliterated](https://huggingface.co/huihui-ai/Huihui-Inkling-2-Mini-abliterated) (or [OpenUncensored/Inkling-2-Mini-Uncensored](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored)) | `inkling2` | Native expert formats (`nvfp4_mul`/`mxfp8`) |
 | **Qwen3.8-Flash-Next** | [windowsxp811203/Qwen3.8-Flash-Next-Abliterated](https://huggingface.co/windowsxp811203/Qwen3.8-Flash-Next-Abliterated) + NVIDIA ModelOpt NVFP4 experts | `qwen3_8_flash_next` | Convert w/ `--source nvidia=PATH` for NVFP4 experts; runs with DirectStorage Disk PLE |
 | **GLM-5.3-Flash** | [dealignai/GLM-5.3-Flash-UNCENSORED-FP8](https://huggingface.co/dealignai/GLM-5.3-Flash-UNCENSORED-FP8) or abliteration subspace edits (e.g. [mrfakename/GLM-5.3-Flash-abliterated-GGUF](https://huggingface.co/mrfakename/GLM-5.3-Flash-abliterated-GGUF) `abliteration-edit.npz`) on NVFP4 / FP4-Local | `glm5next` / `glm5next_fp4_local` | Requires ModelOpt NVFP4 or native FP4-Local Safetensors inputs |
@@ -120,7 +122,17 @@ python -m tools.convert `
   --proposal --name qwen3.8-27b `
   --out C:\AI\models\qwen3_8_27b_uncensored_v3.ninfer
 
-# 35B MoE uncensored for 16 GiB Blackwell + 32 GiB RAM (HostExperts + DirectStorage):
+# Qwen4-35B-A3B (official or uncensored) for 16 GiB Blackwell + 32 GiB RAM + DirectStorage Disk PLE:
+hf download Qwen/Qwen4-35B-A3B --local-dir C:\AI\models\Qwen4-35B-A3B
+python -m tools.convert `
+  --model C:\AI\models\Qwen4-35B-A3B `
+  --recipe qwen4_35b_a3b `
+  --components text,mtp `
+  --resource chat_template.jinja=tools/chat_templates/qwen4_35b_a3b.jinja `
+  --proposal --name qwen4-35b-a3b `
+  --out C:\AI\models\qwen4_35b_a3b.ninfer
+
+# 35B MoE uncensored (Qwen3.6-35B-A3B) for 16 GiB Blackwell + 32 GiB RAM (HostExperts + DirectStorage):
 hf download huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated --local-dir C:\AI\models\huihui-qwen3.6-35b-a3b
 python -m tools.convert `
   --model C:\AI\models\huihui-qwen3.6-35b-a3b `
@@ -191,6 +203,7 @@ Ready-to-edit TOML presets live under [examples/configs/](examples/configs/):
 - [`examples/configs/xinfer-swap.example.toml`](examples/configs/xinfer-swap.example.toml) — Multi-model hot-swap config for `xinfer-swap`
 - [`examples/configs/rtx5080-qwen3_8-27b-5080.toml`](examples/configs/rtx5080-qwen3_8-27b-5080.toml) — Dense 27B tuned for 16 GiB Blackwell + 32 GiB RAM + DirectStorage
 - [`examples/configs/rtx5080-qwen3_6-35b-a3b-moe.toml`](examples/configs/rtx5080-qwen3_6-35b-a3b-moe.toml) — `Qwen3.6-35B-A3B` MoE CPU offload + DirectStorage 1.4.0 L3 Disk KV
+- [`examples/configs/rtx5080-qwen4-35b-a3b-moe.toml`](examples/configs/rtx5080-qwen4-35b-a3b-moe.toml) — `Qwen4-35B-A3B` MoE CPU offload + DirectStorage 1.4.0 Disk PLE + L3 Disk KV
 
 ### 1. DirectStorage 1.4.0 MoE (`Qwen3.6-35B-A3B`) & Dense 27B CLI
 

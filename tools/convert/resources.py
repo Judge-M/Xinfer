@@ -77,10 +77,19 @@ def load_resources(
     references: dict[str, dict[str, str]] = {}
     payloads: dict[str, bytes] = {}
     parsed: dict[str, dict] = {}
+    use_compat_dir = (
+        not (model_dir / "tokenizer.json").is_file()
+        and (model_dir / "tokenizer-compat" / "tokenizer.json").is_file()
+    )
     for component, names in roles.items():
         references[component] = {}
         for role in names:
-            path = Path(overrides[role]) if role in overrides else model_dir / role
+            if role in overrides:
+                path = Path(overrides[role])
+            elif use_compat_dir and (model_dir / "tokenizer-compat" / role).is_file():
+                path = model_dir / "tokenizer-compat" / role
+            else:
+                path = model_dir / role
             data = path.read_bytes()
             if not data:
                 raise ValueError(f"{path}: resource is empty")
