@@ -409,7 +409,7 @@ export default function App() {
 
           <div className="sidebar-footer">
             <div>Swap Proxy: <code>{swapUrl}</code></div>
-            <div>Attribution: Neroued/ninfer · mostlygeek/llama-swap · Niko1221/Strata</div>
+            <div>Xinfer by Matt Judge · Apache 2.0</div>
           </div>
         </aside>
 
