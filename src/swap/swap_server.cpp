@@ -1,6 +1,7 @@
 #include "swap/swap_server.h"
 
 #include "swap/hardware_probe.h"
+#include "swap/hf_downloader.h"
 
 #include <nlohmann/json.hpp>
 
@@ -91,14 +92,8 @@ std::string quote_shell(std::string_view arg) {
 }
 
 std::string find_python_executable() {
-    if (const char* env = std::getenv("XINFER_PYTHON"); env && *env) return env;
-#if defined(_WIN32)
-    if (const char* local = std::getenv("LOCALAPPDATA")) {
-        const std::filesystem::path p =
-            std::filesystem::path(local) / "Programs" / "Python" / "Python312" / "python.exe";
-        if (std::filesystem::exists(p)) return p.string();
-    }
-#endif
+    const auto env = probe_converter_env();
+    if (!env.python_executable.empty()) return env.python_executable;
     return "python";
 }
 
@@ -110,11 +105,22 @@ bool is_sse_request(std::string_view body) {
 }
 
 std::filesystem::path resolve_config_working_dir(const SwapConfig& cfg) {
-    if (!cfg.repo_root.empty()) return cfg.repo_root;
-    if (!cfg.serve_binary.empty() && !cfg.serve_binary.parent_path().empty()) {
-        return cfg.serve_binary.parent_path();
+    std::error_code ec;
+    const auto has_tools = [&](const std::filesystem::path& p) {
+        return !p.empty() && std::filesystem::is_directory(p / "tools", ec);
+    };
+    if (has_tools(cfg.repo_root)) return cfg.repo_root;
+    if (!cfg.serve_binary.empty()) {
+        if (has_tools(cfg.serve_binary.parent_path())) return cfg.serve_binary.parent_path();
+        if (has_tools(cfg.serve_binary.parent_path().parent_path())) {
+            return cfg.serve_binary.parent_path().parent_path();
+        }
     }
-    return {};
+    const auto cwd = std::filesystem::current_path(ec);
+    if (has_tools(cwd)) return cwd;
+    if (has_tools(cwd.parent_path())) return cwd.parent_path();
+    if (!cfg.repo_root.empty()) return cfg.repo_root;
+    return cwd;
 }
 
 } // namespace
@@ -130,6 +136,19 @@ SwapServer::SwapServer(SwapConfig config, std::filesystem::path config_file_path
 SwapServer::~SwapServer() {
     stop();
     if (watchdog_.joinable()) watchdog_.join();
+    std::vector<std::unique_ptr<BackgroundTask>> joined;
+    {
+        std::lock_guard lock(tasks_mutex_);
+        joined.swap(tasks_);
+    }
+    for (auto& t : joined) {
+        t->cancel.store(true);
+        {
+            std::lock_guard lock(t->mutex);
+            if (t->process) t->process->stop();
+        }
+        if (t->worker.joinable()) t->worker.join();
+    }
 }
 
 std::uint16_t SwapServer::allocate_backend_port() {
@@ -393,6 +412,10 @@ void SwapServer::register_routes() {
     server_.Get("/api/hardware", [this](const httplib::Request& req, httplib::Response& res) {
         handle_hardware(req, res);
     });
+    server_.Get("/api/converter-status",
+                [this](const httplib::Request& req, httplib::Response& res) {
+                    handle_converter_status(req, res);
+                });
     server_.Post("/api/scan-models", [this](const httplib::Request& req, httplib::Response& res) {
         handle_scan_models(req, res);
     });
@@ -596,6 +619,19 @@ void SwapServer::handle_swap_unload(const httplib::Request&, httplib::Response& 
     write_json(res, 200, {{"status", "idle"}});
 }
 
+void SwapServer::upsert_model_spec(SwapModelSpec spec) {
+    std::lock_guard lock(state_mutex_);
+    auto it = std::find_if(config_.models.begin(), config_.models.end(),
+                           [&](const auto& m) { return m.id == spec.id; });
+    if (it != config_.models.end())
+        *it = std::move(spec);
+    else
+        config_.models.push_back(std::move(spec));
+    if (!config_file_path_.empty() && config_file_path_.extension() == ".json") {
+        save_swap_config_json(config_file_path_, config_);
+    }
+}
+
 void SwapServer::handle_swap_upsert_model(const httplib::Request& req, httplib::Response& res) {
     try {
         const Json body = Json::parse(req.body);
@@ -614,17 +650,9 @@ void SwapServer::handle_swap_upsert_model(const httplib::Request& req, httplib::
             for (const auto& a : body["extra_args"]) spec.extra_args.push_back(a.get<std::string>());
         }
 
-        std::lock_guard lock(state_mutex_);
-        auto it = std::find_if(config_.models.begin(), config_.models.end(),
-                               [&](const auto& m) { return m.id == spec.id; });
-        if (it != config_.models.end())
-            *it = spec;
-        else
-            config_.models.push_back(spec);
-        if (!config_file_path_.empty() && config_file_path_.extension() == ".json") {
-            save_swap_config_json(config_file_path_, config_);
-        }
-        write_json(res, 200, {{"saved", spec.id}});
+        const std::string saved_id = spec.id;
+        upsert_model_spec(std::move(spec));
+        write_json(res, 200, {{"saved", saved_id}});
     } catch (const std::exception& err) { write_error(res, 400, err.what()); }
 }
 
@@ -676,21 +704,49 @@ void SwapServer::handle_scan_models(const httplib::Request& req, httplib::Respon
     write_json(res, 200, {{"directory", dir.string()}, {"artifacts", std::move(arr)}});
 }
 
+void SwapServer::handle_converter_status(const httplib::Request&, httplib::Response& res) {
+    const auto env = probe_converter_env();
+    write_json(res, 200,
+               {{"python_found", env.python_found},
+                {"ready", env.ready},
+                {"cuda_available", env.cuda_available},
+                {"in_xinfer_venv", env.in_xinfer_venv},
+                {"python_executable", env.python_executable},
+                {"venv_dir", env.venv_dir.string()},
+                {"message", env.message}});
+}
+
 void SwapServer::handle_list_tasks(const httplib::Request&, httplib::Response& res) {
     std::lock_guard lock(tasks_mutex_);
     Json arr = Json::array();
     for (const auto& t : tasks_) {
-        if (t->status == "running" && t->process && !t->process->running()) {
-            t->exit_code = t->process->exit_code();
-            t->status    = t->exit_code == 0 ? "succeeded" : "failed";
+        std::lock_guard tlock(t->mutex);
+        std::vector<std::string> combined_logs(t->logs.begin(), t->logs.end());
+        if (t->process) {
+            for (auto& line : t->process->recent_logs(60)) {
+                combined_logs.push_back(std::move(line));
+            }
+        }
+        if (combined_logs.size() > 80) {
+            combined_logs.erase(combined_logs.begin(),
+                                combined_logs.end() - static_cast<std::ptrdiff_t>(80));
         }
         arr.push_back({
             {"id", t->id},
             {"kind", t->kind},
             {"label", t->label},
             {"status", t->status},
+            {"phase", t->phase},
             {"exit_code", t->exit_code},
-            {"logs", t->process ? Json(t->process->recent_logs(60)) : Json::array()},
+            {"progress_percent", t->progress_percent},
+            {"bytes_downloaded", t->bytes_downloaded},
+            {"bytes_total", t->bytes_total},
+            {"files_done", t->files_done},
+            {"files_total", t->files_total},
+            {"speed_bytes_per_sec", t->speed_bytes_per_sec},
+            {"current_file", t->current_file},
+            {"registered_model_id", t->registered_model_id},
+            {"logs", std::move(combined_logs)},
         });
     }
     write_json(res, 200, {{"tasks", std::move(arr)}});
@@ -700,55 +756,332 @@ void SwapServer::handle_create_task(const httplib::Request& req, httplib::Respon
     try {
         const Json body        = Json::parse(req.body);
         const std::string kind = body.at("kind").get<std::string>();
-        const std::string py   = find_python_executable();
         const auto repo        = resolve_config_working_dir(config_);
 
-        std::string cmd;
-        std::string label;
-        if (kind == "upgrade_v2") {
-            const auto src = body.at("source").get<std::string>();
-            const auto dst = body.at("output").get<std::string>();
-            label          = "Upgrade v2 -> v3: " + std::filesystem::path(src).filename().string();
-            cmd            = quote_shell(py) + " " +
-                  quote_shell((repo / "tools" / "upgrade_ninfer_v2_to_v3.py").string()) + " " +
-                  quote_shell(src) + " " + quote_shell(dst);
+        auto task  = std::make_unique<BackgroundTask>();
+        task->id   = "task-" + std::to_string(next_task_seq_++);
+        task->kind = kind;
+
+        const auto run_subprocess = [](BackgroundTask* raw, const std::string& cmd,
+                                       const std::filesystem::path& cwd) -> int {
+            auto proc = std::make_unique<ProcessSupervisor>();
+            proc->start(cmd, cwd, {});
+            ProcessSupervisor* proc_ptr = proc.get();
+            {
+                std::lock_guard tlock(raw->mutex);
+                raw->process = std::move(proc);
+            }
+            while (!raw->cancel.load() && proc_ptr->running()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+            if (raw->cancel.load() && proc_ptr->running()) {
+                proc_ptr->stop();
+            }
+            const int rc = proc_ptr->exit_code();
+            for (auto& l : proc_ptr->recent_logs(120)) raw->append_log(l);
+            {
+                std::lock_guard tlock(raw->mutex);
+                raw->process.reset();
+            }
+            return rc;
+        };
+
+        SwapModelSpec base_spec;
+        base_spec.preset     = body.value("preset", std::string{});
+        base_spec.uncensored = body.value("uncensored", false);
+        if (body.contains("extra_args") && body["extra_args"].is_array()) {
+            for (const auto& a : body["extra_args"]) {
+                base_spec.extra_args.push_back(a.get<std::string>());
+            }
+        }
+
+        BackgroundTask* raw_task = task.get();
+        if (kind == "setup_converter") {
+            task->label = "Setup Python + PyTorch Converter Runtime";
+            task->worker = std::thread([raw_task, repo, run_subprocess] {
+                {
+                    std::lock_guard lock(raw_task->mutex);
+                    raw_task->phase = "installing_runtime";
+                }
+                raw_task->append_log("Checking / installing Python + PyTorch converter runtime...");
+                const int rc = run_subprocess(raw_task, build_converter_setup_command(), repo);
+                const auto env = probe_converter_env();
+                std::lock_guard lock(raw_task->mutex);
+                raw_task->exit_code        = (rc == 0 && env.ready) ? 0 : (rc != 0 ? rc : 1);
+                raw_task->status           = raw_task->exit_code == 0 ? "succeeded" : "failed";
+                raw_task->phase            = raw_task->exit_code == 0 ? "done" : "error";
+                raw_task->progress_percent = raw_task->exit_code == 0 ? 100.0 : raw_task->progress_percent;
+            });
+        } else if (kind == "upgrade_v2") {
+            const auto src        = body.at("source").get<std::string>();
+            const auto dst        = body.at("output").get<std::string>();
+            const bool auto_reg   = body.value("auto_register", true);
+            const auto reg_id     = body.value("model_id", std::filesystem::path(dst).stem().string());
+            const auto py         = find_python_executable();
+            task->label           = "Upgrade v2 -> v3: " + std::filesystem::path(src).filename().string();
+            const std::string cmd = quote_shell(py) + " " +
+                                    quote_shell((repo / "tools" / "upgrade_ninfer_v2_to_v3.py").string()) +
+                                    " " + quote_shell(src) + " " + quote_shell(dst);
+            SwapModelSpec spec = base_spec;
+            spec.id            = reg_id;
+            spec.model_path    = dst;
+            task->worker = std::thread([this, raw_task, cmd, repo, run_subprocess, auto_reg, reg_id, spec] {
+                {
+                    std::lock_guard lock(raw_task->mutex);
+                    raw_task->phase = "upgrading";
+                }
+                const int rc = run_subprocess(raw_task, cmd, repo);
+                if (rc == 0 && auto_reg) {
+                    upsert_model_spec(spec);
+                    std::lock_guard lock(raw_task->mutex);
+                    raw_task->registered_model_id = reg_id;
+                }
+                std::lock_guard lock(raw_task->mutex);
+                raw_task->exit_code        = rc;
+                raw_task->status           = rc == 0 ? "succeeded" : "failed";
+                raw_task->phase            = rc == 0 ? "done" : "error";
+                raw_task->progress_percent = rc == 0 ? 100.0 : raw_task->progress_percent;
+            });
         } else if (kind == "convert") {
-            const auto model_dir = body.at("model_dir").get<std::string>();
-            const auto recipe    = body.at("recipe").get<std::string>();
-            const auto name      = body.at("name").get<std::string>();
-            const auto out       = body.at("output").get<std::string>();
-            const auto comps     = body.value("components", std::string("text,mtp"));
-            const auto tpl       = body.value("chat_template", std::string{});
-            label                = "Convert " + name + " (" + recipe + ")";
-            cmd                  = quote_shell(py) + " -m tools.convert --model " + quote_shell(model_dir) +
-                  " --recipe " + quote_shell(recipe) + " --components " + quote_shell(comps) +
-                  " --proposal --name " + quote_shell(name) + " --out " + quote_shell(out);
+            const auto model_dir   = body.at("model_dir").get<std::string>();
+            const auto recipe      = body.at("recipe").get<std::string>();
+            const auto name        = body.at("name").get<std::string>();
+            const auto out         = body.at("output").get<std::string>();
+            const auto comps       = body.value("components", std::string("text,mtp"));
+            const auto tpl         = body.value("chat_template", std::string{});
+            const auto comp_dir    = body.value("companion_dir", std::string{});
+            const auto comp_role   = body.value("companion_role", std::string("nvidia"));
+            const bool auto_reg    = body.value("auto_register", true);
+            const auto env         = probe_converter_env();
+            const std::string py   = !env.python_executable.empty() ? env.python_executable : "python";
+            const std::string dev  = env.cuda_available ? "cuda" : "cpu";
+            task->label            = "Convert " + name + " (" + recipe + ")";
+            std::string cmd = quote_shell(py) + " -m tools.convert --model " + quote_shell(model_dir) +
+                              " --recipe " + quote_shell(recipe) + " --components " +
+                              quote_shell(comps) + " --device " + dev + " --proposal --name " +
+                              quote_shell(name) + " --out " + quote_shell(out);
             if (!tpl.empty()) cmd += " --resource chat_template.jinja=" + quote_shell(tpl);
-        } else if (kind == "download") {
-            const auto hf_repo = body.at("hf_repo").get<std::string>();
-            const auto out_dir = body.at("output_dir").get<std::string>();
-            const auto include = body.value("include", std::string{});
-            label              = "Download " + hf_repo;
-            cmd                = "hf download " + quote_shell(hf_repo) + " --local-dir " + quote_shell(out_dir);
-            if (!include.empty()) cmd += " --include " + quote_shell(include);
+            if (!comp_dir.empty()) cmd += " --source " + comp_role + "=" + quote_shell(comp_dir);
+            SwapModelSpec spec = base_spec;
+            spec.id            = name;
+            spec.model_path    = out;
+            task->worker = std::thread([this, raw_task, cmd, repo, run_subprocess, env_ready = env.ready,
+                                        auto_reg, name, spec] {
+                if (!env_ready) {
+                    raw_task->append_log("ERROR: PyTorch converter runtime is not installed. Click 'Setup Converter Runtime' first.");
+                    std::lock_guard lock(raw_task->mutex);
+                    raw_task->exit_code = 1;
+                    raw_task->status    = "failed";
+                    raw_task->phase     = "error";
+                    return;
+                }
+                {
+                    std::lock_guard lock(raw_task->mutex);
+                    raw_task->phase = "converting";
+                }
+                const int rc = run_subprocess(raw_task, cmd, repo);
+                if (rc == 0 && auto_reg) {
+                    upsert_model_spec(spec);
+                    std::lock_guard lock(raw_task->mutex);
+                    raw_task->registered_model_id = name;
+                }
+                std::lock_guard lock(raw_task->mutex);
+                raw_task->exit_code        = rc;
+                raw_task->status           = rc == 0 ? "succeeded" : "failed";
+                raw_task->phase            = rc == 0 ? "done" : "error";
+                raw_task->progress_percent = rc == 0 ? 100.0 : raw_task->progress_percent;
+            });
+        } else if (kind == "download" || kind == "install") {
+            const auto hf_repo       = body.at("hf_repo").get<std::string>();
+            const auto out_dir_str   = body.value("output_dir", config_.models_dir.string());
+            const auto include       = body.value("include", std::string{});
+            const auto hf_token      = body.value("hf_token", std::string{});
+            const auto install_kind  = body.value("install_kind",
+                                                  include.find(".ninfer") != std::string::npos ? std::string("ninfer")
+                                                                                               : std::string("download"));
+            const auto model_id      = body.value("model_id", std::string{});
+            const auto recipe        = body.value("recipe", std::string{});
+            const auto comps         = body.value("components", std::string("text,mtp"));
+            const auto tpl           = body.value("chat_template", std::string{});
+            const auto comp_repo     = body.value("companion_hf_repo", std::string{});
+            const auto comp_role     = body.value("companion_role", std::string("nvidia"));
+            const bool only_ninfer   = (install_kind == "ninfer") || body.value("only_ninfer", false);
+
+            task->label = (kind == "install" ? "Install " : "Download ") +
+                          (model_id.empty() ? hf_repo : model_id);
+
+            const auto base_models_dir = std::filesystem::path(out_dir_str.empty() ? "C:\\AI\\models" : out_dir_str);
+            const auto out_dir =
+                (kind == "install" && !only_ninfer && !model_id.empty())
+                    ? (base_models_dir / ("hf-" + model_id))
+                    : base_models_dir;
+
+            task->worker = std::thread([this, raw_task, repo, run_subprocess, base_spec,
+                                        kind, install_kind, hf_repo, out_dir, base_models_dir,
+                                        hf_token, only_ninfer, model_id, recipe, comps, tpl,
+                                        comp_repo, comp_role] {
+                const auto progress_cb = [raw_task](const HfDownloadProgress& p) {
+                    std::lock_guard lock(raw_task->mutex);
+                    if (!p.current_file.empty()) raw_task->current_file = p.current_file;
+                    if (p.files_total > 0) {
+                        raw_task->files_done  = p.files_done;
+                        raw_task->files_total = p.files_total;
+                    }
+                    if (p.bytes_total > 0) {
+                        raw_task->bytes_downloaded = p.bytes_done;
+                        raw_task->bytes_total      = p.bytes_total;
+                        raw_task->progress_percent = p.percent;
+                    }
+                    raw_task->speed_bytes_per_sec = p.speed_bytes_per_sec;
+                    if (!p.log_line.empty()) {
+                        raw_task->logs.push_back(p.log_line);
+                        while (raw_task->logs.size() > 120) raw_task->logs.pop_front();
+                    }
+                };
+
+                ConverterEnvStatus env;
+                if (kind == "install" && install_kind == "convert") {
+                    env = probe_converter_env();
+                    if (!env.ready) {
+                        {
+                            std::lock_guard lock(raw_task->mutex);
+                            raw_task->phase = "installing_runtime";
+                        }
+                        raw_task->append_log("Converter runtime missing PyTorch — installing Python/PyTorch venv first...");
+                        const int setup_rc = run_subprocess(raw_task, build_converter_setup_command(), repo);
+                        env                = probe_converter_env();
+                        if (setup_rc != 0 || !env.ready) {
+                            raw_task->append_log("Failed to bootstrap Python + PyTorch runtime.");
+                            std::lock_guard lock(raw_task->mutex);
+                            raw_task->exit_code = setup_rc != 0 ? setup_rc : 1;
+                            raw_task->status    = "failed";
+                            raw_task->phase     = "error";
+                            return;
+                        }
+                    }
+                }
+
+                {
+                    std::lock_guard lock(raw_task->mutex);
+                    raw_task->phase = "downloading";
+                }
+                const auto dl = download_hf_repo(
+                    {.repo_id = hf_repo, .output_dir = out_dir, .only_ninfer = only_ninfer, .hf_token = hf_token},
+                    progress_cb, raw_task->cancel);
+                if (!dl.ok) {
+                    raw_task->append_log("ERROR: " + dl.error);
+                    std::lock_guard lock(raw_task->mutex);
+                    raw_task->exit_code = 1;
+                    raw_task->status    = "failed";
+                    raw_task->phase     = "error";
+                    return;
+                }
+
+                if (only_ninfer) {
+                    if (kind == "install" && !model_id.empty() && !dl.primary_ninfer_file.empty()) {
+                        {
+                            std::lock_guard lock(raw_task->mutex);
+                            raw_task->phase = "registering";
+                        }
+                        SwapModelSpec spec = base_spec;
+                        spec.id            = model_id;
+                        spec.model_path    = dl.primary_ninfer_file;
+                        upsert_model_spec(std::move(spec));
+                        raw_task->append_log("Registered " + model_id + " -> " +
+                                             dl.primary_ninfer_file.string());
+                        std::lock_guard lock(raw_task->mutex);
+                        raw_task->registered_model_id = model_id;
+                    }
+                    std::lock_guard lock(raw_task->mutex);
+                    raw_task->exit_code        = 0;
+                    raw_task->status           = "succeeded";
+                    raw_task->phase            = "done";
+                    raw_task->progress_percent = 100.0;
+                    return;
+                }
+
+                if (kind == "download") {
+                    std::lock_guard lock(raw_task->mutex);
+                    raw_task->exit_code        = 0;
+                    raw_task->status           = "succeeded";
+                    raw_task->phase            = "done";
+                    raw_task->progress_percent = 100.0;
+                    return;
+                }
+
+                std::filesystem::path companion_dir;
+                if (!comp_repo.empty()) {
+                    {
+                        std::lock_guard lock(raw_task->mutex);
+                        raw_task->phase = "downloading_companion";
+                    }
+                    companion_dir = base_models_dir / ("hf-" + model_id + "-companion");
+                    const auto cdl = download_hf_repo(
+                        {.repo_id = comp_repo, .output_dir = companion_dir, .only_ninfer = false, .hf_token = hf_token},
+                        progress_cb, raw_task->cancel);
+                    if (!cdl.ok) {
+                        raw_task->append_log("ERROR companion download: " + cdl.error);
+                        std::lock_guard lock(raw_task->mutex);
+                        raw_task->exit_code = 1;
+                        raw_task->status    = "failed";
+                        raw_task->phase     = "error";
+                        return;
+                    }
+                }
+
+                {
+                    std::lock_guard lock(raw_task->mutex);
+                    raw_task->phase        = "converting";
+                    raw_task->current_file = "tools.convert (" + recipe + ")";
+                }
+                const auto out_ninfer  = base_models_dir / (model_id + ".ninfer");
+                const std::string dev  = env.cuda_available ? "cuda" : "cpu";
+                std::string conv_cmd   = quote_shell(env.python_executable) +
+                                       " -m tools.convert --model " + quote_shell(out_dir.string()) +
+                                       " --recipe " + quote_shell(recipe) + " --components " +
+                                       quote_shell(comps) + " --device " + dev + " --proposal --name " +
+                                       quote_shell(model_id) + " --out " + quote_shell(out_ninfer.string());
+                if (!tpl.empty()) conv_cmd += " --resource chat_template.jinja=" + quote_shell(tpl);
+                if (!companion_dir.empty()) {
+                    conv_cmd += " --source " + comp_role + "=" + quote_shell(companion_dir.string());
+                }
+                raw_task->append_log("Running conversion (" + dev + "): " + recipe);
+                const int rc = run_subprocess(raw_task, conv_cmd, repo);
+                if (rc != 0) {
+                    std::lock_guard lock(raw_task->mutex);
+                    raw_task->exit_code = rc;
+                    raw_task->status    = "failed";
+                    raw_task->phase     = "error";
+                    return;
+                }
+
+                {
+                    std::lock_guard lock(raw_task->mutex);
+                    raw_task->phase = "registering";
+                }
+                SwapModelSpec spec = base_spec;
+                spec.id            = model_id;
+                spec.model_path    = out_ninfer;
+                upsert_model_spec(std::move(spec));
+                raw_task->append_log("Registered " + model_id + " -> " + out_ninfer.string());
+                std::lock_guard lock(raw_task->mutex);
+                raw_task->registered_model_id = model_id;
+                raw_task->exit_code           = 0;
+                raw_task->status              = "succeeded";
+                raw_task->phase               = "done";
+                raw_task->progress_percent    = 100.0;
+            });
         } else {
             write_error(res, 400, "Unsupported task kind: " + kind);
             return;
         }
-
-        auto task     = std::make_unique<BackgroundTask>();
-        task->id      = "task-" + std::to_string(next_task_seq_++);
-        task->kind    = kind;
-        task->label   = label;
-        task->process = std::make_unique<ProcessSupervisor>();
-        task->process->start(cmd, repo, {});
 
         const std::string created_id = task->id;
         {
             std::lock_guard lock(tasks_mutex_);
             tasks_.push_back(std::move(task));
         }
-        write_json(res, 202, {{"id", created_id}, {"label", label}, {"status", "running"}});
+        write_json(res, 202, {{"id", created_id}, {"label", raw_task->label}, {"status", "running"}});
     } catch (const std::exception& err) { write_error(res, 400, err.what()); }
 }
 

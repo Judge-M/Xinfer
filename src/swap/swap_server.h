@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -31,9 +32,30 @@ struct BackgroundTask {
     std::string id;
     std::string kind;
     std::string label;
+    std::atomic<bool> cancel{false};
+
+    mutable std::mutex mutex;
     std::string status = "running"; // running | succeeded | failed
+    std::string phase  = "queued";
     int exit_code      = 0;
+    double progress_percent        = 0.0;
+    std::uint64_t bytes_downloaded = 0;
+    std::uint64_t bytes_total      = 0;
+    std::size_t files_done         = 0;
+    std::size_t files_total        = 0;
+    double speed_bytes_per_sec     = 0.0;
+    std::string current_file;
+    std::string registered_model_id;
+    std::deque<std::string> logs;
     std::unique_ptr<ProcessSupervisor> process;
+    std::thread worker;
+
+    void append_log(const std::string& line) {
+        if (line.empty()) return;
+        std::lock_guard lock(mutex);
+        logs.push_back(line);
+        while (logs.size() > 120) logs.pop_front();
+    }
 };
 
 class SwapServer {
@@ -82,8 +104,11 @@ private:
     void handle_swap_delete_model(const httplib::Request& req, httplib::Response& res);
     void handle_hardware(const httplib::Request& req, httplib::Response& res);
     void handle_scan_models(const httplib::Request& req, httplib::Response& res);
+    void handle_converter_status(const httplib::Request& req, httplib::Response& res);
     void handle_list_tasks(const httplib::Request& req, httplib::Response& res);
     void handle_create_task(const httplib::Request& req, httplib::Response& res);
+
+    void upsert_model_spec(SwapModelSpec spec);
 
     SwapConfig config_;
     std::filesystem::path config_file_path_;

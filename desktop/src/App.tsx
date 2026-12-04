@@ -22,6 +22,7 @@ import { MODEL_CATALOG, CatalogEntry } from "./catalog";
 import type {
   BackgroundTask,
   ChatMessage,
+  ConverterEnvStatus,
   HardwareSnapshot,
   MonitorSnapshot,
   ScannedArtifact,
@@ -36,6 +37,12 @@ const fmtGiB = (bytes?: number): string => {
   return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 };
 
+const fmtSpeed = (bps?: number): string => {
+  if (!bps || bps <= 0) return "";
+  const mb = bps / (1024 * 1024);
+  return mb >= 1 ? `${mb.toFixed(1)} MB/s` : `${(bps / 1024).toFixed(0)} KB/s`;
+};
+
 export default function App() {
   const [tab, setTab] = useState<Tab>("models");
   const [swapUrl, setSwapUrl] = useState("http://127.0.0.1:8080");
@@ -44,6 +51,7 @@ export default function App() {
   const [scanDir, setScanDir] = useState("C:\\AI\\models");
 
   const [hardware, setHardware] = useState<HardwareSnapshot | null>(null);
+  const [converterEnv, setConverterEnv] = useState<ConverterEnvStatus | null>(null);
   const [status, setStatus] = useState<SwapStatus | null>(null);
   const [models, setModels] = useState<SwapModel[]>([]);
   const [scanned, setScanned] = useState<ScannedArtifact[]>([]);
@@ -51,6 +59,7 @@ export default function App() {
   const [monitor, setMonitor] = useState<MonitorSnapshot | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
   const [notice, setNotice] = useState<string>("");
+  const [hfToken, setHfToken] = useState<string>("");
   const [filterUncensored, setFilterUncensored] = useState<"all" | "standard" | "uncensored">("all");
 
   // Chat state
@@ -87,13 +96,15 @@ export default function App() {
 
   const refreshAll = async () => {
     try {
-      const [hwRes, stRes, modRes, taskRes] = await Promise.all([
+      const [hwRes, stRes, modRes, taskRes, convRes] = await Promise.all([
         fetch(`${swapUrl}/api/hardware`),
         fetch(`${swapUrl}/swap/status`),
         fetch(`${swapUrl}/swap/models`),
         fetch(`${swapUrl}/api/tasks`),
+        fetch(`${swapUrl}/api/converter-status`),
       ]);
       if (hwRes.ok) setHardware(await hwRes.json());
+      if (convRes.ok) setConverterEnv(await convRes.json());
       if (stRes.ok) {
         const st: SwapStatus = await stRes.json();
         setStatus(st);
@@ -235,7 +246,7 @@ export default function App() {
     await refreshAll();
   };
 
-  const startTask = async (payload: Record<string, string>) => {
+  const startTask = async (payload: Record<string, unknown>) => {
     const res = await fetch(`${swapUrl}/api/tasks`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -246,21 +257,33 @@ export default function App() {
     await refreshAll();
   };
 
-  const startCatalogDownloadAndConvert = async (entry: CatalogEntry) => {
-    const outDir = `${scanDir}\\hf-${entry.id}`;
-    if (entry.hfRepo.startsWith("neroued/")) {
-      await startTask({
-        kind: "download",
-        hf_repo: entry.hfRepo,
-        output_dir: scanDir,
-      });
-    } else {
-      await startTask({
-        kind: "download",
-        hf_repo: entry.hfRepo,
-        output_dir: outDir,
-      });
-    }
+  const installExtraArgs = (entry: CatalogEntry) => [
+    ...entry.defaultArgs,
+    "--weight-zstd-cache",
+    wcacheDir,
+    "--disk-kv-path",
+    diskKvDir,
+    "--disk-kv-capacity",
+    "64GiB",
+  ];
+
+  const startCatalogInstall = async (entry: CatalogEntry) => {
+    await startTask({
+      kind: "install",
+      install_kind: entry.installKind === "ninfer" ? "ninfer" : "convert",
+      model_id: entry.id,
+      hf_repo: entry.hfRepo,
+      output_dir: scanDir,
+      recipe: entry.recipe,
+      components: entry.components,
+      chat_template: entry.chatTemplate ?? "",
+      companion_hf_repo: entry.companionHfRepo ?? "",
+      companion_role: entry.companionRole ?? "nvidia",
+      preset: entry.recommendedPreset === "dense_16gb" ? "16GB Blackwell Dense 27B" : "16GB + 32GB MoE Offload",
+      uncensored: entry.uncensored,
+      extra_args: installExtraArgs(entry),
+      hf_token: hfToken.trim(),
+    });
   };
 
   const sendChat = async () => {
@@ -560,7 +583,7 @@ export default function App() {
                   <div>
                     <h2 className="card-title">Model Catalog (Standard + Community Uncensored)</h2>
                     <div className="muted">
-                      Download pre-converted v3 artifacts or community abliterated Safetensors directly into your models directory.
+                      1-Click Install downloads via built-in libcurl, auto-bootstraps Python/PyTorch if converting Safetensors, and auto-registers into xinfer-swap.
                     </div>
                   </div>
                   <div className="row">
@@ -575,6 +598,69 @@ export default function App() {
                     ))}
                   </div>
                 </div>
+
+                <div className="model-row" style={{ marginBottom: 12 }}>
+                  <div>
+                    <div className="row">
+                      <strong>Converter Runtime (for Safetensors / Uncensored models)</strong>
+                      <span className={`pill ${converterEnv?.ready ? "ok" : "warn"}`}>
+                        {converterEnv?.ready
+                          ? converterEnv.cuda_available
+                            ? "Ready (CUDA PyTorch)"
+                            : "Ready (CPU PyTorch)"
+                          : "Not Installed (optional for Ready .ninfer)"}
+                      </span>
+                    </div>
+                    <div className="muted" style={{ marginTop: 4 }}>
+                      {converterEnv?.message || "Checking Python + PyTorch converter runtime..."}
+                    </div>
+                  </div>
+                  <div className="row">
+                    <input
+                      type="password"
+                      style={{ width: 170 }}
+                      placeholder="Optional HF_TOKEN"
+                      value={hfToken}
+                      onChange={(e) => setHfToken(e.target.value)}
+                    />
+                    {!converterEnv?.ready && (
+                      <button className="btn primary" onClick={() => void startTask({ kind: "setup_converter" })}>
+                        <Download size={14} /> Setup Converter Runtime
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {tasks.length > 0 && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 14 }}>
+                    {tasks.map((t) => (
+                      <div className="model-row" style={{ flexDirection: "column", alignItems: "stretch" }} key={t.id}>
+                        <div className="row" style={{ justifyContent: "space-between" }}>
+                          <div className="row">
+                            <strong>{t.label}</strong>
+                            <span className="pill">{t.phase || t.kind}</span>
+                            <span className={`pill ${t.status === "succeeded" ? "ok" : t.status === "failed" ? "danger" : "warn"}`}>
+                              {t.status}
+                            </span>
+                          </div>
+                          <div className="muted">
+                            {t.bytes_total ? `${fmtGiB(t.bytes_downloaded)} / ${fmtGiB(t.bytes_total)}` : ""}
+                            {t.speed_bytes_per_sec ? ` · ${fmtSpeed(t.speed_bytes_per_sec)}` : ""}
+                            {t.progress_percent ? ` · ${t.progress_percent.toFixed(0)}%` : ""}
+                          </div>
+                        </div>
+                        {t.status === "running" && (
+                          <div className="progress-track">
+                            <div className="progress-fill" style={{ width: `${Math.max(4, t.progress_percent ?? 0)}%` }} />
+                          </div>
+                        )}
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          {t.current_file || t.logs[t.logs.length - 1] || "Working..."}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
                 <div className="disclaimer-box" style={{ marginBottom: 14 }}>
                   <div className="row" style={{ marginBottom: 4 }}>
@@ -594,6 +680,9 @@ export default function App() {
                         <div className="row">
                           <strong>{entry.name}</strong>
                           <span className="pill">{entry.family}</span>
+                          {entry.installKind === "ninfer" && <span className="pill ok">Ready .ninfer</span>}
+                          {entry.installKind === "convert" && <span className="pill">Auto-Convert</span>}
+                          {entry.installKind === "advanced" && <span className="pill warn">Manual Edit</span>}
                           {entry.uncensored && <span className="pill warn">Uncensored</span>}
                         </div>
                         <div className="muted" style={{ marginTop: 4 }}>
@@ -604,25 +693,23 @@ export default function App() {
                         </div>
                       </div>
                       <div className="row">
-                        <button className="btn" onClick={() => void startCatalogDownloadAndConvert(entry)}>
-                          <Download size={14} /> Download
-                        </button>
-                        {!entry.hfRepo.startsWith("neroued/") && (
+                        {entry.installKind !== "advanced" ? (
+                          <button className="btn primary" onClick={() => void startCatalogInstall(entry)}>
+                            <Download size={14} /> 1-Click Install
+                          </button>
+                        ) : (
                           <button
                             className="btn"
                             onClick={() =>
                               void startTask({
-                                kind: "convert",
-                                model_dir: `${scanDir}\\hf-${entry.id}`,
-                                recipe: entry.recipe,
-                                name: entry.id,
-                                components: entry.components,
-                                chat_template: entry.chatTemplate ?? "",
-                                output: `${scanDir}\\${entry.id}.ninfer`,
+                                kind: "download",
+                                hf_repo: entry.hfRepo,
+                                output_dir: `${scanDir}\\hf-${entry.id}`,
+                                hf_token: hfToken.trim(),
                               })
                             }
                           >
-                            Convert
+                            <Download size={14} /> Download Files
                           </button>
                         )}
                       </div>

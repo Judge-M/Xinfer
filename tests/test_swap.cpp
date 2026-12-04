@@ -158,6 +158,17 @@ int main(int argc, char** argv) {
     const auto hw_res = cli.Get("/api/hardware");
     failures += check(hw_res && hw_res->status == 200, "GET /api/hardware 200");
 
+    const auto conv_res = cli.Get("/api/converter-status");
+    failures += check(conv_res && conv_res->status == 200, "GET /api/converter-status 200");
+    if (conv_res) {
+        const auto j = nlohmann::json::parse(conv_res->body);
+        failures += check(j.contains("ready") && j.contains("python_found") && j.contains("message"),
+                          "/api/converter-status returns expected fields");
+    }
+
+    const auto bad_task = cli.Post("/api/tasks", R"({"kind":"nonexistent"})", "application/json");
+    failures += check(bad_task && bad_task->status == 400, "POST /api/tasks invalid kind returns 400");
+
     const auto upsert_res = cli.Post(
         "/swap/models",
         R"({"id":"qwen3.6-35b-a3b","model_path":"C:/AI/models/qwen3_6_35b_a3b.ninfer","uncensored":true})",

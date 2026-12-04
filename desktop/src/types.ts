@@ -57,12 +57,31 @@ export interface ScannedArtifact {
   error: string;
 }
 
+export interface ConverterEnvStatus {
+  python_found: boolean;
+  ready: boolean;
+  cuda_available: boolean;
+  in_xinfer_venv: boolean;
+  python_executable: string;
+  venv_dir: string;
+  message: string;
+}
+
 export interface BackgroundTask {
   id: string;
   kind: string;
   label: string;
   status: "running" | "succeeded" | "failed";
+  phase?: string;
   exit_code: number;
+  progress_percent?: number;
+  bytes_downloaded?: number;
+  bytes_total?: number;
+  files_done?: number;
+  files_total?: number;
+  speed_bytes_per_sec?: number;
+  current_file?: string;
+  registered_model_id?: string;
   logs: string[];
 }
 

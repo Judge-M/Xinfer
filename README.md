@@ -15,7 +15,7 @@ If you don't want to compile C++/CUDA code or juggle command-line flags:
    - **Models & Hardware**: Inspects your GPU VRAM, 32 GiB system RAM budget, DirectStorage 1.4.0 DLLs, and auto-scans `.ninfer` models in `C:\AI\models` (or any custom folder), assigning recommended presets (`16GB Blackwell Dense 27B` or `16GB + 32GB MoE Offload`).
    - **Model Switcher (`xinfer-swap`)**: Manages the built-in OpenAI/Anthropic reverse proxy on `http://127.0.0.1:8080`, letting you configure aliases, idle auto-unload TTL, DirectStorage weight cache, and NVMe L3 Disk KV paths—or manually load/unload any model with one click.
    - **Playground**: Built-in streaming chat UI (with optional reasoning output) connected straight to `xinfer-swap`.
-   - **Download & Convert**: Curated catalog of pre-converted upstream checkpoints and community uncensored/abliterated Hugging Face repos with one-click Hugging Face download & `python -m tools.convert` tasks.
+   - **1-Click Model Catalog**: Built-in `libcurl` Hugging Face downloader (no `hf` CLI required) with resume/progress bars, automatic Python + PyTorch converter runtime setup when needed for Safetensors/uncensored models, and automatic registration into `xinfer-swap`.
 
 ---
 
