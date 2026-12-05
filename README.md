@@ -152,6 +152,31 @@ python -m tools.convert `
 
 > Pass `--components text` if a community checkpoint omits Vision or MTP weights. All recipes live in [tools/convert/official_recipes.py](tools/convert/official_recipes.py).
 
+### Curated Selection for 8 GB & 12 GB Blackwell GPUs
+
+Consumer 8 GB (`RTX 5060`, `RTX 5060 Ti 8 GB`, `RTX 5060`/`5070` Laptop; ~6.8–7.2 GiB usable Windows WDDM VRAM) and 12 GB (`RTX 5070 12 GB`, `RTX 5070 Ti` Laptop; ~10.6–11.1 GiB usable VRAM) cards target the following lineup:
+
+#### 8 GB Blackwell Tier
+
+| Pick | Hugging Face Repo | Role | Architecture / Params | Target `.xinfer` Footprint | Engine Readiness |
+|---|---|---|---|---|---|
+| **Best All-Around (Multimodal + Fast)** | [Qwen/Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) | Everyday chat, coding, vision | `Qwen3_5ForConditionalGeneration` (`h=2560`, 32 layers) | ~3.5–4.5 GiB (Q5/Q8 mixed + NVFP4 KV) | `qwen3_5` adapter supported; awaits `4b_8gb` recipe + `K=2560` `sm_120` shapes |
+| **8 GB Uncensored** | [huihui-ai/Huihui-Qwen3.5-4B-abliterated](https://huggingface.co/huihui-ai/Huihui-Qwen3.5-4B-abliterated) *(alt: [knoveleng/Qwen3.5-4B-Uncensored](https://huggingface.co/knoveleng/Qwen3.5-4B-Uncensored))* | Low-refusal chat / creative / security | `Qwen3.5-4B` abliterated | ~3.5–4.5 GiB (Q5/Q8 mixed + NVFP4 KV) | Same `4b_8gb` recipe + `K=2560` `sm_120` shapes |
+| **Ultra-Light / Max-Context** | [Qwen/Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) | Instant load, huge context, laptop efficiency | `Qwen3_5ForConditionalGeneration` | ~2.0–2.8 GiB (Q8 / BF16) | `qwen3_5` adapter supported; awaits `2b` recipe + small-K kernel shapes |
+| **8 GB Stretch (Text-Only Reasoning)** | [Qwen/Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) | Stronger reasoning with Vision disabled | `Qwen3_5ForCausalLM` (`h=4096`, 32 layers) | ~5.5–6.0 GiB (Q4 + `--embedding-host` + `--no-vision` + NVFP4 KV) | Tight fit (~0.8–1.2 GiB headroom); awaits `9b` recipe + `K=4096` `sm_120` shapes |
+
+#### 12 GB Blackwell Tier
+
+| Pick | Hugging Face Repo | Role | Architecture / Params | Target `.xinfer` Footprint | Engine Readiness |
+|---|---|---|---|---|---|
+| **Sweet-Spot Dense + Vision** | [Qwen/Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) | Best native GPU speed + Vision + CUDA Graph + 65K+ context | `Qwen3_5ForConditionalGeneration` (`h=4096`, 32 layers) | ~6.5–8.0 GiB (Q5/Q8 mixed + NVFP4 KV) | `qwen3_5` adapter supported; awaits `9b_12gb` recipe + `K=4096` `sm_120` shapes |
+| **12 GB Uncensored Dense** | [huihui-ai/Huihui-Qwen3.5-9B-abliterated](https://huggingface.co/huihui-ai/Huihui-Qwen3.5-9B-abliterated) *(alt: [lukey03/Qwen3.5-9B-abliterated](https://huggingface.co/lukey03/Qwen3.5-9B-abliterated))* | Low-refusal 9B multimodal/text | `Qwen3.5-9B` abliterated | ~6.5–8.0 GiB (Q5/Q8 mixed + NVFP4 KV) | Same `9b_12gb` recipe + `K=4096` `sm_120` shapes |
+| **High-IQ MoE Offload (+32 GB RAM)** | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | Frontier 35B-A3B capability on 12 GB VRAM + 32 GB RAM + NVMe | `Qwen4ExpForCausalLM` (256 experts, Disk PLE) | `3.92 GiB` dense GPU weights + `~0.5–0.9 GiB` FP8 KV + `~5–6 GiB` GPU expert cache | **Supported today** via `qwen4_35b_a3b` / `.xinfer` (smaller GPU expert cache than 16 GB RTX 5080) |
+| **Uncensored MoE Offload (+32 GB RAM)** | [OpenUncensored/Qwen4-35B-A3B-Uncensored](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored) | Uncensored 35B-A3B on 12 GB VRAM + 32 GB RAM + NVMe | `Qwen4ExpForCausalLM` (256 experts, Disk PLE) | ~9.5–10.5 GiB total VRAM | **Supported today** via `qwen4_35b_a3b` / `.xinfer` |
+| **Alternative 35B MoE (+32 GB RAM)** | [Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) & [huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated](https://huggingface.co/huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated) | Gated-DeltaNet MoE without Disk PLE | `Qwen3_5MoeForCausalLM` (`35B-A3B`) | ~8–10 GiB VRAM w/ trimmed expert cache + `HostExperts` | **Supported today** via `qwen3_6_35b_a3b` |
+
+> **Notes on 8 GB / 12 GB exclusions:** `Qwen3.8` and `Qwen4` do not currently publish official `2B`/`4B`/`9B` dense checkpoints (`Qwen3.8` starts at 27B, `Qwen4` starts at `35B-A3B`). Dense 27B builds (`~11.9–12.6 GiB` weights), `Inkling-2-Mini` (`18.89 GiB`), `Qwen3.8-Flash-Next`, and `GLM-5.3-Flash` require 16 GB+ GPUs or multi-GPU/workstation setups.
+
 ### Lossless v2 -> v3 Artifact Upgrade
 
 If you already have NInfer v2 `.ninfer` files (`groupwise-int-5080` builds with `Q3G64_F16S` weights, `qwen3.6-27b`, `qwen3.8-27b`, or `qwen3.6-35b-a3b`), upgrade them locally with zero re-quantization:
