@@ -22,9 +22,9 @@ import {
   Trash2,
 } from "lucide-react";
 import { MODEL_CATALOG, CatalogEntry, VramTier } from "./catalog";
+import { ChatPlayground } from "./components/ChatPlayground";
 import type {
   BackgroundTask,
-  ChatMessage,
   ConverterEnvStatus,
   HardwareSnapshot,
   MonitorSnapshot,
@@ -105,10 +105,6 @@ export default function App() {
 
   // Chat state
   const [selectedModel, setSelectedModel] = useState<string>("");
-  const [systemPrompt, setSystemPrompt] = useState("You are a helpful local AI assistant.");
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [inputText, setInputText] = useState("");
-  const [streaming, setStreaming] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string>("");
 
   // Quick register form
@@ -440,64 +436,6 @@ export default function App() {
     });
   };
 
-  const sendChat = async () => {
-    const prompt = inputText.trim();
-    if (!prompt || !selectedModel || streaming) return;
-    const nextHistory: ChatMessage[] = [...messages, { role: "user", content: prompt }];
-    setMessages([...nextHistory, { role: "assistant", content: "", reasoning: "" }]);
-    setInputText("");
-    setStreaming(true);
-
-    try {
-      const apiMsgs = [
-        ...(systemPrompt.trim() ? [{ role: "system", content: systemPrompt.trim() }] : []),
-        ...nextHistory.map((m) => ({ role: m.role, content: m.content })),
-      ];
-      const res = await fetch(`${swapUrl}/v1/chat/completions`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: selectedModel,
-          messages: apiMsgs,
-          stream: true,
-        }),
-      });
-      if (!res.ok || !res.body) throw new Error(await res.text());
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = "";
-      let content = "";
-      let reasoning = "";
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const lines = buf.split("\n");
-        buf = lines.pop() ?? "";
-        for (const raw of lines) {
-          const line = raw.trim();
-          if (!line.startsWith("data:")) continue;
-          const payload = line.slice(5).trim();
-          if (payload === "[DONE]") continue;
-          try {
-            const parsed = JSON.parse(payload);
-            const delta = parsed.choices?.[0]?.delta;
-            if (delta?.reasoning_content) reasoning += delta.reasoning_content;
-            if (delta?.content) content += delta.content;
-            setMessages([...nextHistory, { role: "assistant", content, reasoning }]);
-          } catch {
-            // Skip keepalive comments
-          }
-        }
-      }
-    } catch (err) {
-      setMessages([...nextHistory, { role: "assistant", content: `Error: ${String(err)}` }]);
-    } finally {
-      setStreaming(false);
-    }
-  };
-
   const filteredCatalog = useMemo(() => {
     return MODEL_CATALOG.filter((m) => {
       if (filterUncensored === "uncensored" && !m.uncensored) return false;
@@ -598,7 +536,7 @@ export default function App() {
           </div>
         </aside>
 
-        <main className="content">
+        <main className={`content ${tab === "chat" ? "content-chat" : ""}`}>
           {updateInfo?.hasUpdate && !updateBannerDismissed && (
             <div className="card" style={{ borderColor: "rgba(61, 220, 151, 0.55)" }}>
               <div className="card-header" style={{ marginBottom: 6 }}>
@@ -985,63 +923,14 @@ export default function App() {
           )}
 
           {tab === "chat" && (
-            <section className="card chat-box">
-              <div className="row" style={{ justifyContent: "space-between" }}>
-                <div className="row">
-                  <select value={selectedModel} onChange={(e) => setSelectedModel(e.target.value)}>
-                    <option value="">Select model...</option>
-                    {models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.id} {m.loaded ? "(loaded)" : ""}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    style={{ width: 320 }}
-                    value={systemPrompt}
-                    onChange={(e) => setSystemPrompt(e.target.value)}
-                    placeholder="System prompt"
-                  />
-                </div>
-                <button className="btn" onClick={() => setMessages([])}>
-                  Clear Chat
-                </button>
-              </div>
-
-              <div className="chat-messages">
-                {messages.length === 0 && (
-                  <div className="muted">
-                    Select any registered model above and send a message—<code>xinfer-swap</code> will automatically
-                    load or hot-swap it into VRAM.
-                  </div>
-                )}
-                {messages.map((m, idx) => (
-                  <div className={`bubble ${m.role}`} key={idx}>
-                    {m.reasoning && <div className="think-block">{m.reasoning}</div>}
-                    <div>{m.content || (streaming && m.role === "assistant" ? "..." : "")}</div>
-                  </div>
-                ))}
-              </div>
-
-              <div className="row">
-                <textarea
-                  rows={2}
-                  style={{ flex: 1, resize: "none" }}
-                  placeholder="Ask anything..."
-                  value={inputText}
-                  onChange={(e) => setInputText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey) {
-                      e.preventDefault();
-                      void sendChat();
-                    }
-                  }}
-                />
-                <button className="btn primary" disabled={streaming || !selectedModel} onClick={() => void sendChat()}>
-                  Send
-                </button>
-              </div>
-            </section>
+            <ChatPlayground
+              swapUrl={swapUrl}
+              models={models}
+              status={status}
+              selectedModel={selectedModel}
+              onSelectModel={setSelectedModel}
+              onOpenModelsTab={() => setTab("models")}
+            />
           )}
 
           {tab === "telemetry" && (

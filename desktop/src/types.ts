@@ -103,8 +103,68 @@ export interface MonitorSnapshot {
   };
 }
 
+export interface ChatImageAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+}
+
+export interface ChatFileAttachment {
+  id: string;
+  name: string;
+  size: number;
+  content: string;
+}
+
+export interface ChatTimings {
+  promptTokens?: number;
+  cachedTokens?: number;
+  completionTokens?: number;
+  promptPerSecond?: number;
+  decodePerSecond?: number;
+  draftTokens?: number;
+  acceptedTokens?: number;
+  elapsedMs?: number;
+}
+
 export interface ChatMessage {
+  id?: string;
   role: "system" | "user" | "assistant";
   content: string;
   reasoning?: string;
+  thinkingDurationMs?: number;
+  images?: ChatImageAttachment[];
+  files?: ChatFileAttachment[];
+  model?: string;
+  createdAt?: number;
+  timings?: ChatTimings;
+  rating?: "up" | "down" | null;
+  error?: boolean;
+}
+
+export type ThinkingMode = "model" | "on" | "off";
+
+export interface ChatGenerationParams {
+  thinking: ThinkingMode;
+  reasoningEffort: "model" | "none" | "minimal" | "low" | "medium" | "high" | "max";
+  useCustomSampling: boolean;
+  temperature: number;
+  topP: number;
+  topK: number;
+  minP: number;
+  maxTokens: number;
+  seed: string;
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  pinned?: boolean;
+  createdAt: number;
+  updatedAt: number;
+  modelId: string;
+  systemPrompt: string;
+  params: ChatGenerationParams;
+  messages: ChatMessage[];
 }
