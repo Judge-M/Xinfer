@@ -1,9 +1,12 @@
+export type VramTier = "8gb" | "12gb" | "16gb";
+
 export interface CatalogEntry {
   id: string;
   name: string;
   family: string;
+  vramTier: VramTier;
   uncensored: boolean;
-  installKind: "ninfer" | "convert" | "advanced";
+  installKind: "ninfer" | "convert" | "advanced" | "planned";
   hfRepo: string;
   companionHfRepo?: string;
   companionRole?: string;
@@ -12,7 +15,7 @@ export interface CatalogEntry {
   components: string;
   downloadSize: string;
   summary: string;
-  recommendedPreset: "dense_16gb" | "moe_16gb_32gb";
+  recommendedPreset: "dense_8gb" | "dense_12gb" | "dense_16gb" | "moe_16gb_32gb";
   defaultArgs: string[];
 }
 
@@ -21,6 +24,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     id: "qwen3.8-27b-5080",
     name: "Qwen3.8-27B (16GB Mixed Q3/Q4/Q5)",
     family: "Qwen3.5 Dense",
+    vramTier: "16gb",
     uncensored: false,
     installKind: "convert",
     hfRepo: "Qwen/Qwen3.8-27B",
@@ -47,6 +51,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     id: "qwen3.8-27b-uncensored",
     name: "Huihui-Qwen3.8-27B-abliterated",
     family: "Qwen3.5 Dense",
+    vramTier: "16gb",
     uncensored: true,
     installKind: "convert",
     hfRepo: "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
@@ -73,6 +78,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     id: "qwen3.6-27b-5080",
     name: "Qwen3.6-27B (16GB Mixed Q3/Q4/Q5)",
     family: "Qwen3.5 Dense",
+    vramTier: "16gb",
     uncensored: false,
     installKind: "convert",
     hfRepo: "Qwen/Qwen3.6-27B",
@@ -99,6 +105,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     id: "qwen3.6-27b-heretic",
     name: "Qwen3.6-27B-uncensored-heretic-v2",
     family: "Qwen3.5 Dense",
+    vramTier: "16gb",
     uncensored: true,
     installKind: "convert",
     hfRepo: "llmfan46/Qwen3.6-27B-uncensored-heretic-v2",
@@ -125,6 +132,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     id: "qwen3.6-35b-a3b",
     name: "Qwen3.6-35B-A3B (Ready .ninfer MoE Offload)",
     family: "Qwen3.5 MoE",
+    vramTier: "12gb",
     uncensored: false,
     installKind: "ninfer",
     hfRepo: "neroued/Qwen3.6-35B-A3B-NInfer",
@@ -132,7 +140,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     chatTemplate: "tools/chat_templates/qwen3_6.jinja",
     components: "text,mtp",
     downloadSize: "21.2 GiB Ready .ninfer",
-    summary: "Pre-converted 35B MoE (zero Python/PyTorch needed): HostExperts RAM offload + DirectStorage Disk KV.",
+    summary: "Pre-converted 35B MoE (zero Python/PyTorch needed): fits 12–16 GiB VRAM + 32 GiB RAM via HostExperts.",
     recommendedPreset: "moe_16gb_32gb",
     defaultArgs: [
       "--kv-dtype",
@@ -152,6 +160,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     id: "qwen3.6-35b-a3b-abliterated",
     name: "Huihui-Qwen3.6-35B-A3B-abliterated",
     family: "Qwen3.5 MoE",
+    vramTier: "12gb",
     uncensored: true,
     installKind: "convert",
     hfRepo: "huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated",
@@ -159,7 +168,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     chatTemplate: "tools/chat_templates/qwen3_6.jinja",
     components: "text,mtp",
     downloadSize: "67.0 GiB BF16 → ~21 GiB .ninfer",
-    summary: "Abliterated 35B MoE running on 16 GiB VRAM + 32 GiB RAM via HostExperts & DirectStorage Disk KV.",
+    summary: "Abliterated 35B MoE running on 12–16 GiB VRAM + 32 GiB RAM via HostExperts & DirectStorage Disk KV.",
     recommendedPreset: "moe_16gb_32gb",
     defaultArgs: [
       "--kv-dtype",
@@ -179,6 +188,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     id: "qwen4-35b-a3b",
     name: "Qwen4-35B-A3B (256 Experts + Disk PLE)",
     family: "Qwen4Moe / Qwen4Exp",
+    vramTier: "12gb",
     uncensored: false,
     installKind: "convert",
     hfRepo: "Qwen/Qwen4-35B-A3B",
@@ -186,7 +196,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     chatTemplate: "tools/chat_templates/qwen4_35b_a3b.jinja",
     components: "text,mtp",
     downloadSize: "105.9 GiB raw BF16 → ~22 GiB .ninfer",
-    summary: "Downloads full upstream BF16 Safetensors (includes 256 experts + large PLE tables) and quantizes locally to Q4/Q5 + NF4 Disk PLE.",
+    summary: "3.92 GiB dense VRAM + GPU expert cache + NVMe Disk PLE; runs on 12–16 GiB VRAM + 32 GiB RAM.",
     recommendedPreset: "moe_16gb_32gb",
     defaultArgs: [
       "--kv-dtype",
@@ -206,6 +216,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     id: "qwen4-35b-a3b-uncensored",
     name: "Qwen4-35B-A3B-Uncensored",
     family: "Qwen4Moe / Qwen4Exp",
+    vramTier: "12gb",
     uncensored: true,
     installKind: "convert",
     hfRepo: "OpenUncensored/Qwen4-35B-A3B-Uncensored",
@@ -213,7 +224,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     chatTemplate: "tools/chat_templates/qwen4_35b_a3b.jinja",
     components: "text,mtp",
     downloadSize: "105.9 GiB raw BF16 → ~22 GiB .ninfer",
-    summary: "Downloads uncensored upstream BF16 Safetensors (256 experts + PLE) and quantizes locally to qwen4_35b_a3b .ninfer.",
+    summary: "Uncensored Qwen4-35B-A3B (256 experts + NVMe Disk PLE); runs on 12–16 GiB VRAM + 32 GiB RAM.",
     recommendedPreset: "moe_16gb_32gb",
     defaultArgs: [
       "--kv-dtype",
@@ -230,9 +241,85 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     ],
   },
   {
+    id: "qwen3.5-9b",
+    name: "Qwen3.5-9B (12GB Sweet-Spot Dense)",
+    family: "Qwen3.5 Dense",
+    vramTier: "12gb",
+    uncensored: false,
+    installKind: "planned",
+    hfRepo: "Qwen/Qwen3.5-9B",
+    recipe: "qwen3_5_9b_12gb (planned)",
+    components: "text,vision",
+    downloadSize: "~6.5–8.0 GiB target .xinfer",
+    summary: "Curated 12 GiB RTX 5070 / Laptop 5070 Ti pick (8 GiB text-only Q4 stretch w/ --embedding-host --no-vision). Awaits small-K sm_120 kernels.",
+    recommendedPreset: "dense_12gb",
+    defaultArgs: ["--kv-dtype", "nvfp4", "--linear-state-dtype", "bf16", "--max-context", "65536", "--prefix-reuse"],
+  },
+  {
+    id: "qwen3.5-9b-abliterated",
+    name: "Huihui-Qwen3.5-9B-abliterated",
+    family: "Qwen3.5 Dense",
+    vramTier: "12gb",
+    uncensored: true,
+    installKind: "planned",
+    hfRepo: "huihui-ai/Huihui-Qwen3.5-9B-abliterated",
+    recipe: "qwen3_5_9b_12gb (planned)",
+    components: "text,vision",
+    downloadSize: "~6.5–8.0 GiB target .xinfer",
+    summary: "Curated uncensored 12 GiB dense pick (alt: lukey03/Qwen3.5-9B-abliterated). Awaits small-K sm_120 kernels.",
+    recommendedPreset: "dense_12gb",
+    defaultArgs: ["--kv-dtype", "nvfp4", "--linear-state-dtype", "bf16", "--max-context", "65536", "--prefix-reuse"],
+  },
+  {
+    id: "qwen3.5-4b",
+    name: "Qwen3.5-4B (8GB All-Around + Vision)",
+    family: "Qwen3.5 Dense",
+    vramTier: "8gb",
+    uncensored: false,
+    installKind: "planned",
+    hfRepo: "Qwen/Qwen3.5-4B",
+    recipe: "qwen3_5_4b_8gb (planned)",
+    components: "text,vision",
+    downloadSize: "~3.5–4.5 GiB target .xinfer",
+    summary: "Curated 8 GiB RTX 5060 / 5060 Ti / Laptop pick (h=2560, 32 layers) leaving ~2–3 GiB for Vision & NVFP4 KV. Awaits K=2560 recipe.",
+    recommendedPreset: "dense_8gb",
+    defaultArgs: ["--kv-dtype", "nvfp4", "--linear-state-dtype", "bf16", "--max-context", "32768", "--prefix-reuse"],
+  },
+  {
+    id: "qwen3.5-4b-abliterated",
+    name: "Huihui-Qwen3.5-4B-abliterated",
+    family: "Qwen3.5 Dense",
+    vramTier: "8gb",
+    uncensored: true,
+    installKind: "planned",
+    hfRepo: "huihui-ai/Huihui-Qwen3.5-4B-abliterated",
+    recipe: "qwen3_5_4b_8gb (planned)",
+    components: "text,vision",
+    downloadSize: "~3.5–4.5 GiB target .xinfer",
+    summary: "Curated uncensored 8 GiB pick (alt: knoveleng/Qwen3.5-4B-Uncensored). Awaits K=2560 recipe & kernels.",
+    recommendedPreset: "dense_8gb",
+    defaultArgs: ["--kv-dtype", "nvfp4", "--linear-state-dtype", "bf16", "--max-context", "32768", "--prefix-reuse"],
+  },
+  {
+    id: "qwen3.5-2b",
+    name: "Qwen3.5-2B (8GB Ultra-Light)",
+    family: "Qwen3.5 Dense",
+    vramTier: "8gb",
+    uncensored: false,
+    installKind: "planned",
+    hfRepo: "Qwen/Qwen3.5-2B",
+    recipe: "qwen3_5_2b_8gb (planned)",
+    components: "text,vision",
+    downloadSize: "~2.0–2.8 GiB target .xinfer",
+    summary: "Curated ultra-light 8 GiB desktop/laptop pick with huge context headroom. Awaits small-K recipe & kernels.",
+    recommendedPreset: "dense_8gb",
+    defaultArgs: ["--kv-dtype", "fp8", "--max-context", "65536", "--prefix-reuse"],
+  },
+  {
     id: "inkling2-mini",
     name: "Inkling-2-Mini (Ready .ninfer Native NVFP4_MUL)",
     family: "Inkling2 MoE",
+    vramTier: "16gb",
     uncensored: false,
     installKind: "ninfer",
     hfRepo: "neroued/Inkling-2-Mini-NInfer",
@@ -247,6 +334,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     id: "inkling2-mini-abliterated",
     name: "Huihui-Inkling-2-Mini-abliterated",
     family: "Inkling2 MoE",
+    vramTier: "16gb",
     uncensored: true,
     installKind: "convert",
     hfRepo: "huihui-ai/Huihui-Inkling-2-Mini-abliterated",
@@ -261,6 +349,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     id: "qwen3.8-flash-next",
     name: "Qwen3.8-Flash-Next (Ready .ninfer + Disk PLE)",
     family: "Qwen4Exp",
+    vramTier: "16gb",
     uncensored: false,
     installKind: "ninfer",
     hfRepo: "neroued/Qwen3.8-Flash-Next-NInfer",
@@ -276,6 +365,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     id: "qwen3.8-flash-next-abliterated",
     name: "Qwen3.8-Flash-Next-Abliterated",
     family: "Qwen4Exp",
+    vramTier: "16gb",
     uncensored: true,
     installKind: "convert",
     hfRepo: "windowsxp811203/Qwen3.8-Flash-Next-Abliterated",
@@ -293,6 +383,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     id: "glm5.3-flash",
     name: "GLM-5.3-Flash (Ready .ninfer)",
     family: "GLM5Next",
+    vramTier: "16gb",
     uncensored: false,
     installKind: "ninfer",
     hfRepo: "neroued/GLM-5.3-Flash-NInfer",
@@ -307,6 +398,7 @@ export const MODEL_CATALOG: CatalogEntry[] = [
     id: "glm5.3-flash-abliterated",
     name: "GLM-5.3-Flash Abliterated (Subspace Edit)",
     family: "GLM5Next",
+    vramTier: "16gb",
     uncensored: true,
     installKind: "advanced",
     hfRepo: "mrfakename/GLM-5.3-Flash-abliterated-GGUF",

@@ -18,7 +18,7 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
-import { MODEL_CATALOG, CatalogEntry } from "./catalog";
+import { MODEL_CATALOG, CatalogEntry, VramTier } from "./catalog";
 import type {
   BackgroundTask,
   ChatMessage,
@@ -61,6 +61,7 @@ export default function App() {
   const [notice, setNotice] = useState<string>("");
   const [hfToken, setHfToken] = useState<string>("");
   const [filterUncensored, setFilterUncensored] = useState<"all" | "standard" | "uncensored">("all");
+  const [filterVram, setFilterVram] = useState<"all" | VramTier>("all");
 
   // Chat state
   const [selectedModel, setSelectedModel] = useState<string>("");
@@ -267,7 +268,15 @@ export default function App() {
     "64GiB",
   ];
 
+  const presetLabelMap: Record<CatalogEntry["recommendedPreset"], string> = {
+    dense_8gb: "8GB Blackwell Dense",
+    dense_12gb: "12GB Blackwell Dense",
+    dense_16gb: "16GB Blackwell Dense 27B",
+    moe_16gb_32gb: "16GB + 32GB MoE Offload",
+  };
+
   const startCatalogInstall = async (entry: CatalogEntry) => {
+    if (entry.installKind === "planned") return;
     await startTask({
       kind: "install",
       install_kind: entry.installKind === "ninfer" ? "ninfer" : "convert",
@@ -279,7 +288,7 @@ export default function App() {
       chat_template: entry.chatTemplate ?? "",
       companion_hf_repo: entry.companionHfRepo ?? "",
       companion_role: entry.companionRole ?? "nvidia",
-      preset: entry.recommendedPreset === "dense_16gb" ? "16GB Blackwell Dense 27B" : "16GB + 32GB MoE Offload",
+      preset: presetLabelMap[entry.recommendedPreset],
       uncensored: entry.uncensored,
       extra_args: installExtraArgs(entry),
       hf_token: hfToken.trim(),
@@ -345,9 +354,15 @@ export default function App() {
   };
 
   const filteredCatalog = useMemo(() => {
-    if (filterUncensored === "all") return MODEL_CATALOG;
-    return MODEL_CATALOG.filter((m) => (filterUncensored === "uncensored" ? m.uncensored : !m.uncensored));
-  }, [filterUncensored]);
+    return MODEL_CATALOG.filter((m) => {
+      if (filterUncensored === "uncensored" && !m.uncensored) return false;
+      if (filterUncensored === "standard" && m.uncensored) return false;
+      if (filterVram === "8gb") return m.vramTier === "8gb";
+      if (filterVram === "12gb") return m.vramTier === "8gb" || m.vramTier === "12gb";
+      if (filterVram === "16gb") return m.vramTier === "16gb";
+      return true;
+    });
+  }, [filterUncensored, filterVram]);
 
   const copyText = (key: string, value: string) => {
     void navigator.clipboard.writeText(value);
@@ -587,7 +602,16 @@ export default function App() {
                       1-Click Install downloads via built-in libcurl, auto-bootstraps Python/PyTorch if converting Safetensors, and auto-registers into xinfer-swap.
                     </div>
                   </div>
-                  <div className="row">
+                  <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+                    {(["all", "8gb", "12gb", "16gb"] as const).map((tier) => (
+                      <button
+                        key={tier}
+                        className={`btn ${filterVram === tier ? "primary" : ""}`}
+                        onClick={() => setFilterVram(tier)}
+                      >
+                        {tier === "all" ? "All VRAM" : tier === "8gb" ? "8 GB" : tier === "12gb" ? "12 GB" : "16 GB+"}
+                      </button>
+                    ))}
                     {(["all", "standard", "uncensored"] as const).map((f) => (
                       <button
                         key={f}
@@ -688,11 +712,13 @@ export default function App() {
                       <div>
                         <div className="row">
                           <strong>{entry.name}</strong>
+                          <span className="pill">{entry.vramTier === "8gb" ? "8GB+ VRAM" : entry.vramTier === "12gb" ? "12GB+ VRAM" : "16GB+ VRAM"}</span>
                           <span className="pill">{entry.family}</span>
                           <span className="pill">{entry.downloadSize}</span>
                           {entry.installKind === "ninfer" && <span className="pill ok">Ready .ninfer</span>}
                           {entry.installKind === "convert" && <span className="pill">Auto-Convert</span>}
                           {entry.installKind === "advanced" && <span className="pill warn">Manual Edit</span>}
+                          {entry.installKind === "planned" && <span className="pill warn">Planned Recipe</span>}
                           {entry.uncensored && <span className="pill warn">Uncensored</span>}
                         </div>
                         <div className="muted" style={{ marginTop: 4 }}>
@@ -703,7 +729,15 @@ export default function App() {
                         </div>
                       </div>
                       <div className="row">
-                        {entry.installKind !== "advanced" ? (
+                        {entry.installKind === "planned" ? (
+                          <button
+                            className="btn"
+                            disabled
+                            title="Awaits small-K Blackwell sm_120 kernels and conversion recipe before 1-click install."
+                          >
+                            Pending Recipe
+                          </button>
+                        ) : entry.installKind !== "advanced" ? (
                           <button
                             className="btn primary"
                             disabled={runningInstall}
