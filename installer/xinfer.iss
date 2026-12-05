@@ -2,7 +2,7 @@
 ; Compile with: iscc /DAppVersion=0.1.0 /DStageDir=..\dist\xinfer-win-x64 installer\xinfer.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.3.0"
 #endif
 
 #ifndef StageDir

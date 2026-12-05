@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   Activity,
   AlertTriangle,
+  ArrowUpCircle,
   Check,
   Copy,
   Cpu,
   Download,
+  ExternalLink,
   FolderSearch,
   HardDrive,
   MessageSquare,
@@ -31,6 +34,35 @@ import type {
 } from "./types";
 
 type Tab = "models" | "chat" | "telemetry" | "api";
+
+interface ReleaseUpdateInfo {
+  latestTag: string;
+  releaseName: string;
+  body: string;
+  htmlUrl: string;
+  setupAssetName: string;
+  setupAssetUrl: string;
+  setupAssetSize: number;
+  hasUpdate: boolean;
+}
+
+const GITHUB_RELEASES_API = "https://api.github.com/repos/Judge-M/Xinfer/releases/latest";
+const GITHUB_RELEASES_WEB = "https://github.com/Judge-M/Xinfer/releases";
+
+const parseSemver = (v: string): [number, number, number] => {
+  const clean = v.trim().replace(/^v/i, "").split("-")[0];
+  const parts = clean.split(".").map((n) => Number.parseInt(n, 10) || 0);
+  return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0];
+};
+
+const isNewerVersion = (latest: string, current: string): boolean => {
+  const a = parseSemver(latest);
+  const b = parseSemver(current);
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return false;
+};
 
 const fmtGiB = (bytes?: number): string => {
   if (!bytes || bytes <= 0) return "0 GiB";
@@ -63,6 +95,14 @@ export default function App() {
   const [filterUncensored, setFilterUncensored] = useState<"all" | "standard" | "uncensored">("all");
   const [filterVram, setFilterVram] = useState<"all" | VramTier>("all");
 
+  // App version & self-update state
+  const [appVersion, setAppVersion] = useState("0.3.0");
+  const [updateInfo, setUpdateInfo] = useState<ReleaseUpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updatingApp, setUpdatingApp] = useState(false);
+  const [updateStatusText, setUpdateStatusText] = useState("");
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+
   // Chat state
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [systemPrompt, setSystemPrompt] = useState("You are a helpful local AI assistant.");
@@ -77,22 +117,127 @@ export default function App() {
   const [newPreset, setNewPreset] = useState<"dense_16gb" | "moe_16gb_32gb">("dense_16gb");
   const [newUncensored, setNewUncensored] = useState(false);
 
+  const checkForUpdates = async (silent: boolean, versionOverride?: string) => {
+    const activeVersion = versionOverride ?? appVersion;
+    setCheckingUpdate(true);
+    try {
+      const res = await fetch(GITHUB_RELEASES_API, {
+        headers: { Accept: "application/vnd.github+json" },
+      });
+      if (res.status === 404) {
+        setUpdateInfo(null);
+        if (!silent) setNotice(`Xinfer v${activeVersion} is up to date (no published releases found).`);
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(`GitHub API HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      const latestTag = String(data.tag_name ?? "").trim();
+      const assets: Array<{ name?: string; browser_download_url?: string; size?: number }> = Array.isArray(data.assets)
+        ? data.assets
+        : [];
+      const setupAsset =
+        assets.find((a) => typeof a.name === "string" && a.name.toLowerCase().endsWith("-setup.exe")) ??
+        assets.find((a) => typeof a.name === "string" && a.name.toLowerCase().endsWith(".exe"));
+      const hasUpdate = Boolean(latestTag) && isNewerVersion(latestTag, activeVersion);
+      const nextInfo: ReleaseUpdateInfo = {
+        latestTag: latestTag || `v${activeVersion}`,
+        releaseName: String(data.name ?? latestTag ?? "Latest Release"),
+        body: String(data.body ?? ""),
+        htmlUrl: String(data.html_url ?? GITHUB_RELEASES_WEB),
+        setupAssetName: String(setupAsset?.name ?? ""),
+        setupAssetUrl: String(setupAsset?.browser_download_url ?? ""),
+        setupAssetSize: Number(setupAsset?.size ?? 0),
+        hasUpdate,
+      };
+      setUpdateInfo(nextInfo);
+      if (hasUpdate) {
+        setUpdateBannerDismissed(false);
+        if (!silent) setNotice(`Update available: ${nextInfo.latestTag} (current v${activeVersion}).`);
+      } else if (!silent) {
+        setNotice(`Xinfer v${activeVersion} is up to date (latest: ${nextInfo.latestTag}).`);
+      }
+    } catch (err) {
+      if (!silent) {
+        setNotice(`Update check failed: ${String(err)}`);
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const installLatestUpdate = async () => {
+    if (!updateInfo || updatingApp) return;
+    if (!updateInfo.setupAssetUrl || !updateInfo.setupAssetName) {
+      try {
+        await invoke("open_external_url", { url: updateInfo.htmlUrl });
+      } catch {
+        window.open(updateInfo.htmlUrl, "_blank", "noopener,noreferrer");
+      }
+      return;
+    }
+    setUpdatingApp(true);
+    setUpdateStatusText(`Starting download of ${updateInfo.setupAssetName}...`);
+    try {
+      await invoke("install_release_update", {
+        downloadUrl: updateInfo.setupAssetUrl,
+        assetName: updateInfo.setupAssetName,
+      });
+    } catch (err) {
+      setUpdatingApp(false);
+      setUpdateStatusText(`Update failed: ${String(err)}`);
+      setNotice(`Update failed: ${String(err)}`);
+    }
+  };
+
+  const openReleasePage = async (url: string) => {
+    try {
+      await invoke("open_external_url", { url });
+    } catch {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  };
+
   useEffect(() => {
     invoke<{
+      app_version?: string;
       swap_url: string;
       models_dir: string;
       wcache_dir: string;
       disk_kv_dir: string;
     }>("get_default_paths")
       .then((paths) => {
+        if (paths.app_version) setAppVersion(paths.app_version);
         setSwapUrl(paths.swap_url);
         if (paths.models_dir) setScanDir(paths.models_dir);
         if (paths.wcache_dir) setWcacheDir(paths.wcache_dir);
         if (paths.disk_kv_dir) setDiskKvDir(paths.disk_kv_dir);
+        void checkForUpdates(true, paths.app_version || "0.3.0");
       })
       .catch(() => {
         // Browser preview fallback when running Vite outside Tauri
+        void checkForUpdates(true, "0.3.0");
       });
+
+    let unlisten: (() => void) | undefined;
+    listen<{ phase: string; message: string }>("update-status", (event) => {
+      const { phase, message } = event.payload;
+      setUpdateStatusText(message);
+      if (phase === "error") {
+        setUpdatingApp(false);
+        setNotice(message);
+      }
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {
+        // Ignore outside Tauri runtime
+      });
+    return () => {
+      if (unlisten) unlisten();
+    };
   }, []);
 
   const refreshAll = async () => {
@@ -404,6 +549,31 @@ export default function App() {
                 : status.state
               : "xinfer-swap offline"}
           </span>
+          <button
+            className={`btn ${updateInfo?.hasUpdate ? "primary" : ""}`}
+            disabled={checkingUpdate || updatingApp}
+            onClick={() => {
+              if (updateInfo?.hasUpdate && updateBannerDismissed) {
+                setUpdateBannerDismissed(false);
+              } else {
+                void checkForUpdates(false);
+              }
+            }}
+            title={
+              updateInfo?.hasUpdate
+                ? `New version ${updateInfo.latestTag} available (current v${appVersion})`
+                : `Check GitHub Releases for updates (current v${appVersion})`
+            }
+          >
+            {updateInfo?.hasUpdate ? <ArrowUpCircle size={14} /> : <RefreshCw size={14} />}
+            {updatingApp
+              ? "Updating..."
+              : checkingUpdate
+                ? "Checking..."
+                : updateInfo?.hasUpdate
+                  ? `Update ${updateInfo.latestTag}`
+                  : `Check Updates · v${appVersion}`}
+          </button>
         </div>
       </header>
 
@@ -424,11 +594,57 @@ export default function App() {
 
           <div className="sidebar-footer">
             <div>Swap Proxy: <code>{swapUrl}</code></div>
-            <div>Xinfer by Matt Judge · Apache 2.0</div>
+            <div>Xinfer v{appVersion} by Matt Judge · Apache 2.0</div>
           </div>
         </aside>
 
         <main className="content">
+          {updateInfo?.hasUpdate && !updateBannerDismissed && (
+            <div className="card" style={{ borderColor: "rgba(61, 220, 151, 0.55)" }}>
+              <div className="card-header" style={{ marginBottom: 6 }}>
+                <div className="row">
+                  <ArrowUpCircle size={18} color="var(--accent)" />
+                  <strong>
+                    Update Available: {updateInfo.releaseName} ({updateInfo.latestTag})
+                  </strong>
+                  <span className="pill ok">Current v{appVersion}</span>
+                  {updateInfo.setupAssetSize > 0 && (
+                    <span className="pill">{fmtGiB(updateInfo.setupAssetSize)}</span>
+                  )}
+                </div>
+                <div className="row">
+                  <button
+                    className="btn primary"
+                    disabled={updatingApp}
+                    onClick={() => void installLatestUpdate()}
+                  >
+                    <Download size={14} />{" "}
+                    {updatingApp
+                      ? "Installing..."
+                      : updateInfo.setupAssetUrl
+                        ? "Update & Restart"
+                        : "Open Download"}
+                  </button>
+                  <button
+                    className="btn"
+                    disabled={updatingApp}
+                    onClick={() => void openReleasePage(updateInfo.htmlUrl)}
+                  >
+                    <ExternalLink size={14} /> Release Notes
+                  </button>
+                  {!updatingApp && (
+                    <button className="btn" onClick={() => setUpdateBannerDismissed(true)}>
+                      Dismiss
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="muted">
+                {updateStatusText ||
+                  `Downloads ${updateInfo.setupAssetName || "the latest installer"} from GitHub Releases, stops xinfer-swap cleanly, and launches the upgrade automatically.`}
+              </div>
+            </div>
+          )}
           {notice && <div className="pill ok">{notice}</div>}
 
           {tab === "models" && (

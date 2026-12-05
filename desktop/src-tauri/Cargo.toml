@@ -1,6 +1,6 @@
 [package]
 name = "xinfer-desktop"
-version = "0.1.0"
+version = "0.3.0"
 description = "Xinfer desktop GUI and model switcher for Windows 16GB Blackwell GPUs + DirectStorage 1.4.0"
 edition = "2021"
 

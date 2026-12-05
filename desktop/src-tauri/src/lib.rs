@@ -2,7 +2,7 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Mutex;
-use tauri::{Manager, RunEvent};
+use tauri::{Emitter, Manager, RunEvent};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -21,12 +21,19 @@ struct SwapState {
 
 #[derive(Serialize)]
 struct DefaultPaths {
+    app_version: String,
     swap_url: String,
     config_path: String,
     models_dir: String,
     wcache_dir: String,
     disk_kv_dir: String,
     swap_binary_found: bool,
+}
+
+#[derive(Clone, Serialize)]
+struct UpdateProgressPayload {
+    phase: String,
+    message: String,
 }
 
 fn find_swap_binary() -> (Option<PathBuf>, Option<PathBuf>) {
@@ -156,6 +163,7 @@ fn stop_swap_child(state: &SwapState) {
 #[tauri::command]
 fn get_default_paths(state: tauri::State<'_, SwapState>) -> DefaultPaths {
     DefaultPaths {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
         swap_url: format!("http://127.0.0.1:{SWAP_PORT}"),
         config_path: state.config_path.to_string_lossy().to_string(),
         models_dir: state.models_dir.to_string_lossy().to_string(),
@@ -170,6 +178,117 @@ fn restart_swap_server(state: tauri::State<'_, SwapState>) -> bool {
     stop_swap_child(&state);
     spawn_swap_child(&state);
     state.swap_bin.is_some()
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    if !url.starts_with("https://github.com/Judge-M/Xinfer") {
+        return Err("unsupported external URL".to_string());
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        Command::new("cmd")
+            .args(["/C", "start", "", &url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("failed to open URL: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("failed to open URL: {e}"))?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn install_release_update(
+    app_handle: tauri::AppHandle,
+    download_url: String,
+    asset_name: String,
+) -> Result<(), String> {
+    let trusted = download_url.starts_with("https://github.com/Judge-M/Xinfer/releases/download/")
+        || download_url.starts_with("https://objects.githubusercontent.com/");
+    if !trusted {
+        return Err("untrusted update download URL".to_string());
+    }
+    if asset_name.is_empty()
+        || !asset_name.ends_with(".exe")
+        || asset_name.contains(['/', '\\', ':'])
+        || asset_name.contains("..")
+    {
+        return Err("invalid Windows setup installer filename".to_string());
+    }
+
+    let updates_dir = app_data_root().join("updates");
+    std::fs::create_dir_all(&updates_dir)
+        .map_err(|e| format!("cannot create updates dir: {e}"))?;
+    let dest_path = updates_dir.join(&asset_name);
+
+    std::thread::spawn(move || {
+        let emit_status = |phase: &str, msg: &str| {
+            let _ = app_handle.emit(
+                "update-status",
+                UpdateProgressPayload {
+                    phase: phase.to_string(),
+                    message: msg.to_string(),
+                },
+            );
+        };
+
+        emit_status("downloading", &format!("Downloading {asset_name}..."));
+
+        let mut curl_cmd = Command::new("curl.exe");
+        curl_cmd.args([
+            "-fL",
+            "--retry",
+            "3",
+            "--connect-timeout",
+            "15",
+            "-o",
+            &dest_path.to_string_lossy(),
+            &download_url,
+        ]);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            curl_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let dl_ok = match curl_cmd.status() {
+            Ok(st) if st.success() => std::fs::metadata(&dest_path)
+                .map(|m| m.len() >= 1_048_576)
+                .unwrap_or(false),
+            _ => false,
+        };
+        if !dl_ok {
+            let _ = std::fs::remove_file(&dest_path);
+            emit_status("error", "Failed to download installer from GitHub Releases.");
+            return;
+        }
+
+        emit_status("installing", "Stopping xinfer-swap and launching installer...");
+        let state = app_handle.state::<SwapState>();
+        stop_swap_child(&state);
+
+        let mut inst_cmd = Command::new(&dest_path);
+        inst_cmd.args(["/SILENT", "/CLOSEAPPLICATIONS", "/NORESTART"]);
+        match inst_cmd.spawn() {
+            Ok(_) => {
+                app_handle.exit(0);
+            }
+            Err(err) => {
+                spawn_swap_child(&state);
+                emit_status("error", &format!("Failed to start installer: {err}"));
+            }
+        }
+    });
+
+    Ok(())
 }
 
 pub fn run() {
@@ -195,7 +314,12 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .manage(swap_state)
-        .invoke_handler(tauri::generate_handler![get_default_paths, restart_swap_server])
+        .invoke_handler(tauri::generate_handler![
+            get_default_paths,
+            restart_swap_server,
+            open_external_url,
+            install_release_update
+        ])
         .build(tauri::generate_context!())
         .expect("failed to build Xinfer desktop runtime");
 
