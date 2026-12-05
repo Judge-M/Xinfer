@@ -34,15 +34,17 @@ struct RaggedCausalImplementation {
     void (*tiled_attention)(const detail::CausalAttentionOperands&, ConstPagedKVBatchLayerView,
                             detail::CausalTiledMetadata, detail::CausalKvPartition,
                             detail::CausalPartialView, cudaStream_t);
-    int (*short_splits)(int heads, int width, int rows, ContextBucket bucket, int sms);
+    int (*short_splits)(AttentionHeadGeometry geometry, int width, int rows, ContextBucket bucket,
+                        int sms);
     int tile_rows;
     int fused_width;
     bool tiled_partials;
 };
 
 template <auto Select>
-int ragged_short_splits(int heads, int width, int rows, ContextBucket bucket, int sms) {
-    return Select(heads, width, rows, bucket, sms).partition.capacity;
+int ragged_short_splits(AttentionHeadGeometry geometry, int width, int rows, ContextBucket bucket,
+                        int sms) {
+    return Select(geometry, width, rows, bucket, sms).partition.capacity;
 }
 
 RaggedCausalImplementation ragged_implementation(KvCacheStorage storage) {
@@ -111,8 +113,8 @@ struct RaggedEnvelope {
 // ceil(n/d) for d > 0, n may be negative.
 std::int64_t ceil_div(std::int64_t n, std::int64_t d) { return n / d + (n % d > 0); }
 
-std::size_t short_ragged_capacity(RaggedCausalImplementation impl, RaggedEnvelope e, int heads,
-                                  ContextBucket bucket, int sms) {
+std::size_t short_ragged_capacity(RaggedCausalImplementation impl, RaggedEnvelope e,
+                                  AttentionHeadGeometry geometry, ContextBucket bucket, int sms) {
     const std::int64_t visible = context_bucket_tokens(bucket);
     std::size_t maximum        = 0;
     for (int width = 1; width <= detail::kRaggedShortWidth; ++width) {
@@ -140,8 +142,9 @@ std::size_t short_ragged_capacity(RaggedCausalImplementation impl, RaggedEnvelop
                 continue;
             WorkspaceLayoutBuilder layout;
             (void)detail::allocate_causal_segment_map<int>(layout, rows);
-            const int splits = impl.short_splits(heads, width, rows, bucket, sms);
-            (void)detail::allocate_causal_short_partials(layout, heads, width, rows, splits);
+            const int splits = impl.short_splits(geometry, width, rows, bucket, sms);
+            (void)detail::allocate_causal_short_partials(layout, geometry.query_heads, width, rows,
+                                                         splits);
             maximum = std::max(maximum, layout.peak_bytes(1));
         }
     }
@@ -341,7 +344,7 @@ std::size_t causal_softmax_attention_ragged_workspace_capacity_bytes(
         const int last_long = std::min<std::int64_t>(visible, max_tokens - min_shorts);
         direct(first_long, last_long);
         maximum = std::max(
-            maximum, short_ragged_capacity(impl, multi, geometry.query_heads, bucket, sm_count));
+            maximum, short_ragged_capacity(impl, multi, geometry, bucket, sm_count));
         maximum = std::max(
             maximum, tiled_ragged_capacity(impl, multi, geometry.query_heads, bucket, sm_count));
     });
@@ -538,7 +541,7 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
             const auto segment_map = detail::allocate_causal_segment_map<int>(workspace, p.batch);
             const auto partial     = detail::allocate_causal_short_partials(
                 workspace, p.query_heads, p.width, p.batch,
-                impl.short_splits(p.query_heads, p.width, p.batch, bucket, sms));
+                impl.short_splits(geometry, p.width, p.batch, bucket, sms));
             check_scratch(segment_map, partial);
             if (begin == 0 && !fused && !native_long) write(dense_long ? short_limit : 0);
             const detail::CausalShortMetadata metadata{

@@ -31,6 +31,20 @@ constexpr std::array kShapes{
     ShapeEntry{3456, 1152, select_q4_n3456_k1152},
     ShapeEntry{4304, 1152, select_q4_n4304_k1152},
 };
+Q4Launch select_q4_generic(std::int32_t tokens) {
+    if (tokens <= 1) return launch_q4_a16_simt_r4_t1_w2_g8_s2;
+    if (tokens <= 4) return launch_q4_a16_simt_r4_t4_w2_g8_s2;
+    if (tokens <= 8) return launch_q4_a16_sliced_r32_t8_w4_s2;
+    if (tokens <= 16) return launch_q4_a16_sliced_r32_t16_w4_s2;
+    if (tokens <= 32) return launch_q4_a16_sliced_r32_t32_w2_s2;
+    if (tokens <= 64) return launch_q4_a16_sliced_r32_t64_w2_s1;
+    if (tokens <= 72) return launch_q4_a16_mma_r64_t72;
+    if (tokens <= 80) return launch_q4_a16_mma_r64_t80;
+    if (tokens <= 96) return launch_q4_a16_mma_r64_t96;
+    if (tokens <= 112) return launch_q4_a16_mma_r64_t112;
+    if (tokens <= 120) return launch_q4_a16_mma_r64_t120;
+    return launch_q4_a16_mma_r64_t128;
+}
 } // namespace
 
 Q4Launch select_q4_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
@@ -38,6 +52,7 @@ Q4Launch select_q4_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
     for (const auto& entry : kShapes) {
         if (entry.n == n && entry.k == k) return entry.select(t);
     }
+    if (n > 0 && k > 0 && n % 64 == 0 && k % 128 == 0) return select_q4_generic(t);
     throw std::invalid_argument("q4 linear: unsupported shape");
 }
 

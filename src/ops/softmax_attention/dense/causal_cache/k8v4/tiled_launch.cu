@@ -18,10 +18,7 @@ void k8v4_kv_tiled_attention(const CausalAttentionOperands& p, K8V4KvReadView ca
         launch_causal_tiled_merge<G, true>(p, cache.valid_columns, partition, partial.view(),
                                            stream);
     };
-    if (p.query_heads == 24)
-        invoke.template operator()<CausalD256H24Kv4>();
-    else
-        invoke.template operator()<CausalD256H16Kv2>();
+    dispatch_causal_geometry(p.query_heads, cache.kv_heads, invoke);
 }
 
 void launch_k8v4_ragged_tiled(const CausalAttentionOperands& p, ConstPagedKVBatchLayerView cache,
@@ -39,9 +36,6 @@ void launch_k8v4_ragged_tiled(const CausalAttentionOperands& p, ConstPagedKVBatc
         if (partition.capacity > 1)
             launch_causal_tiled_merge<G, true>(p, nullptr, partition, partial, stream, metadata);
     };
-    if (p.query_heads == 24)
-        invoke.template operator()<CausalD256H24Kv4>();
-    else
-        invoke.template operator()<CausalD256H16Kv2>();
+    dispatch_causal_geometry(p.query_heads, cache.num_kv_heads, invoke);
 }
 } // namespace ninfer::ops::detail

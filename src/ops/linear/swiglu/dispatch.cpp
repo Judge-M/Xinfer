@@ -43,6 +43,9 @@ void validate_swiglu_geometry(QType type, int rows, int k, bool clamped) {
         (type == QType::Q3_G64_FP16 || type == QType::Q4_G64_FP16 || type == QType::Q8_G32_FP16 ||
          type == QType::FP8_E4M3FN_ROW_BF16 || type == QType::NVFP4))
         return;
+    if ((type == QType::Q4_G64_FP16 || type == QType::Q5_G64_FP16 || type == QType::Q8_G32_FP16) &&
+        rows > 0 && k > 0 && (rows % 128) == 0 && (k % 128) == 0)
+        return;
     throw std::invalid_argument("linear_swiglu: unsupported weight geometry");
 }
 

@@ -1,6 +1,9 @@
+#include "core/layout.h"
 #include "core/platform.h"
 #include "core/weight.h"
+#include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_swiglu.h"
+#include "ninfer/ops/silu_mul.h"
 
 #include "ops/linear/swiglu/fp8/dispatch.h"
 #include "ops/linear/swiglu/nvfp4/dispatch.h"
@@ -36,6 +39,33 @@ void validate_output_aliases(const Tensor& x, const Weight& weight, const Tensor
     disjoint(range(weight.payload, weight.payload_bytes, op), range(out, op), op);
 }
 
+bool has_fused_quant_swiglu(QType qtype, std::int32_t gate_up_rows, std::int32_t input_rows) {
+    if (qtype == QType::Q8_G32_FP16) {
+#if NINFER_TARGET_SPARK
+        if (gate_up_rows == 2048 && input_rows == 4096) return true;
+#endif
+        return (gate_up_rows == 12288 && input_rows == 2048) ||
+               (gate_up_rows == 34816 && input_rows == 5120);
+    }
+    if (qtype == QType::Q4_G64_FP16) {
+        return gate_up_rows == 34816 && input_rows == 5120;
+    }
+    return false;
+}
+
+std::size_t unfused_swiglu_workspace_bytes(QType qtype, std::int32_t gate_up_rows,
+                                           std::int32_t input_rows, LinearPolicy policy,
+                                           std::int32_t min_tokens, std::int32_t max_tokens) {
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc(DType::BF16, {gate_up_rows, max_tokens});
+    {
+        auto scope = layout.scope();
+        (void)layout.alloc_bytes(ops::linear_workspace_capacity_bytes(
+            qtype, gate_up_rows, input_rows, policy, min_tokens, max_tokens));
+    }
+    return layout.peak_bytes(1);
+}
+
 } // namespace
 
 std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gate_up_rows,
@@ -48,7 +78,11 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
     }
     detail::validate_swiglu_geometry(qtype, gate_up_rows, input_rows);
     if (qtype == QType::BF16) return 0;
-    if (qtype == QType::Q8_G32_FP16) return 0;
+    if (qtype == QType::Q8_G32_FP16) {
+        if (has_fused_quant_swiglu(qtype, gate_up_rows, input_rows)) return 0;
+        return unfused_swiglu_workspace_bytes(qtype, gate_up_rows, input_rows, policy, min_tokens,
+                                              max_tokens);
+    }
     if (qtype == QType::MXFP8)
         return detail::mxfp8_swiglu_workspace_capacity_bytes(gate_up_rows, input_rows, policy,
                                                              min_tokens, max_tokens);
@@ -63,8 +97,16 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
                                                                  min_tokens, max_tokens);
     }
     if (qtype == QType::Q4_G64_FP16) {
-        return detail::q4_linear_swiglu_capacity_workspace_bytes(gate_up_rows, input_rows,
-                                                                 min_tokens, max_tokens);
+        if (has_fused_quant_swiglu(qtype, gate_up_rows, input_rows)) {
+            return detail::q4_linear_swiglu_capacity_workspace_bytes(gate_up_rows, input_rows,
+                                                                     min_tokens, max_tokens);
+        }
+        return unfused_swiglu_workspace_bytes(qtype, gate_up_rows, input_rows, policy, min_tokens,
+                                              max_tokens);
+    }
+    if (qtype == QType::Q5_G64_FP16) {
+        return unfused_swiglu_workspace_bytes(qtype, gate_up_rows, input_rows, policy, min_tokens,
+                                              max_tokens);
     }
     if (qtype == QType::NVFP4) {
 #if NINFER_TARGET_RTX5090
@@ -136,6 +178,7 @@ static void execute_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor
         return;
     }
     const bool q3_weight    = w.qtype == QType::Q3_G64_FP16;
+    const bool q5_weight    = w.qtype == QType::Q5_G64_FP16;
     const bool q8_weight    = w.qtype == QType::Q8_G32_FP16;
     const bool fp8_weight   = w.qtype == QType::FP8_E4M3FN_ROW_BF16;
     const bool nvfp4_weight = w.qtype == QType::NVFP4;
@@ -144,7 +187,8 @@ static void execute_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor
         if (w.layout != QuantLayout::RowSplit || w.scale_dtype != DType::FP16 || w.ndim != 2 ||
             w.shape[0] != w.n || w.shape[1] != w.k || w.group_size != group || w.group != group ||
             w.qdata == nullptr || w.scales == nullptr ||
-            ((q8_weight || q3_weight) && (w.qhigh != nullptr || w.high_plane_bytes != 0)))
+            (!q5_weight && (w.qhigh != nullptr || w.high_plane_bytes != 0)) ||
+            (q5_weight && (w.qhigh == nullptr || w.high_plane_bytes == 0)))
             throw std::invalid_argument("linear_swiglu: invalid row-split weight representation");
     }
 
@@ -184,11 +228,23 @@ static void execute_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor
     if (q3_weight) {
         if (clamped) throw std::invalid_argument("q3 linear_swiglu: unsupported clamped geometry");
         detail::q3_linear_swiglu_dispatch(x, gate_up_weight, out, policy, ws, execution.stream());
-    } else if (q8_weight) {
-        detail::q8_linear_swiglu_dispatch(x, gate_up_weight, out, limit, clamped,
-                                          execution.stream());
+    } else if (has_fused_quant_swiglu(w.qtype, w.n, w.k)) {
+        if (q8_weight) {
+            detail::q8_linear_swiglu_dispatch(x, gate_up_weight, out, limit, clamped,
+                                              execution.stream());
+        } else {
+            detail::q4_linear_swiglu_dispatch(x, gate_up_weight, out, ws, execution);
+        }
     } else {
-        detail::q4_linear_swiglu_dispatch(x, gate_up_weight, out, ws, execution);
+        if (clamped) throw std::invalid_argument("linear_swiglu: unsupported clamped geometry");
+        auto scope     = ws.scope();
+        Tensor gate_up = ws.alloc(DType::BF16, {w.n, t});
+        {
+            auto call = ws.scope();
+            ops::linear(x, gate_up_weight, gate_up, policy, ws, execution);
+        }
+        ops::silu_mul(gate_up.slice(0, 0, w.n / 2), gate_up.slice(0, w.n / 2, w.n / 2), out,
+                      execution);
     }
 }
 

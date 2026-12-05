@@ -10,6 +10,8 @@ namespace ninfer::ops::detail {
 
 using LinearAddLaunch = void (*)(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 
+LinearAddLaunch try_select_a16_linear_add(QType type, std::int32_t rows, std::int32_t k,
+                                        std::int32_t tokens);
 LinearAddLaunch select_bf16_linear_add(std::int32_t rows, std::int32_t k, std::int32_t tokens);
 LinearAddLaunch select_q4_linear_add(std::int32_t rows, std::int32_t k, std::int32_t tokens);
 LinearAddLaunch select_q4_linear_add_n5120_k6144(std::int32_t tokens);

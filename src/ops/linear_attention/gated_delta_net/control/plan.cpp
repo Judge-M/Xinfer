@@ -44,6 +44,10 @@ std::span<const Route> routes(Geometry geometry, bool norm = false) {
     if (norm) {
         if (geometry.heads == 48 && geometry.input_rows == 5120) return kNormN96K5120;
         if (geometry.heads == 32 && geometry.input_rows == 2048) return kNormN64K2048;
+        if ((geometry.heads == 16 && geometry.input_rows == 2048) ||
+            (geometry.heads == 32 &&
+             (geometry.input_rows == 2560 || geometry.input_rows == 4096)))
+            return kN64K2048;
         throw std::invalid_argument("gdn_control: unsupported norm geometry");
     }
     if (geometry.heads == 48 && geometry.input_rows == 5120) {
@@ -53,7 +57,11 @@ std::span<const Route> routes(Geometry geometry, bool norm = false) {
         return kN96K5120;
 #endif
     }
-    if (geometry.heads == 32 && geometry.input_rows == 2048) return kN64K2048;
+    if ((geometry.heads == 32 &&
+         (geometry.input_rows == 2048 || geometry.input_rows == 2560 ||
+          geometry.input_rows == 4096)) ||
+        (geometry.heads == 16 && geometry.input_rows == 2048))
+        return kN64K2048;
     if (geometry.heads == 48 && geometry.input_rows == 2560) return routes_n96_k2560();
 #if NINFER_TARGET_SPARK
     if (geometry.heads == 24 && geometry.input_rows == 2560) return routes_n48_k2560();
@@ -84,7 +92,7 @@ NormPlan select_norm_plan(Geometry geometry, std::int32_t columns) {
         if (columns <= 28) return {NormKernel::Simt, {}, {}, 2, 256};
         return {NormKernel::Simt, {}, {}, 4, 256};
     }
-    if (geometry.input_rows == 2048 && columns <= 16) {
+    if (geometry.heads == 32 && geometry.input_rows == 2048 && columns <= 16) {
         const int capacity = columns <= 6 ? 6 : columns <= 8 ? 8 : columns <= 12 ? 12 : 16;
         return {NormKernel::Mma, mma(64, 32), projection, 0, 0, capacity};
     }
@@ -106,7 +114,7 @@ std::size_t capacity(Geometry geometry, bool norm, std::int32_t first, std::int3
         maximum = std::max(maximum, at(std::min(route.last, last)));
     }
     // Fused normalization has its own short interval inside the projection route.
-    if (norm && geometry.input_rows == 2048 && first <= 16)
+    if (norm && geometry.heads == 32 && geometry.input_rows == 2048 && first <= 16)
         maximum = std::max(maximum, at(std::min(last, 16)));
     return maximum;
 }

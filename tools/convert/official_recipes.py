@@ -160,6 +160,49 @@ def qwen3_8_27b_5080(model, recipe, sources):
     _dense_groupwise_5080(model, recipe)
 
 
+def _qwen3_5_small(model, recipe, *, mlp_gate_up, mlp_down, attn_out=None):
+    """Compact groupwise recipe for 2B/4B/9B Qwen3.5 models targeting 8-12 GB Blackwell GPUs."""
+    attn_out = attn_out or mlp_down
+    recipe.place("text/*", (0,))
+    _optional(model, recipe, mtp_format=Q5)
+    _assign(recipe, "text/token_embedding", Q5)
+    _assign(recipe, "text/output_head", Q4)
+    role_formats = {
+        "/attention/query": Q8,
+        "/attention/key": Q8,
+        "/attention/gate": Q8,
+        "/attention/value": Q8,
+        "/attention/output": attn_out,
+        "/gdn/query": Q8,
+        "/gdn/key": Q8,
+        "/gdn/value": Q8,
+        "/gdn/z": Q8,
+        "/gdn/output": attn_out,
+        "/mlp/gate": mlp_gate_up,
+        "/mlp/up": mlp_gate_up,
+        "/mlp/down": mlp_down,
+    }
+    for name in model.parameters:
+        if not name.startswith("text/layers/"):
+            continue
+        for suffix, fmt in role_formats.items():
+            if name.endswith(suffix):
+                _assign(recipe, name, fmt)
+                break
+
+
+def qwen3_5_2b_8gb(model, recipe, sources):
+    _qwen3_5_small(model, recipe, mlp_gate_up=Q8, mlp_down=Q8, attn_out=Q8)
+
+
+def qwen3_5_4b_8gb(model, recipe, sources):
+    _qwen3_5_small(model, recipe, mlp_gate_up=Q4, mlp_down=Q5, attn_out=Q5)
+
+
+def qwen3_5_9b_12gb(model, recipe, sources):
+    _qwen3_5_small(model, recipe, mlp_gate_up=Q4, mlp_down=Q5, attn_out=Q5)
+
+
 def qwen3_6_35b_a3b(model, recipe, sources):
     if "num_experts" not in model.config:
         raise ValueError("this official recipe requires Qwen3.5 MoE mathematics")
@@ -1048,6 +1091,9 @@ RECIPES = {
     "qwen3_8_27b": qwen3_8_27b,
     "qwen3_8_27b_5080": qwen3_8_27b_5080,
     "qwen3_8_27b_nvfp4": qwen3_8_27b_nvfp4,
+    "qwen3_5_2b_8gb": qwen3_5_2b_8gb,
+    "qwen3_5_4b_8gb": qwen3_5_4b_8gb,
+    "qwen3_5_9b_12gb": qwen3_5_9b_12gb,
     "qwen3_6_35b_a3b": qwen3_6_35b_a3b,
     "qwen3_8_flash_next": qwen3_8_flash_next,
     "qwen4_35b_a3b": qwen4_35b_a3b,

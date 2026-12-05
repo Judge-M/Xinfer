@@ -9,21 +9,23 @@ namespace {
 constexpr int kGroupedPrefillMaxWidth = 256;
 } // namespace
 
-Bf16KvCausalPlan select_bf16_kv_causal_plan(int heads, int width, int batch, ContextBucket bucket,
-                                            int multiprocessor_count) {
-    if (multiprocessor_count <= 0 || (heads != 24 && heads != 16) || width < 1 || batch < 1 ||
-        (batch > 1 && width > 16))
+Bf16KvCausalPlan select_bf16_kv_causal_plan(AttentionHeadGeometry geometry, int width, int batch,
+                                            ContextBucket bucket, int multiprocessor_count) {
+    const int heads    = geometry.query_heads;
+    const int kv_heads = geometry.kv_heads;
+    if (multiprocessor_count <= 0 || !valid_causal_head_counts(heads, kv_heads) || width < 1 ||
+        batch < 1 || (batch > 1 && width > 16))
         throw std::invalid_argument("BF16 attention: invalid plan inputs");
     ContextBucketRange{bucket}.validate(ContextBucket::K256, "causal_softmax_attention");
-    const int kv_heads = heads == 24 ? 4 : 2, group = heads / kv_heads;
+    const int group     = heads / kv_heads;
     const auto ceil_div = [](int a, int b) { return (a + b - 1) / b; };
     const int visible   = int(context_bucket_tokens(bucket));
     if (width > kGroupedPrefillMaxWidth) {
         const auto instance =
-            heads == 16 && width >= 1024 && width % 128 == 0 && visible - width >= 8192
+            group == 8 && width >= 1024 && width % 128 == 0 && visible - width >= 8192
                 ? Bf16KvInstance::Tiled128
                 : Bf16KvInstance::Tiled64;
-        return {instance, {}, heads, width, batch, bucket};
+        return {instance, {}, heads, kv_heads, width, batch, bucket};
     }
     const int rows              = width * group;
     const auto instance         = width == 1   ? Bf16KvInstance::GroupedDecode
@@ -52,18 +54,20 @@ Bf16KvCausalPlan select_bf16_kv_causal_plan(int heads, int width, int batch, Con
     partition.capacity =
         std::max(partition.interval_capacity(1, std::min(visible, 32767), partition.normal_target),
                  partition.interval_capacity(32768, visible, partition.long_target));
-    return {instance, partition, heads, width, batch, bucket};
+    return {instance, partition, heads, kv_heads, width, batch, bucket};
 }
 
-std::size_t bf16_kv_workspace_bytes(int heads, int batch, int min_width, int max_width,
-                                    ContextBucket bucket, int multiprocessor_count) {
+std::size_t bf16_kv_workspace_bytes(AttentionHeadGeometry geometry, int batch, int min_width,
+                                    int max_width, ContextBucket bucket,
+                                    int multiprocessor_count) {
     std::size_t maximum = 0;
     for (int width = min_width; width <= std::min(max_width, kGroupedPrefillMaxWidth); ++width) {
         const auto plan =
-            select_bf16_kv_causal_plan(heads, width, batch, bucket, multiprocessor_count);
+            select_bf16_kv_causal_plan(geometry, width, batch, bucket, multiprocessor_count);
         if (plan.partition.capacity == 1) continue;
         WorkspaceLayoutBuilder layout;
-        (void)allocate_causal_partials(layout, heads, width, plan.partition.capacity, batch);
+        (void)allocate_causal_partials(layout, geometry.query_heads, width, plan.partition.capacity,
+                                       batch);
         maximum = std::max(maximum, layout.peak_bytes(1));
     }
     return maximum;

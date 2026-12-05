@@ -49,8 +49,11 @@ Json parse_resource_json(std::string_view bytes, std::string_view name) {
 void validate_tokenizer_config(const FrontendResources& resources) {
     const Json tokenizer_config =
         parse_resource_json(resources.text.tokenizer_config_json, "tokenizer_config.json");
-    if (tokenizer_config.value("add_bos_token", true) ||
-        tokenizer_config.value("add_prefix_space", true)) {
+    const auto is_true = [&](const char* key) {
+        return tokenizer_config.contains(key) && tokenizer_config.at(key).is_boolean() &&
+               tokenizer_config.at(key).get<bool>();
+    };
+    if (is_true("add_bos_token") || is_true("add_prefix_space")) {
         throw std::invalid_argument(
             "tokenizer_config.json does not match Qwen tokenizer prefix semantics");
     }

@@ -1,4 +1,7 @@
+#include "core/layout.h"
+#include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
+#include "ninfer/ops/residual_add.h"
 #include "ops/common/host/operands.h"
 #include "ops/linear/add/dispatch.h"
 #include "ops/linear/add/fp8/dispatch.h"
@@ -20,7 +23,14 @@ void validate_policy(LinearPolicy policy) {
     throw std::invalid_argument("linear_add: invalid compute policy");
 }
 
+bool supports_unfused_quant_add(QType type, std::int32_t rows, std::int32_t k) {
+    return (type == QType::Q4_G64_FP16 || type == QType::Q5_G64_FP16 ||
+            type == QType::Q8_G32_FP16) &&
+           rows > 0 && k > 0 && (rows % 64) == 0 && (k % 128) == 0;
+}
+
 detail::LinearAddLaunch select_a16(QType type, int rows, int k, int tokens) {
+    if (auto launch = detail::try_select_a16_linear_add(type, rows, k, tokens)) return launch;
     switch (type) {
     case QType::BF16:
         return detail::select_bf16_linear_add(rows, k, tokens);
@@ -87,6 +97,20 @@ std::size_t linear_add_workspace_capacity_bytes(QType type, std::int32_t rows, s
         return detail::fp8_linear_add_workspace_capacity_bytes(rows, k, policy, first, last);
     if (type == QType::NVFP4)
         return detail::nvfp4_linear_add_workspace_capacity_bytes(rows, k, policy, first, last);
+    if (detail::try_select_a16_linear_add(type, rows, k, first) != nullptr) {
+        (void)select_a16(type, rows, k, last);
+        return 0;
+    }
+    if (supports_unfused_quant_add(type, rows, k)) {
+        WorkspaceLayoutBuilder layout;
+        (void)layout.alloc(DType::BF16, {rows, last});
+        {
+            auto scope = layout.scope();
+            (void)layout.alloc_bytes(
+                ops::linear_workspace_capacity_bytes(type, rows, k, policy, first, last));
+        }
+        return layout.peak_bytes(1);
+    }
     (void)select_a16(type, rows, k, first);
     (void)select_a16(type, rows, k, last);
     return 0;
@@ -110,6 +134,20 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual, LinearPolicy
     if (w.qtype == QType::NVFP4)
         return detail::nvfp4_linear_add_dispatch(x, w, residual, policy, workspace,
                                                  execution.stream());
+    if (auto launch = detail::try_select_a16_linear_add(w.qtype, w.n, w.k, x.ne[1])) {
+        launch(x, w, residual, execution.stream());
+        return;
+    }
+    if (supports_unfused_quant_add(w.qtype, w.n, w.k)) {
+        auto scope   = workspace.scope();
+        Tensor delta = workspace.alloc(DType::BF16, {w.n, x.ne[1]});
+        {
+            auto call = workspace.scope();
+            ops::linear(x, w, delta, policy, workspace, execution);
+        }
+        ops::residual_add(delta, residual, execution);
+        return;
+    }
     select_a16(w.qtype, w.n, w.k, x.ne[1])(x, w, residual, execution.stream());
 }
 

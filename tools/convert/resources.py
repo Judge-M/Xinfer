@@ -61,6 +61,51 @@ def token_domain(
     return len(ids), tuple(sorted(index for index, flag in special.items() if flag))
 
 
+def _fallback_resource_bytes(
+    model_dir: Path, role: str, parsed: Mapping[str, dict]
+) -> bytes | None:
+    if role == "generation_config.json":
+        config_path = model_dir / "config.json"
+        if not config_path.is_file():
+            return None
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        text_cfg = cfg.get("text_config", cfg) if isinstance(cfg, dict) else {}
+        eos = text_cfg.get("eos_token_id", cfg.get("eos_token_id"))
+        if eos is None:
+            return None
+        eos_ids = list(eos) if isinstance(eos, list) else [eos]
+        tok_cfg = parsed.get("tokenizer_config.json", {})
+        eos_tok = tok_cfg.get("eos_token")
+        eos_str = eos_tok.get("content") if isinstance(eos_tok, dict) else eos_tok
+        if isinstance(eos_str, str):
+            for entry in parsed.get("tokenizer.json", {}).get("added_tokens", []):
+                if entry.get("content") == eos_str and isinstance(entry.get("id"), int):
+                    if entry["id"] not in eos_ids:
+                        eos_ids.insert(0, entry["id"])
+                    break
+        out: dict[str, object] = {
+            "eos_token_id": eos_ids if len(eos_ids) > 1 else eos_ids[0]
+        }
+        for key in ("bos_token_id", "pad_token_id"):
+            val = text_cfg.get(key, cfg.get(key))
+            if isinstance(val, int):
+                out[key] = val
+        return json.dumps(out, indent=2).encode("utf-8")
+
+    processor_field = {
+        "preprocessor_config.json": "image_processor",
+        "video_preprocessor_config.json": "video_processor",
+    }.get(role)
+    if processor_field is not None:
+        proc_path = model_dir / "processor_config.json"
+        if proc_path.is_file():
+            proc = json.loads(proc_path.read_text(encoding="utf-8"))
+            sub = proc.get(processor_field) if isinstance(proc, dict) else None
+            if isinstance(sub, dict):
+                return json.dumps(sub, indent=2).encode("utf-8")
+    return None
+
+
 def load_resources(
     model_dir: Path,
     *,
@@ -90,7 +135,12 @@ def load_resources(
                 path = model_dir / "tokenizer-compat" / role
             else:
                 path = model_dir / role
-            data = path.read_bytes()
+            if role not in overrides and not path.is_file():
+                data = _fallback_resource_bytes(model_dir, role, parsed)
+                if data is None:
+                    data = path.read_bytes()
+            else:
+                data = path.read_bytes()
             if not data:
                 raise ValueError(f"{path}: resource is empty")
             text = data.decode("utf-8")

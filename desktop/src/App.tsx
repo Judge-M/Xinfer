@@ -96,7 +96,7 @@ export default function App() {
   const [filterVram, setFilterVram] = useState<"all" | VramTier>("all");
 
   // App version & self-update state
-  const [appVersion, setAppVersion] = useState("0.3.0");
+  const [appVersion, setAppVersion] = useState("0.3.1");
   const [updateInfo, setUpdateInfo] = useState<ReleaseUpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updatingApp, setUpdatingApp] = useState(false);
@@ -213,11 +213,11 @@ export default function App() {
         if (paths.models_dir) setScanDir(paths.models_dir);
         if (paths.wcache_dir) setWcacheDir(paths.wcache_dir);
         if (paths.disk_kv_dir) setDiskKvDir(paths.disk_kv_dir);
-        void checkForUpdates(true, paths.app_version || "0.3.0");
+        void checkForUpdates(true, paths.app_version || "0.3.1");
       })
       .catch(() => {
         // Browser preview fallback when running Vite outside Tauri
-        void checkForUpdates(true, "0.3.0");
+        void checkForUpdates(true, "0.3.1");
       });
 
     let unlisten: (() => void) | undefined;
@@ -931,7 +931,7 @@ export default function App() {
                           <span className="pill">{entry.vramTier === "8gb" ? "8GB+ VRAM" : entry.vramTier === "12gb" ? "12GB+ VRAM" : "16GB+ VRAM"}</span>
                           <span className="pill">{entry.family}</span>
                           <span className="pill">{entry.downloadSize}</span>
-                          {entry.installKind === "ninfer" && <span className="pill ok">Ready .ninfer</span>}
+                          {entry.installKind === "ninfer" && <span className="pill ok">Ready .xinfer</span>}
                           {entry.installKind === "convert" && <span className="pill">Auto-Convert</span>}
                           {entry.installKind === "advanced" && <span className="pill warn">Manual Edit</span>}
                           {entry.installKind === "planned" && <span className="pill warn">Planned Recipe</span>}

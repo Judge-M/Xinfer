@@ -87,10 +87,7 @@ void tiled(const CausalAttentionOperands& p, Bf16KvReadView cache, const Bf16KvC
                 G, typename Bf16KvInstanceTraits<Bf16KvInstance::Tiled64>::Schedule>(p, cache,
                                                                                      stream);
     };
-    if (p.query_heads == 24)
-        invoke.template operator()<CausalD256H24Kv4>();
-    else
-        invoke.template operator()<CausalD256H16Kv2>();
+    dispatch_causal_geometry(p.query_heads, cache.kv_heads, invoke);
 }
 
 template <class Input, class Cache>
@@ -107,10 +104,9 @@ void execute_grouped(const Tensor& q, Input input, const Tensor& positions, floa
         make_causal_operands(q, positions, out, scale, int(context_bucket_tokens(plan.bucket)));
     const auto view    = bf16_kv_cache_view<Input::writes_cache>(cache, valid, rows);
     const auto partial = storage.view();
-    if (p.query_heads == 24)
-        grouped_instance<CausalD256H24Kv4>(p, view, input, plan, partial, stream);
-    else
-        grouped_instance<CausalD256H16Kv2>(p, view, input, plan, partial, stream);
+    dispatch_causal_geometry(plan.query_heads, plan.kv_heads, [&]<class G>() {
+        grouped_instance<G>(p, view, input, plan, partial, stream);
+    });
 }
 } // namespace
 
@@ -120,8 +116,9 @@ void bf16_kv_append_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               ContextBucket bucket, MemoryArena& workspace, Tensor& out,
                               CudaExecutionView execution) {
     const cudaStream_t stream = execution.stream();
-    const auto plan           = select_bf16_kv_causal_plan(q.ne[1], q.ne[2], q.ne[3], bucket,
-                                                           execution.multiprocessor_count());
+    const auto plan           = select_bf16_kv_causal_plan(
+        {kCausalHeadDim, q.ne[1], cache.num_kv_heads}, q.ne[2], q.ne[3], bucket,
+        execution.multiprocessor_count());
     if (!plan.grouped()) {
         kv::launch_paged_write(select_bf16_kv_write(k.ne[1]), k, v, positions, valid_columns,
                                table_rows, cache, stream);
@@ -140,8 +137,9 @@ void bf16_kv_cached_attention(const Tensor& q, const Tensor& positions, float sc
                               const ConstPagedKVLayerView& cache, ContextBucket bucket,
                               MemoryArena& workspace, Tensor& out, CudaExecutionView execution) {
     const cudaStream_t stream = execution.stream();
-    const auto plan =
-        select_bf16_kv_causal_plan(q.ne[1], q.ne[2], 1, bucket, execution.multiprocessor_count());
+    const auto plan           = select_bf16_kv_causal_plan(
+        {kCausalHeadDim, q.ne[1], cache.num_kv_heads}, q.ne[2], 1, bucket,
+        execution.multiprocessor_count());
     const auto view = single_row_paged_kv_batch_view(cache);
     if (!plan.grouped()) {
         tiled(make_causal_operands(q, positions, out, scale, int(context_bucket_tokens(bucket))),
@@ -154,8 +152,9 @@ void bf16_kv_cached_attention(const Tensor& q, const Tensor& positions, float sc
 
 void launch_bf16_ragged_short(const CausalShortLaunch& launch) {
     const auto& p = launch.operands;
-    const auto plan =
-        select_bf16_kv_causal_plan(p.query_heads, p.width, p.batch, launch.bucket, launch.sm_count);
+    const auto plan = select_bf16_kv_causal_plan(
+        {kCausalHeadDim, p.query_heads, launch.cache.num_kv_heads}, p.width, p.batch, launch.bucket,
+        launch.sm_count);
     const auto geometry = [&]<class G>() {
         const auto invoke = [&]<Bf16KvInstance Instance, class Input>(Input input) {
             using Schedule = typename Bf16KvInstanceTraits<Instance>::Schedule;
@@ -187,10 +186,7 @@ void launch_bf16_ragged_short(const CausalShortLaunch& launch) {
         launch_bf16_kv_merge<G, Bf16KvMergeSchedule<256>, true, false>(
             p, cache, plan.partition, launch.partial, launch.stream, launch.metadata);
     };
-    if (p.query_heads == 24)
-        geometry.template operator()<CausalD256H24Kv4>();
-    else
-        geometry.template operator()<CausalD256H16Kv2>();
+    dispatch_causal_geometry(plan.query_heads, plan.kv_heads, geometry);
 }
 
 void launch_bf16_ragged_tiled(const CausalAttentionOperands& p, ConstPagedKVBatchLayerView cache,
@@ -201,10 +197,7 @@ void launch_bf16_ragged_tiled(const CausalAttentionOperands& p, ConstPagedKVBatc
         launch_bf16_kv_tiled_mma<G, Schedule>(p, bf16_kv_cache_view<false>(cache), stream,
                                               metadata);
     };
-    if (p.query_heads == 24)
-        invoke.template operator()<CausalD256H24Kv4>();
-    else
-        invoke.template operator()<CausalD256H16Kv2>();
+    dispatch_causal_geometry(p.query_heads, cache.num_kv_heads, invoke);
 }
 
 void stage_causal_segments(std::span<const int> segments, int* device, cudaStream_t stream) {

@@ -67,10 +67,9 @@ void execute_grouped(const Tensor& q, const Tensor& positions, float scale, Cach
                                            plan.partition.capacity, plan.batch);
     const auto p =
         make_causal_operands(q, positions, out, scale, int(context_bucket_tokens(plan.bucket)));
-    if (plan.query_heads == 24)
-        grouped_instance<CausalD256H24Kv4>(p, view, input, plan.partition, partial.view(), stream);
-    else
-        grouped_instance<CausalD256H16Kv2>(p, view, input, plan.partition, partial.view(), stream);
+    dispatch_causal_geometry(plan.query_heads, plan.kv_heads, [&]<class G>() {
+        grouped_instance<G>(p, view, input, plan.partition, partial.view(), stream);
+    });
 }
 
 template <class G, int Tokens>
@@ -117,10 +116,7 @@ void execute_parallel(const CausalAttentionOperands& p, Nvfp4KvReadView cache,
         }
         throw std::logic_error("NVFP4 parallel plan exceeds its query tiles");
     };
-    if (plan.query_heads == 24)
-        invoke.template operator()<CausalD256H24Kv4>();
-    else
-        invoke.template operator()<CausalD256H16Kv2>();
+    dispatch_causal_geometry(plan.query_heads, plan.kv_heads, invoke);
 }
 
 } // namespace
@@ -130,8 +126,9 @@ void nvfp4_kv_append_attention(const Tensor& q, const Tensor& k, const Tensor& v
                                float scale, PagedKVBatchLayerView cache, ContextBucket bucket,
                                MemoryArena& workspace, Tensor& out, CudaExecutionView execution) {
     const cudaStream_t stream = execution.stream();
-    const auto plan           = select_nvfp4_kv_causal_plan(q.ne[1], q.ne[2], q.ne[3], bucket,
-                                                            execution.multiprocessor_count());
+    const auto plan           = select_nvfp4_kv_causal_plan(
+        {kCausalHeadDim, q.ne[1], cache.num_kv_heads}, q.ne[2], q.ne[3], bucket,
+        execution.multiprocessor_count());
     if (plan.family != Nvfp4KvFamily::Grouped) {
         kv::launch_paged_write(select_nvfp4_kv_write(k.ne[1], k.ne[2], k.ne[3]), k, v, positions,
                                valid, rows, cache, stream);
@@ -155,8 +152,9 @@ void nvfp4_kv_cached_attention(const Tensor& q, const Tensor& positions, float s
                                const ConstPagedKVLayerView& cache, ContextBucket bucket,
                                MemoryArena& workspace, Tensor& out, CudaExecutionView execution) {
     const cudaStream_t stream = execution.stream();
-    const auto plan =
-        select_nvfp4_kv_causal_plan(q.ne[1], q.ne[2], 1, bucket, execution.multiprocessor_count());
+    const auto plan           = select_nvfp4_kv_causal_plan(
+        {kCausalHeadDim, q.ne[1], cache.num_kv_heads}, q.ne[2], 1, bucket,
+        execution.multiprocessor_count());
     const auto view           = single_row_paged_kv_batch_view(cache);
     if (plan.family == Nvfp4KvFamily::Tiled)
         nvfp4_kv_tiled_attention(
@@ -174,8 +172,9 @@ void nvfp4_kv_cached_attention(const Tensor& q, const Tensor& positions, float s
 
 void launch_nvfp4_ragged_short(const CausalShortLaunch& launch) {
     const auto& p      = launch.operands;
-    const auto plan    = select_nvfp4_kv_causal_plan(p.query_heads, p.width, p.batch, launch.bucket,
-                                                     launch.sm_count);
+    const auto plan    = select_nvfp4_kv_causal_plan(
+        {kCausalHeadDim, p.query_heads, launch.cache.num_kv_heads}, p.width, p.batch, launch.bucket,
+        launch.sm_count);
     const auto geometry = [&]<class G>() {
         using Merge       = typename Nvfp4KvGroupedInstance<G, 8>::Merge;
         const auto invoke = [&]<int Tokens, bool Parallel, class Input>(Input input) {
@@ -239,9 +238,6 @@ void launch_nvfp4_ragged_short(const CausalShortLaunch& launch) {
         launch_causal_natural_merge<G, Merge, true, false, true>(
             p, nullptr, plan.partition, launch.partial, launch.stream, launch.metadata);
     };
-    if (p.query_heads == 24)
-        geometry.template operator()<CausalD256H24Kv4>();
-    else
-        geometry.template operator()<CausalD256H16Kv2>();
+    dispatch_causal_geometry(plan.query_heads, plan.kv_heads, geometry);
 }
 } // namespace ninfer::ops::detail

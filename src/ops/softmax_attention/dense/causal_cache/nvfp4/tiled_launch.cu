@@ -7,10 +7,9 @@
 namespace ninfer::ops::detail {
 void nvfp4_kv_tiled_attention(const CausalAttentionOperands& p, Nvfp4KvReadView cache,
                               cudaStream_t stream) {
-    if (p.query_heads == 24)
-        launch_nvfp4_kv_tiled_mma<CausalD256H24Kv4, Nvfp4KvTiledInstance>(p, cache, stream);
-    else
-        launch_nvfp4_kv_tiled_mma<CausalD256H16Kv2, Nvfp4KvTiledInstance>(p, cache, stream);
+    dispatch_causal_geometry(p.query_heads, cache.kv_heads, [&]<class G>() {
+        launch_nvfp4_kv_tiled_mma<G, Nvfp4KvTiledInstance>(p, cache, stream);
+    });
 }
 
 void launch_nvfp4_ragged_tiled(const CausalAttentionOperands& p, ConstPagedKVBatchLayerView cache,
@@ -20,9 +19,6 @@ void launch_nvfp4_ragged_tiled(const CausalAttentionOperands& p, ConstPagedKVBat
         const auto view = make_quantized_causal_cache_view<Nvfp4KvReadView>(cache);
         launch_nvfp4_kv_tiled_mma<G, Nvfp4KvTiledInstance>(p, view, stream, metadata);
     };
-    if (p.query_heads == 24)
-        invoke.template operator()<CausalD256H24Kv4>();
-    else
-        invoke.template operator()<CausalD256H16Kv2>();
+    dispatch_causal_geometry(p.query_heads, cache.num_kv_heads, invoke);
 }
 } // namespace ninfer::ops::detail

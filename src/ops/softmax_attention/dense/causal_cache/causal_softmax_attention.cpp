@@ -159,8 +159,7 @@ CausalSliceGraphWords CausalSlicePlan::graph_words(int heads, int width, int bat
 
 void require_causal_geometry(AttentionHeadGeometry geometry, const char* op) {
     if (!valid_attention_head_geometry(geometry) || geometry.head_dim != kCausalHeadDim ||
-        !((geometry.query_heads == 24 && geometry.kv_heads == 4) ||
-          (geometry.query_heads == 16 && geometry.kv_heads == 2))) {
+        !valid_causal_head_counts(geometry.query_heads, geometry.kv_heads)) {
         throw std::invalid_argument(std::string(op) + ": unsupported head geometry");
     }
 }
@@ -217,7 +216,7 @@ CausalSlicePlan causal_slice_plan(AttentionHeadGeometry g, KvCacheStorage storag
                                   ContextBucket bucket, int rows, int width, int sms, bool append) {
     switch (storage) {
     case KvCacheStorage::BFloat16: {
-        const auto plan = select_bf16_kv_causal_plan(g.query_heads, width, rows, bucket, sms);
+        const auto plan = select_bf16_kv_causal_plan(g, width, rows, bucket, sms);
         const auto& p   = plan.partition;
         const auto description = bf16_kv_instance_description(plan.instance);
         const auto partition =
@@ -231,21 +230,17 @@ CausalSlicePlan causal_slice_plan(AttentionHeadGeometry g, KvCacheStorage storag
                 partition,          p.capacity > 1 ? p.capacity : 0};
     }
     case KvCacheStorage::Fp8E4m3fnGroup128Ue8m0:
-        return quantized_slice_plan(
-            select_fp8_kv_causal_plan(g.query_heads, width, rows, bucket, sms), g.kv_heads, append,
-            true, select_fp8_kv_write);
+        return quantized_slice_plan(select_fp8_kv_causal_plan(g, width, rows, bucket, sms),
+                                    g.kv_heads, append, true, select_fp8_kv_write);
     case KvCacheStorage::Int8Group64:
-        return quantized_slice_plan(
-            select_int8_kv_causal_plan(g.query_heads, width, rows, bucket, sms), g.kv_heads, append,
-            false, select_int8_kv_write);
+        return quantized_slice_plan(select_int8_kv_causal_plan(g, width, rows, bucket, sms),
+                                    g.kv_heads, append, false, select_int8_kv_write);
     case KvCacheStorage::Nvfp4Group16:
-        return quantized_slice_plan(
-            select_nvfp4_kv_causal_plan(g.query_heads, width, rows, bucket, sms), g.kv_heads,
-            append, false, select_nvfp4_kv_write);
+        return quantized_slice_plan(select_nvfp4_kv_causal_plan(g, width, rows, bucket, sms),
+                                    g.kv_heads, append, false, select_nvfp4_kv_write);
     case KvCacheStorage::Fp8KeyNvfp4Value:
-        return quantized_slice_plan(
-            select_k8v4_kv_causal_plan(g.query_heads, width, rows, bucket, sms), g.kv_heads, append,
-            true, select_k8v4_kv_write);
+        return quantized_slice_plan(select_k8v4_kv_causal_plan(g, width, rows, bucket, sms),
+                                    g.kv_heads, append, true, select_k8v4_kv_write);
     }
     throw std::invalid_argument("causal_softmax_attention: unsupported KV cache storage");
 }
@@ -298,7 +293,6 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
     std::int32_t multiprocessor_count) {
     detail::require_causal_geometry(geometry, "causal_softmax_attention workspace");
     buckets.validate(ContextBucket::K256, "causal_softmax_attention workspace");
-    const std::int32_t q_heads = geometry.query_heads;
     (void)paged_kv_storage_layout(cache_storage, detail::kCausalHeadDim);
     if (multiprocessor_count <= 0 || batch_size <= 0 || min_width <= 0 || max_width < min_width ||
         (batch_size > 1 && max_width > detail::kCausalMaximumVerify)) {
@@ -308,22 +302,22 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
 
     const auto capacity = [&](ContextBucket bucket, int rows, int first_width, int last_width) {
         if (cache_storage == KvCacheStorage::BFloat16)
-            return detail::bf16_kv_workspace_bytes(q_heads, rows, first_width, last_width, bucket,
+            return detail::bf16_kv_workspace_bytes(geometry, rows, first_width, last_width, bucket,
                                                    multiprocessor_count);
 
         if (cache_storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0)
-            return detail::fp8_kv_workspace_bytes(q_heads, rows, first_width, last_width, bucket,
+            return detail::fp8_kv_workspace_bytes(geometry, rows, first_width, last_width, bucket,
                                                   multiprocessor_count);
 
         if (cache_storage == KvCacheStorage::Int8Group64)
-            return detail::int8_kv_workspace_bytes(q_heads, rows, first_width, last_width, bucket,
+            return detail::int8_kv_workspace_bytes(geometry, rows, first_width, last_width, bucket,
                                                    multiprocessor_count);
 
         if (cache_storage == KvCacheStorage::Nvfp4Group16)
-            return detail::nvfp4_kv_workspace_bytes(q_heads, rows, first_width, last_width, bucket,
+            return detail::nvfp4_kv_workspace_bytes(geometry, rows, first_width, last_width, bucket,
                                                     multiprocessor_count);
 
-        return detail::k8v4_kv_workspace_bytes(q_heads, rows, first_width, last_width, bucket,
+        return detail::k8v4_kv_workspace_bytes(geometry, rows, first_width, last_width, bucket,
                                                multiprocessor_count);
     };
     std::size_t maximum = 0;

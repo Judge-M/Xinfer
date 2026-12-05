@@ -182,6 +182,12 @@ void dispatch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateA
         case FoldGeometryId::Layers36Heads24:
             return launch_replay_fold_fixed<Launcher, FoldGeometry<36, 8, 24, 5120>, Rows, StateT>(
                 records, states, rows, active_rows, record_begin, stream);
+        case FoldGeometryId::Layers24Heads32:
+            return launch_replay_fold_fixed<Launcher, FoldGeometry<24, 16, 32, 8192>, Rows, StateT>(
+                records, states, rows, active_rows, record_begin, stream);
+        case FoldGeometryId::Layers18Heads16:
+            return launch_replay_fold_fixed<Launcher, FoldGeometry<18, 16, 16, 6144>, Rows, StateT>(
+                records, states, rows, active_rows, record_begin, stream);
         }
     };
     if (states.recurrent.field.tensor.dtype == DType::BF16)

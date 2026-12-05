@@ -13,8 +13,8 @@ Want to try local 27B–35B models on your Windows gaming PC without compiling C
 1. **Download & Install**: Grab **`Xinfer-win-x64-setup.exe`** (or `Xinfer-win-x64-portable.zip`) from [**GitHub Releases (Latest)**](https://github.com/Judge-M/Xinfer/releases/latest) and run the installer.
 2. **Open Xinfer Desktop**: Launch **Xinfer** from the Start Menu or Desktop shortcut (`xinfer-desktop.exe`). The top status strip automatically detects your GPU VRAM, 32 GiB RAM budget, DirectStorage 1.4.0, and `xinfer-swap`.
 3. **1-Click Model Install (`Models & Swap`)**:
-   - **Zero-Python option**: Click **1-Click Install** on any **`Ready .ninfer`** card (such as `Qwen3.6-35B-A3B` or `Inkling-2-Mini`)—Xinfer downloads directly via built-in `libcurl` and registers it automatically.
-   - **Safetensors & Uncensored option**: Click **Setup Converter Runtime** (or click **1-Click Install** on `Qwen3.8-27B`, `Qwen4-35B-A3B`, `Huihui-Qwen3.8-27B-abliterated`, etc.). Xinfer auto-installs Python 3.12 + PyTorch CUDA + `safetensors` into `%LOCALAPPDATA%\Xinfer\venv`, converts to `.ninfer`, and registers the model automatically.
+   - **Zero-Python option**: Click **1-Click Install** on any **`Ready .xinfer`** card (`Qwen3.8-27B`, `Qwen3.6-27B`, `Qwen3.6-35B-A3B`, `Qwen4-35B-A3B`, `Qwen3.5-9B`, `Qwen3.5-4B`, `Qwen3.5-2B`, and their uncensored variants)—Xinfer downloads `< 4 GB` `.xinfer` shards from [`huggingface.co/Xinfer`](https://huggingface.co/Xinfer) via built-in `libcurl` and registers them automatically.
+   - **Custom / Safetensors option**: Click **Setup Converter Runtime** (or click **1-Click Install** on source models) to auto-install Python 3.12 + PyTorch CUDA + `safetensors` into `%LOCALAPPDATA%\Xinfer\venv`, convert to `.xinfer` / `.ninfer`, and register automatically.
    - **Already have `.ninfer` files?** Enter your folder (default `C:\AI\models`) and click **Scan Folder** -> **Register**.
 4. **Start Chatting**: Switch to **Chat Playground** inside Xinfer, or copy the **`http://127.0.0.1:8080/v1`** endpoint from **API & Agents** into Open WebUI, Cursor, Continue, or Claude Code (`xinfer-swap` loads and swaps models on demand).
 
@@ -85,9 +85,27 @@ All model architectures below run in Xinfer with text generation (`xinfer`), Ope
 > Upstream `groupwise-int` and `nvfp4` higher-BPW presets (`qwen3_8_27b`, `qwen3_8_27b_nvfp4`, etc.) remain supported too for cards with extra VRAM; on 16 GiB cards, use `qwen3_8_27b_5080` and `qwen3_6_27b_5080`.
 
 <a id="get-weights"></a>
-### Pre-Converted v3 Artifacts (Upstream Hugging Face)
+### Ready `.xinfer` v1 Artifacts (Hugging Face [`Xinfer/*`](https://huggingface.co/Xinfer))
 
-Pass the main `.ninfer` entry file to Xinfer (keep any `.part-*` files in the same folder):
+Zero-Python 1-Click Install packages in `< 4 GB` DirectStorage-packed `.xinfer` v1 shards (keep all `.part-*` files alongside the entry `.xinfer` file):
+
+| Model | Tier | Recipe & Components | Size | Hugging Face Repo |
+|---|---|---|---|---|
+| **Qwen3.8-27B** | 16 GB | `qwen3_8_27b_5080` (`text,vision,mtp`) | `13.26 GiB` (4 shards) | [Xinfer/Qwen3.8-27B-5080-Xinfer](https://huggingface.co/Xinfer/Qwen3.8-27B-5080-Xinfer) |
+| **Huihui-Qwen3.8-27B-abliterated** | 16 GB | `qwen3_8_27b_5080` (`text,vision,mtp`) | `13.26 GiB` (4 shards) | [Xinfer/Huihui-Qwen3.8-27B-abliterated-5080-Xinfer](https://huggingface.co/Xinfer/Huihui-Qwen3.8-27B-abliterated-5080-Xinfer) |
+| **Qwen3.6-27B** | 16 GB | `qwen3_6_27b_5080` (`text,vision,mtp`) | `13.26 GiB` (4 shards) | [Xinfer/Qwen3.6-27B-5080-Xinfer](https://huggingface.co/Xinfer/Qwen3.6-27B-5080-Xinfer) |
+| **Qwen3.6-27B-uncensored-heretic-v2** | 16 GB | `qwen3_6_27b_5080` (`text,vision`) | `12.67 GiB` (4 shards) | [Xinfer/Qwen3.6-27B-uncensored-heretic-v2-5080-Xinfer](https://huggingface.co/Xinfer/Qwen3.6-27B-uncensored-heretic-v2-5080-Xinfer) |
+| **Qwen3.6-35B-A3B** | 12–16 GB + 32 GB RAM | `qwen3_6_35b_a3b` (`text,mtp`) | `20.46 GiB` (6 shards) | [Xinfer/Qwen3.6-35B-A3B-Xinfer](https://huggingface.co/Xinfer/Qwen3.6-35B-A3B-Xinfer) |
+| **Huihui-Qwen3.6-35B-A3B-abliterated** | 12–16 GB + 32 GB RAM | `qwen3_6_35b_a3b` (`text,mtp`) | `20.46 GiB` (6 shards) | [Xinfer/Huihui-Qwen3.6-35B-A3B-abliterated-Xinfer](https://huggingface.co/Xinfer/Huihui-Qwen3.6-35B-A3B-abliterated-Xinfer) |
+| **Qwen4-35B-A3B** | 12–16 GB + 32 GB RAM | `qwen4_35b_a3b` (`text,mtp`) | `32.28 GiB` (9 shards) | [Xinfer/Qwen4-35B-A3B-Xinfer](https://huggingface.co/Xinfer/Qwen4-35B-A3B-Xinfer) |
+| **Qwen4-35B-A3B-Uncensored** | 12–16 GB + 32 GB RAM | `qwen4_35b_a3b` (`text,mtp`) | `32.28 GiB` (9 shards) | [Xinfer/Qwen4-35B-A3B-Uncensored-Xinfer](https://huggingface.co/Xinfer/Qwen4-35B-A3B-Uncensored-Xinfer) |
+| **Qwen3.5-9B** | 12 GB | `qwen3_5_9b_12gb` (`text,vision,mtp`) | `6.27 GiB` (2 shards) | [Xinfer/Qwen3.5-9B-Xinfer](https://huggingface.co/Xinfer/Qwen3.5-9B-Xinfer) |
+| **Huihui-Qwen3.5-9B-abliterated** | 12 GB | `qwen3_5_9b_12gb` (`text,vision,mtp`) | `6.27 GiB` (2 shards) | [Xinfer/Huihui-Qwen3.5-9B-abliterated-Xinfer](https://huggingface.co/Xinfer/Huihui-Qwen3.5-9B-abliterated-Xinfer) |
+| **Qwen3.5-4B** | 8 GB | `qwen3_5_4b_8gb` (`text,vision,mtp`) | `3.53 GiB` (1 file) | [Xinfer/Qwen3.5-4B-Xinfer](https://huggingface.co/Xinfer/Qwen3.5-4B-Xinfer) |
+| **Huihui-Qwen3.5-4B-abliterated** | 8 GB | `qwen3_5_4b_8gb` (`text,vision`) | `3.30 GiB` (1 file) | [Xinfer/Huihui-Qwen3.5-4B-abliterated-Xinfer](https://huggingface.co/Xinfer/Huihui-Qwen3.5-4B-abliterated-Xinfer) |
+| **Qwen3.5-2B** | 8 GB | `qwen3_5_2b_8gb` (`text,vision,mtp`) | `2.30 GiB` (1 file) | [Xinfer/Qwen3.5-2B-Xinfer](https://huggingface.co/Xinfer/Qwen3.5-2B-Xinfer) |
+
+Additional upstream `neroued/*` `.ninfer` v3 artifacts (`Qwen3.8-Flash-Next-NInfer`, `GLM-5.3-Flash-NInfer`, `Inkling-2-Mini-NInfer`) remain supported directly too:
 
 | Model | Recipe / Precision | Entry File | Source Link |
 |---|---|---|---|
@@ -154,26 +172,26 @@ python -m tools.convert `
 
 ### Curated Selection for 8 GB & 12 GB Blackwell GPUs
 
-Consumer 8 GB (`RTX 5060`, `RTX 5060 Ti 8 GB`, `RTX 5060`/`5070` Laptop; ~6.8–7.2 GiB usable Windows WDDM VRAM) and 12 GB (`RTX 5070 12 GB`, `RTX 5070 Ti` Laptop; ~10.6–11.1 GiB usable VRAM) cards target the following lineup:
+Consumer 8 GB (`RTX 5060`, `RTX 5060 Ti 8 GB`, `RTX 5060`/`5070` Laptop; `7168 MiB` / `7.00 GiB` tested budget) and 12 GB (`RTX 5070 12 GB`, `RTX 5070 Ti` Laptop; `11264 MiB` / `11.00 GiB` tested budget) cards run pre-quantized `.xinfer` v1 packages directly out of the box:
 
 #### 8 GB Blackwell Tier
 
-| Pick | Hugging Face Repo | Role | Architecture / Params | Target `.xinfer` Footprint | Engine Readiness |
-|---|---|---|---|---|---|
-| **Best All-Around (Multimodal + Fast)** | [Qwen/Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) | Everyday chat, coding, vision | `Qwen3_5ForConditionalGeneration` (`h=2560`, 32 layers) | ~3.5–4.5 GiB (Q5/Q8 mixed + NVFP4 KV) | `qwen3_5` adapter supported; awaits `4b_8gb` recipe + `K=2560` `sm_120` shapes |
-| **8 GB Uncensored** | [huihui-ai/Huihui-Qwen3.5-4B-abliterated](https://huggingface.co/huihui-ai/Huihui-Qwen3.5-4B-abliterated) *(alt: [knoveleng/Qwen3.5-4B-Uncensored](https://huggingface.co/knoveleng/Qwen3.5-4B-Uncensored))* | Low-refusal chat / creative / security | `Qwen3.5-4B` abliterated | ~3.5–4.5 GiB (Q5/Q8 mixed + NVFP4 KV) | Same `4b_8gb` recipe + `K=2560` `sm_120` shapes |
-| **Ultra-Light / Max-Context** | [Qwen/Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) | Instant load, huge context, laptop efficiency | `Qwen3_5ForConditionalGeneration` | ~2.0–2.8 GiB (Q8 / BF16) | `qwen3_5` adapter supported; awaits `2b` recipe + small-K kernel shapes |
-| **8 GB Stretch (Text-Only Reasoning)** | [Qwen/Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) | Stronger reasoning with Vision disabled | `Qwen3_5ForCausalLM` (`h=4096`, 32 layers) | ~5.5–6.0 GiB (Q4 + `--embedding-host` + `--no-vision` + NVFP4 KV) | Tight fit (~0.8–1.2 GiB headroom); awaits `9b` recipe + `K=4096` `sm_120` shapes |
+| Pick | Hugging Face Repo (Ready `.xinfer`) | Role | Components / Size | Verified 8 GB (`7168 MiB`) Performance |
+|---|---|---|---|---|
+| **Best All-Around (Multimodal + Fast)** | [Xinfer/Qwen3.5-4B-Xinfer](https://huggingface.co/Xinfer/Qwen3.5-4B-Xinfer) *(from `Qwen/Qwen3.5-4B`)* | Everyday chat, coding, vision | `text,vision,mtp` · `3.53 GiB` (1 file) | `3.15–3.35 GiB` VRAM, `~182K–276K` NVFP4 KV, `409–455 tok/s` (`73.9%` MTP) |
+| **8 GB Uncensored** | [Xinfer/Huihui-Qwen3.5-4B-abliterated-Xinfer](https://huggingface.co/Xinfer/Huihui-Qwen3.5-4B-abliterated-Xinfer) *(from `huihui-ai/Huihui-Qwen3.5-4B-abliterated`)* | Low-refusal chat / creative / security | `text,vision` · `3.30 GiB` (1 file) | `3.08–3.28 GiB` VRAM, `~232K–348K` NVFP4 KV, `221–222 tok/s` |
+| **Ultra-Light / Max-Context** | [Xinfer/Qwen3.5-2B-Xinfer](https://huggingface.co/Xinfer/Qwen3.5-2B-Xinfer) *(from `Qwen/Qwen3.5-2B`)* | Instant load, huge context, laptop efficiency | `text,vision,mtp` · `2.30 GiB` (1 file) | `1.96–2.16 GiB` VRAM, `~737K–987K` NVFP4 KV, `623–652 tok/s` |
+| **8 GB Stretch (Text-Only Reasoning)** | [Xinfer/Qwen3.5-9B-Xinfer](https://huggingface.co/Xinfer/Qwen3.5-9B-Xinfer) *(w/ `--embedding-host` + no `--vision`)* | Stronger reasoning on 8 GB text-only | `text,vision,mtp` · `6.27 GiB` (2 shards) | Tight text-only fit w/ host embeddings (`12 GB` recommended for Vision) |
 
 #### 12 GB Blackwell Tier
 
-| Pick | Hugging Face Repo | Role | Architecture / Params | Target `.xinfer` Footprint | Engine Readiness |
-|---|---|---|---|---|---|
-| **Sweet-Spot Dense + Vision** | [Qwen/Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) | Best native GPU speed + Vision + CUDA Graph + 65K+ context | `Qwen3_5ForConditionalGeneration` (`h=4096`, 32 layers) | ~6.5–8.0 GiB (Q5/Q8 mixed + NVFP4 KV) | `qwen3_5` adapter supported; awaits `9b_12gb` recipe + `K=4096` `sm_120` shapes |
-| **12 GB Uncensored Dense** | [huihui-ai/Huihui-Qwen3.5-9B-abliterated](https://huggingface.co/huihui-ai/Huihui-Qwen3.5-9B-abliterated) *(alt: [lukey03/Qwen3.5-9B-abliterated](https://huggingface.co/lukey03/Qwen3.5-9B-abliterated))* | Low-refusal 9B multimodal/text | `Qwen3.5-9B` abliterated | ~6.5–8.0 GiB (Q5/Q8 mixed + NVFP4 KV) | Same `9b_12gb` recipe + `K=4096` `sm_120` shapes |
-| **High-IQ MoE Offload (+32 GB RAM)** | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | Frontier 35B-A3B capability on 12 GB VRAM + 32 GB RAM + NVMe | `Qwen4ExpForCausalLM` (256 experts, Disk PLE) | `3.92 GiB` dense GPU weights + `~0.5–0.9 GiB` FP8 KV + `~5–6 GiB` GPU expert cache | **Supported today** via `qwen4_35b_a3b` / `.xinfer` (smaller GPU expert cache than 16 GB RTX 5080) |
-| **Uncensored MoE Offload (+32 GB RAM)** | [OpenUncensored/Qwen4-35B-A3B-Uncensored](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored) | Uncensored 35B-A3B on 12 GB VRAM + 32 GB RAM + NVMe | `Qwen4ExpForCausalLM` (256 experts, Disk PLE) | ~9.5–10.5 GiB total VRAM | **Supported today** via `qwen4_35b_a3b` / `.xinfer` |
-| **Alternative 35B MoE (+32 GB RAM)** | [Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) & [huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated](https://huggingface.co/huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated) | Gated-DeltaNet MoE without Disk PLE | `Qwen3_5MoeForCausalLM` (`35B-A3B`) | ~8–10 GiB VRAM w/ trimmed expert cache + `HostExperts` | **Supported today** via `qwen3_6_35b_a3b` |
+| Pick | Hugging Face Repo (Ready `.xinfer`) | Role | Components / Size | Verified 12 GB (`11264 MiB`) / Offload Profile |
+|---|---|---|---|---|
+| **Sweet-Spot Dense + Vision** | [Xinfer/Qwen3.5-9B-Xinfer](https://huggingface.co/Xinfer/Qwen3.5-9B-Xinfer) *(from `Qwen/Qwen3.5-9B`)* | Best native GPU speed + Vision + CUDA Graph + 65K+ context | `text,vision,mtp` · `6.27 GiB` (2 shards) | `5.72–5.99 GiB` VRAM, `~325K–434K` NVFP4 KV, `274–280 tok/s` (`74.7%` MTP) |
+| **12 GB Uncensored Dense** | [Xinfer/Huihui-Qwen3.5-9B-abliterated-Xinfer](https://huggingface.co/Xinfer/Huihui-Qwen3.5-9B-abliterated-Xinfer) *(from `huihui-ai/Huihui-Qwen3.5-9B-abliterated`)* | Low-refusal 9B multimodal/text | `text,vision,mtp` · `6.27 GiB` (2 shards) | `5.72–5.99 GiB` VRAM, `~325K–434K` NVFP4 KV, `275–279 tok/s` (`74.7%` MTP) |
+| **High-IQ MoE Offload (+32 GB RAM)** | [Xinfer/Qwen4-35B-A3B-Xinfer](https://huggingface.co/Xinfer/Qwen4-35B-A3B-Xinfer) | Frontier 35B-A3B capability on 12–16 GB VRAM + 32 GB RAM + NVMe | `text,mtp` · `32.28 GiB` (9 shards) | `3.92 GiB` dense GPU weights + Disk PLE + GPU expert cache + L3 Disk KV |
+| **Uncensored MoE Offload (+32 GB RAM)** | [Xinfer/Qwen4-35B-A3B-Uncensored-Xinfer](https://huggingface.co/Xinfer/Qwen4-35B-A3B-Uncensored-Xinfer) | Uncensored 35B-A3B on 12–16 GB VRAM + 32 GB RAM + NVMe | `text,mtp` · `32.28 GiB` (9 shards) | `3.92 GiB` dense GPU weights + Disk PLE + GPU expert cache |
+| **Alternative 35B MoE (+32 GB RAM)** | [Xinfer/Qwen3.6-35B-A3B-Xinfer](https://huggingface.co/Xinfer/Qwen3.6-35B-A3B-Xinfer) & [Xinfer/Huihui-Qwen3.6-35B-A3B-abliterated-Xinfer](https://huggingface.co/Xinfer/Huihui-Qwen3.6-35B-A3B-abliterated-Xinfer) | Gated-DeltaNet MoE without Disk PLE | `text,mtp` · `20.46 GiB` (6 shards) | `3.15 GiB` dense GPU weights + `HostExperts` + GPU expert cache (~96–101 tok/s w/ MTP=3) |
 
 > **Notes on 8 GB / 12 GB exclusions:** `Qwen3.8` and `Qwen4` do not currently publish official `2B`/`4B`/`9B` dense checkpoints (`Qwen3.8` starts at 27B, `Qwen4` starts at `35B-A3B`). Dense 27B builds (`~11.9–12.6 GiB` weights), `Inkling-2-Mini` (`18.89 GiB`), `Qwen3.8-Flash-Next`, and `GLM-5.3-Flash` require 16 GB+ GPUs or multi-GPU/workstation setups.
 

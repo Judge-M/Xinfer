@@ -1,5 +1,7 @@
 #include "core/platform.h"
+#include "ops/linear/split/dispatch.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/q8/launch.h"
+#include <array>
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
@@ -25,6 +27,16 @@ void q8_gdn_input_dispatch(const Tensor& x, const Weight& weight, Tensor& qkv, T
         return q8_gdn_projection_n16384_k2560(x, weight, qkv, z, stream);
     if (weight.n == 12288 && weight.k == 2048)
         return select_n12288_k2048(x.ne[1])(x, weight, qkv, z, stream);
+    if ((weight.n == 8192 && weight.k == 2048) ||
+        (weight.n == 12288 && (weight.k == 2560 || weight.k == 4096))) {
+        const std::array outputs{qkv, z};
+        const auto& shape = linear_split::select_split_shape(
+            {LinearProfile{weight.qtype, weight.n, weight.k, LinearPolicy::A16Only, weight.layout},
+             {}},
+            outputs);
+        shape.launch(x, {weight, nullptr}, outputs, nullptr, stream);
+        return;
+    }
     throw std::invalid_argument("GDN Q8 projection: unsupported full geometry");
 }
 } // namespace ninfer::ops::detail

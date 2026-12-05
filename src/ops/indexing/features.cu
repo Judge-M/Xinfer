@@ -7,15 +7,12 @@
 #include <algorithm>
 #include <cstdint>
 #include <cuda_bf16.h>
+#include <limits>
 
 namespace ninfer::ops {
 using namespace common;
 
 namespace {
-
-inline constexpr int kSplitRows  = 14336;
-inline constexpr int kWideRows   = 6144;
-inline constexpr int kNarrowRows = 1024;
 
 __global__ void concat_bf16_features_kernel(const __nv_bfloat16* first, const __nv_bfloat16* second,
                                             __nv_bfloat16* out, std::int32_t rows) {
@@ -31,32 +28,34 @@ __global__ void concat_bf16_features_kernel(const __nv_bfloat16* first, const __
 
 __global__ void split_bf16_features_kernel(const __nv_bfloat16* source, __nv_bfloat16* first,
                                            __nv_bfloat16* second, __nv_bfloat16* third,
-                                           __nv_bfloat16* fourth, std::int32_t tokens) {
+                                           __nv_bfloat16* fourth, std::int32_t split_rows,
+                                           std::int32_t wide_rows, std::int32_t narrow_rows,
+                                           std::int32_t tokens) {
     const std::int64_t idx = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
-    const std::int64_t n   = static_cast<std::int64_t>(kSplitRows) * tokens;
+    const std::int64_t n   = static_cast<std::int64_t>(split_rows) * tokens;
     if (idx >= n) { return; }
 
-    const int row             = static_cast<int>(idx % kSplitRows);
-    const int token           = static_cast<int>(idx / kSplitRows);
+    const int row             = static_cast<int>(idx % split_rows);
+    const int token           = static_cast<int>(idx / split_rows);
     const __nv_bfloat16 value = source[idx];
 
-    if (row < kWideRows) {
-        first[static_cast<std::int64_t>(token) * kWideRows + row] = value;
+    if (row < wide_rows) {
+        first[static_cast<std::int64_t>(token) * wide_rows + row] = value;
         return;
     }
-    if (row < kWideRows + kNarrowRows) {
-        const int local                                                = row - kWideRows;
-        second[static_cast<std::int64_t>(token) * kNarrowRows + local] = value;
+    if (row < wide_rows + narrow_rows) {
+        const int local                                                 = row - wide_rows;
+        second[static_cast<std::int64_t>(token) * narrow_rows + local] = value;
         return;
     }
-    if (row < kWideRows + kNarrowRows + kWideRows) {
-        const int local                                             = row - kWideRows - kNarrowRows;
-        third[static_cast<std::int64_t>(token) * kWideRows + local] = value;
+    if (row < wide_rows + narrow_rows + wide_rows) {
+        const int local                                             = row - wide_rows - narrow_rows;
+        third[static_cast<std::int64_t>(token) * wide_rows + local] = value;
         return;
     }
 
-    const int local = row - kWideRows - kNarrowRows - kWideRows;
-    fourth[static_cast<std::int64_t>(token) * kNarrowRows + local] = value;
+    const int local = row - wide_rows - narrow_rows - wide_rows;
+    fourth[static_cast<std::int64_t>(token) * narrow_rows + local] = value;
 }
 
 void concat_bf16_features_launch(const Tensor& first, const Tensor& second, Tensor& out,
@@ -77,7 +76,8 @@ void concat_bf16_features_launch(const Tensor& first, const Tensor& second, Tens
 }
 
 void split_bf16_features_launch(const Tensor& source, Tensor& first, Tensor& second, Tensor& third,
-                                Tensor& fourth, cudaStream_t stream) {
+                                Tensor& fourth, std::int32_t wide_rows, std::int32_t narrow_rows,
+                                cudaStream_t stream) {
     constexpr int kBlock = 256;
     const std::int64_t n = static_cast<std::int64_t>(source.ne[0]) * source.ne[1];
     const int grid =
@@ -85,7 +85,8 @@ void split_bf16_features_launch(const Tensor& source, Tensor& first, Tensor& sec
     split_bf16_features_kernel<<<grid, kBlock, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(source.data), static_cast<__nv_bfloat16*>(first.data),
         static_cast<__nv_bfloat16*>(second.data), static_cast<__nv_bfloat16*>(third.data),
-        static_cast<__nv_bfloat16*>(fourth.data), source.ne[1]);
+        static_cast<__nv_bfloat16*>(fourth.data), source.ne[0], wide_rows, narrow_rows,
+        source.ne[1]);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -128,21 +129,32 @@ void split_bf16_features(const Tensor& source, Tensor& first, Tensor& second, Te
     common::operand::contiguous_nonnull(fourth, op, "fourth", execution.device());
     const std::int32_t tokens = source.ne[1];
     if (tokens <= 0) { throw std::invalid_argument("split_bf16_features: T must be positive"); }
-    common::operand::shape(source, {14336, tokens, 1, 1}, op, "source");
-    if (first.ne[0] != 256 || first.ne[1] != 24 || first.ne[2] != tokens || first.ne[3] != 1) {
+    if (first.ne[0] != 256 || first.ne[1] <= 0 || first.ne[2] != tokens || first.ne[3] != 1) {
         throw std::invalid_argument("split_bf16_features: invalid shape for first");
     }
-    if (second.ne[0] != 256 || second.ne[1] != 4 || second.ne[2] != tokens || second.ne[3] != 1) {
+    if (second.ne[0] != 256 || second.ne[1] <= 0 || second.ne[2] != tokens || second.ne[3] != 1) {
         throw std::invalid_argument("split_bf16_features: invalid shape for second");
     }
-    if (third.ne[0] != 256 || third.ne[1] != 24 || third.ne[2] != tokens || third.ne[3] != 1) {
+    if (third.ne[0] != 256 || third.ne[1] != first.ne[1] || third.ne[2] != tokens ||
+        third.ne[3] != 1) {
         throw std::invalid_argument("split_bf16_features: invalid shape for third");
     }
-    if (fourth.ne[0] != 256 || fourth.ne[1] != 4 || fourth.ne[2] != tokens || fourth.ne[3] != 1) {
+    if (fourth.ne[0] != 256 || fourth.ne[1] != second.ne[1] || fourth.ne[2] != tokens ||
+        fourth.ne[3] != 1) {
         throw std::invalid_argument("split_bf16_features: invalid shape for fourth");
     }
+    const std::int64_t wide_rows   = static_cast<std::int64_t>(first.ne[0]) * first.ne[1];
+    const std::int64_t narrow_rows = static_cast<std::int64_t>(second.ne[0]) * second.ne[1];
+    const std::int64_t split_rows  = 2 * (wide_rows + narrow_rows);
+    if (split_rows > std::numeric_limits<std::int32_t>::max()) {
+        throw std::invalid_argument("split_bf16_features: source row count overflows");
+    }
+    common::operand::shape(source, {static_cast<std::int32_t>(split_rows), tokens, 1, 1}, op,
+                           "source");
 
-    split_bf16_features_launch(source, first, second, third, fourth, stream);
+    split_bf16_features_launch(source, first, second, third, fourth,
+                               static_cast<std::int32_t>(wide_rows),
+                               static_cast<std::int32_t>(narrow_rows), stream);
 }
 
 } // namespace ninfer::ops

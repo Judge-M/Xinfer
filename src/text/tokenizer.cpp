@@ -29,6 +29,9 @@ constexpr std::int64_t kMaxTokenId = 1'000'000;
 constexpr std::string_view kQwenSplitPattern =
     R"qwen((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)qwen";
 
+constexpr std::string_view kLetterDigit1Pattern =
+    R"qwen2((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)qwen2";
+
 constexpr std::string_view kLetterDigit3Pattern =
     R"glm((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)glm";
 
@@ -63,11 +66,13 @@ BpePipeline parse_pipeline(const Json& root, const Json& model) {
                     split.value("invert", Json(false)) == false,
                 "pre_tokenizer.Split");
         const auto pattern = split["pattern"].value("Regex", std::string{});
-        require(pattern == kQwenSplitPattern || pattern == kLetterDigit3Pattern ||
-                    pattern == kO200kSplitPattern,
+        require(pattern == kQwenSplitPattern || pattern == kLetterDigit1Pattern ||
+                    pattern == kLetterDigit3Pattern || pattern == kO200kSplitPattern,
                 "pre_tokenizer.Split.pattern");
         if (pattern == kQwenSplitPattern) {
             pipeline.split = BpeSplit::LetterMarkDigit1;
+        } else if (pattern == kLetterDigit1Pattern) {
+            pipeline.split = BpeSplit::LetterDigit1;
         } else if (pattern == kLetterDigit3Pattern) {
             pipeline.split = BpeSplit::LetterDigit3;
         } else {
@@ -723,6 +728,8 @@ std::size_t next_word_end(BpeSplit split, std::string_view text, std::size_t beg
     switch (split) {
     case BpeSplit::LetterMarkDigit1:
         return word_end<BpeSplit::LetterMarkDigit1>(text, begin);
+    case BpeSplit::LetterDigit1:
+        return word_end<BpeSplit::LetterDigit1>(text, begin);
     case BpeSplit::LetterDigit3:
         return word_end<BpeSplit::LetterDigit3>(text, begin);
     case BpeSplit::O200k:

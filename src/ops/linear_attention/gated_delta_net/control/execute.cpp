@@ -26,9 +26,17 @@ void execute_projection(const Tensor& x, const Weights& weights, const Tensor& a
         launch_n96_k5120(in, out, plan, scratch, execution);
         return;
     case 2048:
-        launch_n64_k2048(in, out, plan, scratch, execution);
+        if (weights.geometry.heads == 16) {
+            launch_n32_k2048(in, out, plan, scratch, execution);
+        } else {
+            launch_n64_k2048(in, out, plan, scratch, execution);
+        }
         return;
     case 2560:
+        if (weights.geometry.heads == 32) {
+            launch_n64_k2560(in, out, plan, scratch, execution);
+            return;
+        }
 #if NINFER_TARGET_SPARK
         if (weights.geometry.heads == 24) {
             launch_n48_k2560(in, out, plan, scratch, execution);
@@ -36,6 +44,9 @@ void execute_projection(const Tensor& x, const Weights& weights, const Tensor& a
         }
 #endif
         launch_n96_k2560(in, out, plan, scratch, execution);
+        return;
+    case 4096:
+        launch_n64_k4096(in, out, plan, scratch, execution);
         return;
     }
     throw std::logic_error("gdn_control: missing geometry launcher");

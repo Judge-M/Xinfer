@@ -11,15 +11,15 @@ enum class Fp8KvFamily { Grouped, ParallelGrouped, Tiled };
 struct Fp8KvCausalPlan {
     static constexpr int kTokenTile = 8;
     Fp8KvFamily family;
-    int query_heads, width, batch, query_tile;
+    int query_heads, kv_heads, width, batch, query_tile;
     ContextBucket bucket;
     CausalKvPartition partition;
 };
 
-Fp8KvCausalPlan select_fp8_kv_causal_plan(int heads, int width, int batch, ContextBucket bucket,
-                                          int multiprocessor_count);
-std::size_t fp8_kv_workspace_bytes(int heads, int batch, int min_width, int max_width,
-                                   ContextBucket bucket, int multiprocessor_count);
+Fp8KvCausalPlan select_fp8_kv_causal_plan(AttentionHeadGeometry geometry, int width, int batch,
+                                          ContextBucket bucket, int multiprocessor_count);
+std::size_t fp8_kv_workspace_bytes(AttentionHeadGeometry geometry, int batch, int min_width,
+                                   int max_width, ContextBucket bucket, int multiprocessor_count);
 
 kv::PagedWriteInstance select_fp8_kv_write(int heads, int width, int batch);
 

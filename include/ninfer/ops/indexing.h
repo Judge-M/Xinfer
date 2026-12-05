@@ -142,10 +142,10 @@ void concat_bf16_features(const Tensor& first, const Tensor& second, Tensor& out
                           CudaExecutionView execution);
 
 /**
- * Split contiguous BF16 source [14336,T] into successive feature intervals of widths
- * 6144,1024,6144,1024. First/third outputs are [256,24,T]; second/fourth are [256,4,T].
- * All tensors are contiguous, pairwise non-overlapping. Writes each BF16 bit exactly;
- * T is positive and every output is overwritten. No workspace or state.
+ * Split contiguous BF16 source [2*(W+N),T] into successive feature intervals of widths
+ * W,N,W,N. First/third outputs are [256,Hq,T] (W=256*Hq); second/fourth are [256,Hkv,T]
+ * (N=256*Hkv). All tensors are contiguous, pairwise non-overlapping. Writes each BF16 bit
+ * exactly; T is positive and every output is overwritten. No workspace or state.
  */
 void split_bf16_features(const Tensor& source, Tensor& first, Tensor& second, Tensor& third,
                          Tensor& fourth, CudaExecutionView execution);

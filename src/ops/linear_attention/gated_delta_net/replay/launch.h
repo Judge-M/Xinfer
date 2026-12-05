@@ -10,19 +10,30 @@
 namespace ninfer::ops::detail::gated_delta_net {
 inline constexpr std::int32_t kHostFoldRows = 8;
 
-enum class FoldGeometryId { Layers48Heads48, Layers30Heads32, Layers36Heads48, Layers36Heads24 };
+enum class FoldGeometryId {
+    Layers48Heads48,
+    Layers30Heads32,
+    Layers36Heads48,
+    Layers36Heads24,
+    Layers24Heads32,
+    Layers18Heads16,
+};
 
 inline FoldGeometryId select_fold_geometry(const GdnReplayRecordSpec& spec) {
     if (spec.qk_heads == 16 && spec.value_heads == 48 && spec.conv_channels == 10240) {
         if (spec.layers == 48) return FoldGeometryId::Layers48Heads48;
         if (spec.layers == 36) return FoldGeometryId::Layers36Heads48;
     }
-    if (spec.layers == 30 && spec.qk_heads == 16 && spec.value_heads == 32 &&
-        spec.conv_channels == 8192)
-        return FoldGeometryId::Layers30Heads32;
+    if (spec.qk_heads == 16 && spec.value_heads == 32 && spec.conv_channels == 8192) {
+        if (spec.layers == 30) return FoldGeometryId::Layers30Heads32;
+        if (spec.layers == 24) return FoldGeometryId::Layers24Heads32;
+    }
     if (spec.layers == 36 && spec.qk_heads == 8 && spec.value_heads == 24 &&
         spec.conv_channels == 5120)
         return FoldGeometryId::Layers36Heads24;
+    if (spec.layers == 18 && spec.qk_heads == 16 && spec.value_heads == 16 &&
+        spec.conv_channels == 6144)
+        return FoldGeometryId::Layers18Heads16;
     throw std::invalid_argument("gdn_replay_fold: unsupported record geometry");
 }
 

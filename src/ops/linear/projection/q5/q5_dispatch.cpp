@@ -33,6 +33,7 @@ Q5Launch select_q5_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
     for (const auto& entry : kShapes) {
         if (entry.n == n && entry.k == k) return entry.select(t);
     }
+    if (n > 0 && k > 0 && n % 16 == 0 && k % 128 == 0) return select_q5_generic(t);
     throw std::invalid_argument("q5 linear: unsupported shape");
 }
 

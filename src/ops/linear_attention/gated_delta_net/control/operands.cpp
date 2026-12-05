@@ -56,7 +56,9 @@ Geometry describe_profile(const ProjectionProfile& weights) {
     const auto& a = weights.first;
     require(valid_linear_policy(a.policy), "invalid activation permission");
     if (!weights.second) {
-        bool supported = (a.n == 96 && (a.k == 5120 || a.k == 2560)) || (a.n == 64 && a.k == 2048);
+        bool supported = (a.n == 96 && (a.k == 5120 || a.k == 2560)) ||
+                         (a.n == 64 && (a.k == 2048 || a.k == 2560 || a.k == 4096)) ||
+                         (a.n == 32 && a.k == 2048);
 #if NINFER_TARGET_SPARK
         supported = supported || (a.n == 48 && a.k == 2560);
 #endif
@@ -107,7 +109,8 @@ void validate_projection(const Tensor& x, const Weights& weights, const Tensor& 
 
 void validate_norm(const Tensor& x, const Tensor& weight, float eps, Geometry geometry,
                    const Tensor& normalized) {
-    require(geometry.input_rows != 2560, "norm projection does not admit this geometry");
+    require(!(geometry.heads == 48 && geometry.input_rows == 2560),
+            "norm projection does not admit this geometry");
     require(eps > 0 && std::isfinite(eps), "epsilon must be positive and finite");
     vector(weight, DType::BF16, geometry.input_rows);
     matrix(normalized, DType::BF16, geometry.input_rows, x.ne[1]);
@@ -115,12 +118,14 @@ void validate_norm(const Tensor& x, const Tensor& weight, float eps, Geometry ge
 
 void validate_control(const Tensor& a, const Tensor& b, const Tensor& a_log, const Tensor& dt_bias,
                       GdnControlOutputs out) {
-    matrix(a, DType::BF16, 48, a.ne[1], true, 2);
-    matrix(b, DType::BF16, 48, a.ne[1], true, 2);
-    matrix(out.g, DType::FP32, 48, a.ne[1], true, 2);
-    matrix(out.beta, DType::FP32, 48, a.ne[1], true, 2);
-    vector(a_log, DType::FP32, 48, a.ne[1] != 0);
-    vector(dt_bias, DType::FP32, 48, a.ne[1] != 0);
+    const auto heads = static_cast<int>(a.ne[0]);
+    require(heads > 0, "control head count must be positive");
+    matrix(a, DType::BF16, heads, a.ne[1], true, 2);
+    matrix(b, DType::BF16, heads, a.ne[1], true, 2);
+    matrix(out.g, DType::FP32, heads, a.ne[1], true, 2);
+    matrix(out.beta, DType::FP32, heads, a.ne[1], true, 2);
+    vector(a_log, DType::FP32, heads, a.ne[1] != 0);
+    vector(dt_bias, DType::FP32, heads, a.ne[1] != 0);
 }
 
 void validate_storage(const Weights* weights, std::span<const Tensor* const> tensors,
