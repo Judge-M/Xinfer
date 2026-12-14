@@ -17,10 +17,12 @@
 #    include <wrl/client.h>
 
 #    include <algorithm>
+#    include <array>
 #    include <atomic>
 #    include <cstring>
 #    include <iostream>
 #    include <mutex>
+#    include <optional>
 #    include <unordered_map>
 #    include <vector>
 
@@ -67,11 +69,19 @@ struct DirectStorage14Engine::Impl {
 
     std::unordered_map<std::wstring, ComPtr<IDStorageFile>> open_files;
 
+    static constexpr std::size_t kWindowCount = 2;
+    struct StagingWindow {
+        std::uint64_t fence_value = 0;
+        cudaEvent_t consumer_event = nullptr;
+        bool consumer_pending = false;
+        bool in_use = false;
+    };
+
     cudaExternalMemory_t cuda_ext_mem = nullptr;
     cudaExternalSemaphore_t cuda_fence_sem = nullptr;
     void* d_staging_ptr = nullptr;
-    cudaEvent_t consumer_event = nullptr;
-    bool consumer_pending = false;
+    std::array<StagingWindow, kWindowCount> windows{};
+    std::size_t next_window = 0;
 
     DSTORAGE_COMPRESSION_SUPPORT zstd_support = DSTORAGE_COMPRESSION_SUPPORT_NONE;
 
@@ -293,34 +303,34 @@ struct DirectStorage14Engine::Impl {
         return true;
     }
 
-    void record_consumer(cudaStream_t stream) noexcept {
-        if (!consumer_event &&
-            cudaEventCreateWithFlags(&consumer_event, cudaEventDisableTiming) != cudaSuccess) {
-            consumer_event = nullptr;
+    [[nodiscard]] std::size_t window_capacity() const noexcept {
+        return current_capacity / kWindowCount;
+    }
+
+    void record_window_consumer(std::size_t w, cudaStream_t stream) noexcept {
+        auto& win = windows[w];
+        if (!win.consumer_event &&
+            cudaEventCreateWithFlags(&win.consumer_event, cudaEventDisableTiming) != cudaSuccess) {
+            win.consumer_event = nullptr;
             (void)cudaStreamSynchronize(stream);
-            consumer_pending = false;
+            win.consumer_pending = false;
             return;
         }
-        (void)cudaEventRecord(consumer_event, stream);
-        consumer_pending = true;
+        (void)cudaEventRecord(win.consumer_event, stream);
+        win.consumer_pending = true;
     }
 
-    void sync_last_consumer() noexcept {
-        if (!consumer_pending) return;
-        (void)cudaEventSynchronize(consumer_event);
-        consumer_pending = false;
-    }
-
-    bool wait_fence_on_cpu() noexcept {
-        if (!d3d12_fence || fence_value == 0) return true;
+    bool wait_fence_value(std::uint64_t target) noexcept {
+        if (!d3d12_fence || target == 0) return true;
+        if (d3d12_fence->GetCompletedValue() >= target) return true;
         HANDLE event = ::CreateEventExW(nullptr, nullptr, 0, EVENT_ALL_ACCESS);
-        if (event && FAILED(d3d12_fence->SetEventOnCompletion(fence_value, event))) {
+        if (event && FAILED(d3d12_fence->SetEventOnCompletion(target, event))) {
             ::CloseHandle(event);
             event = nullptr;
         }
         bool completed = false;
         for (;;) {
-            if (d3d12_fence->GetCompletedValue() >= fence_value) {
+            if (d3d12_fence->GetCompletedValue() >= target) {
                 completed = true;
                 break;
             }
@@ -334,9 +344,28 @@ struct DirectStorage14Engine::Impl {
         return completed;
     }
 
+    bool sync_window(std::size_t w) noexcept {
+        auto& win = windows[w];
+        if (win.consumer_pending) {
+            (void)cudaEventSynchronize(win.consumer_event);
+            win.consumer_pending = false;
+        }
+        const bool ok = wait_fence_value(win.fence_value);
+        win.fence_value = 0;
+        return ok;
+    }
+
+    bool sync_all_windows() noexcept {
+        bool ok = true;
+        for (std::size_t w = 0; w < kWindowCount; ++w) {
+            ok = sync_window(w) && ok;
+        }
+        return ok;
+    }
+
     void release_staging() noexcept {
-        sync_last_consumer();
-        (void)wait_fence_on_cpu();
+        (void)sync_all_windows();
+        for (auto& win : windows) win.in_use = false;
         if (cuda_ext_mem) {
             (void)cudaDestroyExternalMemory(cuda_ext_mem);
             cuda_ext_mem = nullptr;
@@ -356,9 +385,14 @@ struct DirectStorage14Engine::Impl {
         }
         open_files.clear();
         release_staging();
-        if (consumer_event) {
-            (void)cudaEventDestroy(consumer_event);
-            consumer_event = nullptr;
+        for (auto& win : windows) {
+            if (win.consumer_event) {
+                (void)cudaEventDestroy(win.consumer_event);
+                win.consumer_event = nullptr;
+            }
+            win.consumer_pending = false;
+            win.fence_value      = 0;
+            win.in_use           = false;
         }
         if (cuda_fence_sem) {
             (void)cudaDestroyExternalSemaphore(cuda_fence_sem);
@@ -499,6 +533,155 @@ bool DirectStorage14Engine::decompress_zstd_cpu(std::span<const std::byte> src,
     return true;
 }
 
+DirectStorageStatus DirectStorage14Engine::submit_device_batch(
+    std::span<const std::filesystem::path> files, std::span<const DirectStorageSegment> segments,
+    std::size_t first_segment, DirectStorageDeviceWave& out_wave, std::size_t& out_next_segment) {
+    out_wave         = {};
+    out_next_segment = first_segment;
+
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    if (!impl_->initialized.load(std::memory_order_acquire) || segments.empty() || files.empty() ||
+        first_segment >= segments.size()) {
+        return DirectStorageStatus::Unavailable;
+    }
+    if (!impl_->ensure_device_alive() || !impl_->ensure_staging_vram()) {
+        return DirectStorageStatus::Unavailable;
+    }
+
+    const std::size_t win_cap = impl_->window_capacity();
+    if (win_cap == 0) return DirectStorageStatus::Unavailable;
+
+    std::optional<std::size_t> chosen;
+    for (std::size_t k = 0; k < Impl::kWindowCount; ++k) {
+        const std::size_t candidate = (impl_->next_window + k) % Impl::kWindowCount;
+        if (!impl_->windows[candidate].in_use) {
+            chosen = candidate;
+            break;
+        }
+    }
+    if (!chosen) return DirectStorageStatus::Unavailable;
+
+    const std::size_t w          = *chosen;
+    const std::size_t win_offset = w * win_cap;
+
+    // Validate segments for this wave first so open handles and window state stay clean on error.
+    std::vector<IDStorageFile*> ds_files(files.size(), nullptr);
+    std::vector<std::size_t> offsets;
+    offsets.reserve(std::min<std::size_t>(segments.size() - first_segment, 4096));
+
+    std::size_t batch_bytes = 0;
+    std::size_t end         = first_segment;
+    while (end < segments.size()) {
+        const auto& seg               = segments[end];
+        const std::uint32_t dst_bytes = seg.uncompressed_bytes ? seg.uncompressed_bytes : seg.source_bytes;
+        if (seg.file_index >= files.size() || seg.source_bytes == 0 ||
+            seg.source_bytes > kMaxRequestBytes || dst_bytes == 0 || dst_bytes > win_cap) {
+            return DirectStorageStatus::Unavailable;
+        }
+        if (batch_bytes + dst_bytes > win_cap) break;
+        if ((end - first_segment) >= (DSTORAGE_MAX_QUEUE_CAPACITY - 2U)) break;
+        if (!ds_files[seg.file_index]) {
+            ds_files[seg.file_index] = impl_->get_or_open_file(files[seg.file_index]);
+            if (!ds_files[seg.file_index]) return DirectStorageStatus::OpenFailed;
+        }
+        offsets.push_back(batch_bytes);
+        batch_bytes += dst_bytes;
+        ++end;
+    }
+    if (end == first_segment) return DirectStorageStatus::Unavailable;
+
+    // Wait ONLY for any prior consumer/DMA on this selected half-buffer before reusing it.
+    if (!impl_->sync_window(w)) return DirectStorageStatus::ReadFailed;
+
+    for (std::size_t i = first_segment; i < end; ++i) {
+        const auto& seg               = segments[i];
+        const std::uint32_t dst_bytes = seg.uncompressed_bytes ? seg.uncompressed_bytes : seg.source_bytes;
+        DSTORAGE_REQUEST req{};
+        req.Options.CompressionFormat   = to_ds_format(seg.compression);
+        req.Options.GaclTransformType   = DSTORAGE_GACL_SHUFFLE_TRANSFORM_NONE;
+        req.Options.SourceType          = DSTORAGE_REQUEST_SOURCE_FILE;
+        req.Options.DestinationType     = DSTORAGE_REQUEST_DESTINATION_BUFFER;
+        req.Source.File.Source          = ds_files[seg.file_index];
+        req.Source.File.Offset          = seg.file_offset;
+        req.Source.File.Size            = seg.source_bytes;
+        req.Destination.Buffer.Resource = impl_->staging_resource.Get();
+        req.Destination.Buffer.Offset   = win_offset + offsets[i - first_segment];
+        req.Destination.Buffer.Size     = dst_bytes;
+        req.UncompressedSize            = dst_bytes;
+        impl_->ds_device_queue->EnqueueRequest(&req);
+    }
+
+    const std::uint64_t signal_val = ++impl_->fence_value;
+    impl_->ds_device_queue->EnqueueSignal(impl_->d3d12_fence.Get(), signal_val);
+    impl_->ds_device_queue->Submit();
+
+    impl_->windows[w].in_use      = true;
+    impl_->windows[w].fence_value = signal_val;
+    impl_->next_window            = (w + 1) % Impl::kWindowCount;
+
+    out_wave.window_index    = w;
+    out_wave.window_offset   = win_offset;
+    out_wave.first_segment   = first_segment;
+    out_wave.fence_value     = signal_val;
+    out_wave.segment_offsets = std::move(offsets);
+    out_wave.active          = true;
+    out_next_segment         = end;
+    return DirectStorageStatus::Ok;
+}
+
+DirectStorageStatus DirectStorage14Engine::finish_device_batch(
+    DirectStorageDeviceWave& wave, cudaStream_t stream,
+    const DirectStorageDeviceBatchConsumer& consumer) {
+    if (!wave.active) return DirectStorageStatus::Unavailable;
+
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    if (!impl_->initialized.load(std::memory_order_acquire) ||
+        wave.window_index >= Impl::kWindowCount || !impl_->d_staging_ptr) {
+        abort_device_batch(wave);
+        return DirectStorageStatus::Unavailable;
+    }
+
+    const std::size_t w      = wave.window_index;
+    const std::byte* base    = static_cast<const std::byte*>(impl_->d_staging_ptr) + wave.window_offset;
+
+    cudaExternalSemaphoreWaitParams wait_params{};
+    wait_params.params.fence.value = wave.fence_value;
+    if (cudaWaitExternalSemaphoresAsync(&impl_->cuda_fence_sem, &wait_params, 1, stream) !=
+        cudaSuccess) {
+        (void)impl_->wait_fence_value(wave.fence_value);
+        impl_->windows[w].in_use      = false;
+        impl_->windows[w].fence_value = 0;
+        wave.active                   = false;
+        return DirectStorageStatus::ReadFailed;
+    }
+
+    const bool ok = consumer(base, wave.first_segment, wave.segment_offsets);
+    impl_->record_window_consumer(w, stream);
+    impl_->windows[w].in_use = false;
+    wave.active              = false;
+
+    DSTORAGE_ERROR_RECORD err{};
+    impl_->ds_device_queue->RetrieveErrorRecord(&err);
+    if (err.FailureCount > 0) {
+        std::cerr << "[warn] ninfer: [directstorage] device queue error count="
+                  << err.FailureCount << " hr=0x" << std::hex << err.FirstFailure.HResult
+                  << std::dec << "\n";
+        return DirectStorageStatus::ReadFailed;
+    }
+
+    return ok ? DirectStorageStatus::Ok : DirectStorageStatus::ConsumerRejected;
+}
+
+void DirectStorage14Engine::abort_device_batch(DirectStorageDeviceWave& wave) noexcept {
+    if (!wave.active) return;
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    if (wave.window_index < Impl::kWindowCount) {
+        (void)impl_->sync_window(wave.window_index);
+        impl_->windows[wave.window_index].in_use = false;
+    }
+    wave.active = false;
+}
+
 DirectStorageStatus DirectStorage14Engine::stream_to_device(
     std::span<const std::filesystem::path> files, std::span<const DirectStorageSegment> segments,
     cudaStream_t stream, const DirectStorageDeviceBatchConsumer& consumer) {
@@ -507,112 +690,43 @@ DirectStorageStatus DirectStorage14Engine::stream_to_device(
         return DirectStorageStatus::Unavailable;
     }
 
-    impl_->sync_last_consumer();
     if (!impl_->ensure_device_alive() || !impl_->ensure_staging_vram()) {
         return DirectStorageStatus::Unavailable;
-    }
-
-    std::vector<IDStorageFile*> ds_files(files.size(), nullptr);
-    for (const auto& seg : segments) {
-        const std::uint32_t dst_bytes = seg.uncompressed_bytes ? seg.uncompressed_bytes : seg.source_bytes;
-        if (seg.file_index >= files.size() || seg.source_bytes == 0 ||
-            seg.source_bytes > kMaxRequestBytes || dst_bytes == 0 ||
-            dst_bytes > impl_->current_capacity) {
-            return DirectStorageStatus::Unavailable;
-        }
-        if (!ds_files[seg.file_index]) {
-            ds_files[seg.file_index] = impl_->get_or_open_file(files[seg.file_index]);
-            if (!ds_files[seg.file_index]) return DirectStorageStatus::OpenFailed;
-        }
     }
 
     DSTORAGE_ERROR_RECORD stale{};
     impl_->ds_device_queue->RetrieveErrorRecord(&stale);
 
-    const std::byte* d_staging = static_cast<const std::byte*>(impl_->d_staging_ptr);
-    std::vector<std::size_t> offsets;
-    offsets.reserve(std::min<std::size_t>(segments.size(), 4096));
+    DirectStorageDeviceWave current{};
+    std::size_t next_segment = 0;
+    DirectStorageStatus st   = submit_device_batch(files, segments, 0, current, next_segment);
+    if (st != DirectStorageStatus::Ok) return st;
 
-    DirectStorageStatus result = DirectStorageStatus::Ok;
-    std::size_t first          = 0;
-    while (first < segments.size()) {
-        offsets.clear();
-        std::size_t batch_bytes = 0;
-        std::size_t end         = first;
-        while (end < segments.size()) {
-            const std::uint32_t dst_bytes =
-                segments[end].uncompressed_bytes ? segments[end].uncompressed_bytes
-                                                 : segments[end].source_bytes;
-            if (batch_bytes + dst_bytes > impl_->current_capacity) break;
-            if ((end - first) >= (DSTORAGE_MAX_QUEUE_CAPACITY - 2U)) break;
-            offsets.push_back(batch_bytes);
-            batch_bytes += dst_bytes;
-            ++end;
-        }
-        if (end == first) {
-            result = DirectStorageStatus::Unavailable;
-            break;
+    while (current.active) {
+        DirectStorageDeviceWave next{};
+        std::size_t after_next = next_segment;
+        if (next_segment < segments.size()) {
+            st = submit_device_batch(files, segments, next_segment, next, after_next);
+            if (st != DirectStorageStatus::Ok) {
+                abort_device_batch(current);
+                (void)impl_->sync_all_windows();
+                return st;
+            }
         }
 
-        for (std::size_t i = first; i < end; ++i) {
-            const auto& seg               = segments[i];
-            const std::uint32_t dst_bytes = seg.uncompressed_bytes ? seg.uncompressed_bytes
-                                                                   : seg.source_bytes;
-            DSTORAGE_REQUEST req{};
-            req.Options.CompressionFormat = to_ds_format(seg.compression);
-            req.Options.GaclTransformType = DSTORAGE_GACL_SHUFFLE_TRANSFORM_NONE;
-            req.Options.SourceType        = DSTORAGE_REQUEST_SOURCE_FILE;
-            req.Options.DestinationType   = DSTORAGE_REQUEST_DESTINATION_BUFFER;
-            req.Source.File.Source        = ds_files[seg.file_index];
-            req.Source.File.Offset        = seg.file_offset;
-            req.Source.File.Size          = seg.source_bytes;
-            req.Destination.Buffer.Resource = impl_->staging_resource.Get();
-            req.Destination.Buffer.Offset   = offsets[i - first];
-            req.Destination.Buffer.Size     = dst_bytes;
-            req.UncompressedSize            = dst_bytes;
-            impl_->ds_device_queue->EnqueueRequest(&req);
+        st = finish_device_batch(current, stream, consumer);
+        if (st != DirectStorageStatus::Ok) {
+            abort_device_batch(next);
+            (void)impl_->sync_all_windows();
+            return st;
         }
 
-        const std::uint64_t signal_val = ++impl_->fence_value;
-        impl_->ds_device_queue->EnqueueSignal(impl_->d3d12_fence.Get(), signal_val);
-        impl_->ds_device_queue->Submit();
-
-        cudaExternalSemaphoreWaitParams wait_params{};
-        wait_params.params.fence.value = signal_val;
-        if (cudaWaitExternalSemaphoresAsync(&impl_->cuda_fence_sem, &wait_params, 1, stream) !=
-            cudaSuccess) {
-            (void)impl_->wait_fence_on_cpu();
-            result = DirectStorageStatus::ReadFailed;
-            break;
-        }
-
-        if (!consumer(d_staging, first, offsets)) {
-            impl_->record_consumer(stream);
-            result = DirectStorageStatus::ConsumerRejected;
-            break;
-        }
-
-        impl_->record_consumer(stream);
-        impl_->sync_last_consumer();
-        if (!impl_->wait_fence_on_cpu()) {
-            result = DirectStorageStatus::ReadFailed;
-            break;
-        }
-
-        DSTORAGE_ERROR_RECORD err{};
-        impl_->ds_device_queue->RetrieveErrorRecord(&err);
-        if (err.FailureCount > 0) {
-            std::cerr << "[warn] ninfer: [directstorage] device queue error count="
-                      << err.FailureCount << " hr=0x" << std::hex << err.FirstFailure.HResult
-                      << std::dec << "\n";
-            result = DirectStorageStatus::ReadFailed;
-            break;
-        }
-
-        first = end;
+        current      = std::move(next);
+        next_segment = after_next;
     }
 
-    return result;
+    if (!impl_->sync_all_windows()) return DirectStorageStatus::ReadFailed;
+    return DirectStorageStatus::Ok;
 }
 
 DirectStorageStatus DirectStorage14Engine::read_to_host(std::span<const std::filesystem::path> files,
@@ -682,7 +796,7 @@ DirectStorageStatus DirectStorage14Engine::decompress_memory_to_device(
         return DirectStorageStatus::Unavailable;
     }
 
-    impl_->sync_last_consumer();
+    (void)impl_->sync_all_windows();
     if (!impl_->ensure_device_alive() || !impl_->ensure_staging_vram() ||
         uncompressed_bytes > impl_->current_capacity) {
         return DirectStorageStatus::Unavailable;
@@ -705,18 +819,19 @@ DirectStorageStatus DirectStorage14Engine::decompress_memory_to_device(
     impl_->ds_memory_to_device_queue->EnqueueSignal(impl_->d3d12_fence.Get(), signal_val);
     impl_->ds_memory_to_device_queue->Submit();
 
+    impl_->windows[0].fence_value = signal_val;
     cudaExternalSemaphoreWaitParams wait_params{};
     wait_params.params.fence.value = signal_val;
     if (cudaWaitExternalSemaphoresAsync(&impl_->cuda_fence_sem, &wait_params, 1, stream) !=
         cudaSuccess) {
-        (void)impl_->wait_fence_on_cpu();
+        (void)impl_->wait_fence_value(signal_val);
+        impl_->windows[0].fence_value = 0;
         return DirectStorageStatus::ReadFailed;
     }
 
     const bool ok = consumer(static_cast<const std::byte*>(impl_->d_staging_ptr));
-    impl_->record_consumer(stream);
-    impl_->sync_last_consumer();
-    if (!impl_->wait_fence_on_cpu()) return DirectStorageStatus::ReadFailed;
+    impl_->record_window_consumer(0, stream);
+    if (!impl_->sync_window(0)) return DirectStorageStatus::ReadFailed;
 
     DSTORAGE_ERROR_RECORD err{};
     impl_->ds_memory_to_device_queue->RetrieveErrorRecord(&err);

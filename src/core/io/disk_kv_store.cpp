@@ -607,35 +607,69 @@ bool DiskKVStore::read_page(const DiskKVIdentity& id, std::span<std::byte> desti
     return ok;
 }
 
-bool DiskKVStore::restore_batch_to_device(std::span<const DiskKVRestoreTarget> targets,
-                                          cudaStream_t stream) {
-    if (targets.empty()) return true;
+struct DiskKVStore::PendingDeviceRestoreState {
+    DiskKVStore* owner = nullptr;
+    std::vector<DiskKVRestoreTarget> targets;
+    std::vector<SlotInfo> claims;
+#if defined(_WIN32) && defined(NINFER_DIRECTSTORAGE)
+    std::filesystem::path file_path;
+    std::vector<DirectStorageSegment> segments;
+    std::uint64_t zstd_count = 0;
+    DirectStorageDeviceWave wave{};
+    std::size_t next_segment = 0;
+#endif
+    bool empty     = false;
+    bool finalized = false;
+
+    ~PendingDeviceRestoreState() {
+        if (finalized || !owner) return;
+#if defined(_WIN32) && defined(NINFER_DIRECTSTORAGE)
+        if (wave.active) {
+            DirectStorage14Engine::instance().abort_device_batch(wave);
+        }
+#endif
+        for (const auto& c : claims) {
+            owner->release_read(c.slot, false);
+        }
+        finalized = true;
+    }
+};
+
+std::optional<DiskKVStore::PendingDeviceRestore>
+DiskKVStore::submit_restore_batch_to_device(std::span<const DiskKVRestoreTarget> targets) {
+    if (targets.empty()) {
+        auto state   = std::make_shared<PendingDeviceRestoreState>();
+        state->empty = true;
+        state->finalized = true;
+        return PendingDeviceRestore{std::move(state)};
+    }
     for (const auto& t : targets) {
-        if (!t.destination || t.bytes != options_.slot_size) return false;
+        if (!t.destination || t.bytes != options_.slot_size) return std::nullopt;
     }
 
-    std::vector<SlotInfo> claims;
-    claims.reserve(targets.size());
+    auto state     = std::make_shared<PendingDeviceRestoreState>();
+    state->owner   = this;
+    state->targets.assign(targets.begin(), targets.end());
+    state->claims.reserve(targets.size());
     for (const auto& t : targets) {
         const auto claim = claim_read(t.id);
         if (!claim) {
-            for (const auto& prev : claims) release_read(prev.slot, false);
-            return false;
+            for (const auto& prev : state->claims) release_read(prev.slot, false);
+            state->claims.clear();
+            state->finalized = true;
+            return std::nullopt;
         }
-        claims.push_back(*claim);
+        state->claims.push_back(*claim);
     }
 
-    bool all_ok = false;
 #if defined(_WIN32) && defined(NINFER_DIRECTSTORAGE)
     if (options_.enable_direct_storage) {
         auto& ds = DirectStorage14Engine::instance();
         if (ds.available() && ds.prepare_device_staging()) {
-            std::vector<DirectStorageSegment> segments;
-            segments.reserve(claims.size());
-            std::uint64_t zstd_count = 0;
-            for (const auto& c : claims) {
-                if (c.zstd) ++zstd_count;
-                segments.push_back(DirectStorageSegment{
+            state->segments.reserve(state->claims.size());
+            for (const auto& c : state->claims) {
+                if (c.zstd) ++state->zstd_count;
+                state->segments.push_back(DirectStorageSegment{
                     .file_index         = 0,
                     .file_offset        = c.offset,
                     .source_bytes       = c.stored_bytes,
@@ -644,68 +678,138 @@ bool DiskKVStore::restore_batch_to_device(std::span<const DiskKVRestoreTarget> t
                         c.zstd ? DirectStorageCompression::Zstd : DirectStorageCompression::None,
                 });
             }
-            const std::filesystem::path file_path(options_.path);
-            DirectStorageStatus status = DirectStorageStatus::Unavailable;
-            {
-                std::lock_guard io_lock(io_mutex_);
-                status = ds.stream_to_device(
-                    std::span(&file_path, 1), segments, stream,
-                    [&](const std::byte* d_staging, std::size_t first_segment,
-                        std::span<const std::size_t> segment_offsets) {
-                        for (std::size_t i = 0; i < segment_offsets.size(); ++i) {
-                            const auto& target = targets[first_segment + i];
-                            if (cudaMemcpyAsync(target.destination, d_staging + segment_offsets[i],
-                                                target.bytes, cudaMemcpyDeviceToDevice,
-                                                stream) != cudaSuccess) {
-                                return false;
-                            }
-                        }
-                        return true;
-                    });
+            state->file_path = std::filesystem::path(options_.path);
+            std::lock_guard io_lock(io_mutex_);
+            (void)ds.submit_device_batch(std::span(&state->file_path, 1), state->segments, 0,
+                                         state->wave, state->next_segment);
+        }
+    }
+#endif
+
+    return PendingDeviceRestore{std::move(state)};
+}
+
+bool DiskKVStore::finish_restore_batch_to_device(PendingDeviceRestore& pending,
+                                                 cudaStream_t stream) {
+    if (!pending.state) return false;
+    auto state = std::move(pending.state);
+    if (state->empty) return true;
+    if (state->finalized || state->owner != this) return false;
+
+    bool all_ok = false;
+#if defined(_WIN32) && defined(NINFER_DIRECTSTORAGE)
+    if (options_.enable_direct_storage) {
+        auto& ds = DirectStorage14Engine::instance();
+        const auto consumer = [&](const std::byte* d_staging, std::size_t first_segment,
+                                  std::span<const std::size_t> segment_offsets) {
+            for (std::size_t i = 0; i < segment_offsets.size(); ++i) {
+                const auto& target = state->targets[first_segment + i];
+                if (cudaMemcpyAsync(target.destination, d_staging + segment_offsets[i],
+                                    target.bytes, cudaMemcpyDeviceToDevice,
+                                    stream) != cudaSuccess) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        if (state->wave.active) {
+            DirectStorageStatus status = DirectStorageStatus::Ok;
+            while (state->wave.active) {
+                DirectStorageDeviceWave next_wave{};
+                std::size_t after_next = state->next_segment;
+                if (state->next_segment < state->segments.size()) {
+                    std::lock_guard io_lock(io_mutex_);
+                    const auto sub_st = ds.submit_device_batch(
+                        std::span(&state->file_path, 1), state->segments, state->next_segment,
+                        next_wave, after_next);
+                    if (sub_st != DirectStorageStatus::Ok &&
+                        sub_st != DirectStorageStatus::Unavailable) {
+                        status = sub_st;
+                        ds.abort_device_batch(state->wave);
+                        break;
+                    }
+                }
+
+                status = ds.finish_device_batch(state->wave, stream, consumer);
+                if (status != DirectStorageStatus::Ok) {
+                    ds.abort_device_batch(next_wave);
+                    break;
+                }
+
+                if (!next_wave.active && state->next_segment < state->segments.size()) {
+                    // Window became free after finish_device_batch; continue pipelining remaining waves.
+                    std::lock_guard io_lock(io_mutex_);
+                    status = ds.submit_device_batch(std::span(&state->file_path, 1), state->segments,
+                                                    state->next_segment, next_wave, after_next);
+                    if (status != DirectStorageStatus::Ok) break;
+                }
+                state->wave         = std::move(next_wave);
+                state->next_segment = after_next;
             }
             if (status == DirectStorageStatus::Ok) {
                 all_ok = true;
                 std::lock_guard lock(mutex_);
-                stats_.direct_storage_reads += claims.size();
-                stats_.gpu_zstd_restores += zstd_count;
+                stats_.direct_storage_reads += state->claims.size();
+                stats_.gpu_zstd_restores += state->zstd_count;
+            }
+        } else if (!state->segments.empty() && ds.available() && ds.prepare_device_staging()) {
+            DirectStorageStatus status = DirectStorageStatus::Unavailable;
+            {
+                std::lock_guard io_lock(io_mutex_);
+                status = ds.stream_to_device(std::span(&state->file_path, 1), state->segments,
+                                             stream, consumer);
+            }
+            if (status == DirectStorageStatus::Ok) {
+                all_ok = true;
+                std::lock_guard lock(mutex_);
+                stats_.direct_storage_reads += state->claims.size();
+                stats_.gpu_zstd_restores += state->zstd_count;
             }
         }
     }
 #endif
 
     if (!all_ok) {
-        // Fallback: restore via host staging buffer + cudaMemcpyAsync H2D
         std::vector<std::byte> host_buf(options_.slot_size);
         all_ok = true;
-        for (std::size_t i = 0; i < targets.size(); ++i) {
+        for (std::size_t i = 0; i < state->targets.size(); ++i) {
             bool ok = false;
-            if (claims[i].zstd) {
+            if (state->claims[i].zstd) {
 #if defined(_WIN32) && defined(NINFER_DIRECTSTORAGE)
-                std::vector<std::byte> compressed(claims[i].stored_bytes);
-                if (read_payload(claims[i].slot, compressed)) {
+                std::vector<std::byte> compressed(state->claims[i].stored_bytes);
+                if (read_payload(state->claims[i].slot, compressed)) {
                     ok = DirectStorage14Engine::instance().decompress_zstd_cpu(compressed,
                                                                                host_buf);
                 }
 #endif
             } else {
-                ok = read_payload(claims[i].slot, host_buf);
+                ok = read_payload(state->claims[i].slot, host_buf);
             }
-            if (ok && options_.verify_crc) ok = crc32(host_buf) == claims[i].crc;
-            if (!ok || cudaMemcpy(targets[i].destination, host_buf.data(), targets[i].bytes,
-                                  cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (ok && options_.verify_crc) ok = crc32(host_buf) == state->claims[i].crc;
+            if (!ok || cudaMemcpy(state->targets[i].destination, host_buf.data(),
+                                  state->targets[i].bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                 all_ok = false;
                 break;
             }
         }
     }
 
-    for (const auto& c : claims) release_read(c.slot, all_ok);
+    for (const auto& c : state->claims) release_read(c.slot, all_ok);
+    state->finalized = true;
     if (all_ok) {
         std::lock_guard lock(mutex_);
-        stats_.restores += targets.size();
-        stats_.restore_bytes += targets.size() * options_.slot_size;
+        stats_.restores += state->targets.size();
+        stats_.restore_bytes += state->targets.size() * options_.slot_size;
     }
     return all_ok;
+}
+
+bool DiskKVStore::restore_batch_to_device(std::span<const DiskKVRestoreTarget> targets,
+                                          cudaStream_t stream) {
+    auto pending = submit_restore_batch_to_device(targets);
+    if (!pending) return false;
+    return finish_restore_batch_to_device(*pending, stream);
 }
 
 bool DiskKVStore::restore_batch_to_host(std::span<const DiskKVRestoreTarget> targets) {

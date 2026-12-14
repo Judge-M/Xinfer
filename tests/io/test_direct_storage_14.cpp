@@ -11,6 +11,7 @@
 #include "core/io/disk_kv_store.h"
 #include "core/io/file.h"
 #include "core/io/read_queue.h"
+#include "core/pure_lru.h"
 
 #include <cuda_runtime.h>
 
@@ -397,6 +398,75 @@ void test_disk_kv_bridge(const TempDir& tmp, cudaStream_t stream) {
         require(rs.restores == 4, "expected 4 DiskKV restores");
         require(rs.direct_storage_reads >= 4, "expected DirectStorage reads for all 4 slots");
         require(rs.gpu_zstd_restores >= 4, "expected DirectStorage GPU Zstd restores");
+
+        // Two-phase overlapped submit/finish driven by PureLRU miss detection.
+        ninfer::PureLruPool kv_lru(64, 4);
+        int *d_keys = nullptr, *d_slots = nullptr, *d_evicted = nullptr, *d_cnt = nullptr;
+        bool* d_miss = nullptr;
+        std::byte* d_pool = nullptr;
+        require(cudaMalloc(&d_keys, 2 * sizeof(int)) == cudaSuccess, "cudaMalloc lru keys failed");
+        require(cudaMalloc(&d_slots, 2 * sizeof(int)) == cudaSuccess, "cudaMalloc lru slots failed");
+        require(cudaMalloc(&d_evicted, 2 * sizeof(int)) == cudaSuccess, "cudaMalloc lru evict failed");
+        require(cudaMalloc(&d_cnt, sizeof(int)) == cudaSuccess, "cudaMalloc lru count failed");
+        require(cudaMalloc(&d_miss, 2 * sizeof(bool)) == cudaSuccess, "cudaMalloc lru miss failed");
+        require(cudaMalloc(&d_pool, 4 * kMainStride) == cudaSuccess, "cudaMalloc kv slot pool failed");
+
+        const int keys[2] = {10, 11};
+        const int key_cnt = 2;
+        require(cudaMemcpy(d_keys, keys, sizeof(keys), cudaMemcpyHostToDevice) == cudaSuccess,
+                "cudaMemcpy keys failed");
+        require(cudaMemcpy(d_cnt, &key_cnt, sizeof(key_cnt), cudaMemcpyHostToDevice) == cudaSuccess,
+                "cudaMemcpy cnt failed");
+        require(kv_lru.access(d_keys, d_cnt, 2, d_slots, d_miss, d_evicted, stream) == cudaSuccess,
+                "kv_lru initial access failed");
+        std::array<int, 2> h_slots{};
+        std::array<std::uint8_t, 2> h_miss{};
+        require(cudaStreamSynchronize(stream) == cudaSuccess, "kv_lru sync failed");
+        require(cudaMemcpy(h_slots.data(), d_slots, sizeof(h_slots), cudaMemcpyDeviceToHost) == cudaSuccess,
+                "copy slots failed");
+        require(cudaMemcpy(h_miss.data(), d_miss, sizeof(h_miss), cudaMemcpyDeviceToHost) == cudaSuccess,
+                "copy misses failed");
+        require(h_miss[0] == 1 && h_miss[1] == 1, "expected initial KV LRU misses");
+
+        void* d_over_b0 = nullptr;
+        require(cudaMalloc(&d_over_b0, kBackendStride) == cudaSuccess, "cudaMalloc over b0 failed");
+        const std::array<DiskKVRestoreTarget, 2> lru_main{
+            DiskKVRestoreTarget{id_main0, d_pool + static_cast<std::size_t>(h_slots[0]) * kMainStride, kMainStride},
+            DiskKVRestoreTarget{id_main1, d_pool + static_cast<std::size_t>(h_slots[1]) * kMainStride, kMainStride},
+        };
+        const std::array<DiskKVRestoreTarget, 1> over_back{
+            DiskKVRestoreTarget{id_back0, d_over_b0, kBackendStride},
+        };
+
+        auto pend_main = reopened.submit_restore_batch_to_device(DiskKVKind::MainKV, lru_main);
+        auto pend_back = reopened.submit_restore_batch_to_device(DiskKVKind::BackendKV, over_back);
+        require(pend_main.has_value() && pend_back.has_value(),
+                "overlapped submit_restore_batch_to_device returned nullopt");
+        require(reopened.finish_restore_batch_to_device(*pend_main, stream),
+                "finish_restore_batch_to_device MainKV failed");
+        require(reopened.finish_restore_batch_to_device(*pend_back, stream),
+                "finish_restore_batch_to_device BackendKV failed");
+        require(cudaStreamSynchronize(stream) == cudaSuccess, "overlapped sync failed");
+
+        check_dev(lru_main[0].destination, p_main0, "Overlapped MainKV slot 0 mismatch");
+        check_dev(lru_main[1].destination, p_main1, "Overlapped MainKV slot 1 mismatch");
+        check_dev(d_over_b0, p_back0, "Overlapped BackendKV mismatch");
+
+        require(kv_lru.access(d_keys, d_cnt, 2, d_slots, d_miss, d_evicted, stream) == cudaSuccess,
+                "kv_lru warm access failed");
+        require(cudaStreamSynchronize(stream) == cudaSuccess, "kv_lru warm sync failed");
+        require(cudaMemcpy(h_miss.data(), d_miss, sizeof(h_miss), cudaMemcpyDeviceToHost) == cudaSuccess,
+                "copy warm misses failed");
+        require(h_miss[0] == 0 && h_miss[1] == 0, "expected warm PureLRU hits on second probe");
+
+        cudaFree(d_over_b0);
+        cudaFree(d_pool);
+        cudaFree(d_miss);
+        cudaFree(d_cnt);
+        cudaFree(d_evicted);
+        cudaFree(d_slots);
+        cudaFree(d_keys);
+        std::cout << "[PASS] MFlashKV overlapped submit/finish + PureLRU DiskKV restore\n";
     }
 }
 
@@ -418,7 +488,8 @@ void test_xinfer_v1_pack_and_materialize(const TempDir& tmp) {
     const std::uint64_t off_embed = 4096;
     const std::uint64_t off_ple   = 4096 + embed_data.size();
     const std::uint64_t off_mlp   = off_ple + ple_data.size();
-    const std::uint64_t pay_len   = off_mlp + mlp_data.size();
+    const std::uint64_t off_exp   = off_mlp + mlp_data.size();
+    const std::uint64_t pay_len   = off_exp + mlp_data.size();
 
     nlohmann::json dir_json = {
         {"components",
@@ -453,12 +524,20 @@ void test_xinfer_v1_pack_and_materialize(const TempDir& tmp) {
               {"layout", "contiguous_le_v1"},
               {"offset", off_mlp},
               {"bytes", mlp_data.size()}},
+             {{"id", "moe/experts/bank"},
+              {"kind", "tensor"},
+              {"shape", {1024, 256}},
+              {"format", "bf16"},
+              {"layout", "contiguous_le_v1"},
+              {"offset", off_exp},
+              {"bytes", mlp_data.size()}},
          }},
         {"bindings",
          {
              {"model.embed", {{"object", "embed/tokens"}}},
              {"model.ple", {{"object", "ple/table"}}},
              {"model.mlp", {{"object", "mlp/gate"}}},
+             {"text/layers/0/moe/experts/gate", {{"object", "moe/experts/bank"}}},
          }},
         {"uses", nlohmann::json::array()},
         {"files", {{{"path", nullptr}, {"payload_bytes", pay_len}}}},
@@ -480,6 +559,7 @@ void test_xinfer_v1_pack_and_materialize(const TempDir& tmp) {
     std::memcpy(raw_buf.data() + pay_start + off_embed, embed_data.data(), embed_data.size());
     std::memcpy(raw_buf.data() + pay_start + off_ple, ple_data.data(), ple_data.size());
     std::memcpy(raw_buf.data() + pay_start + off_mlp, mlp_data.data(), mlp_data.size());
+    std::memcpy(raw_buf.data() + pay_start + off_exp, mlp_data.data(), mlp_data.size());
 
     const auto src_ninfer = tmp.path / "sample.ninfer";
     const auto dst_xinfer = tmp.path / "sample.xinfer";
@@ -504,8 +584,16 @@ void test_xinfer_v1_pack_and_materialize(const TempDir& tmp) {
                 "16GB Blackwell Dense 27B",
             "embedded .xinfer preset mismatch");
 
-    // Verify uncompressed DiskPLE random-access FileBacking still opens cleanly.
+    // Verify uncompressed DiskPLE random-access FileBacking and uncompressed MoE expert bank.
     const auto ple_handle = xreader.find("ple/table");
+    const auto exp_handle = xreader.find("moe/experts/bank");
+    const auto& exp_obj   = xreader.directory().tensor(exp_handle);
+    for (const auto& chunk : xreader.directory().xinfer_chunks) {
+        const auto c_end = chunk.logical_begin + chunk.uncompressed_bytes;
+        if (chunk.logical_begin < exp_obj.offset + exp_obj.bytes && c_end > exp_obj.offset) {
+            require(!chunk.compressed, "MoE expert bank must remain uncompressed for MappedHost");
+        }
+    }
     const std::array<ObjectHandle, 1> backing_objs{ple_handle};
     const auto fb = prepare_file_backing(xreader, backing_objs);
     require(!fb.files().empty(), "expected FileBacking on uncompressed .xinfer PLE tensor");

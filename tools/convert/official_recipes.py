@@ -736,8 +736,8 @@ def _glm_dflash2(model, recipe):
             recipe.share(prefix + "context_" + role, prefix + role)
 
 
-def glm5next(model, recipe, sources):
-    """NVIDIA Main NVFP4, Q8 projections/shared FFN and block-FP8 MTP experts."""
+def _glm5next_impl(model, recipe, sources, *, rtx5080: bool = False):
+    """NVIDIA Main NVFP4; Q8 (or Q4/Q5 for 16GB RTX 5080) dense/attention projections."""
     if model.config["architectures"] != ["Glm5NextForCausalLM"]:
         raise ValueError("glm5next requires GLM5Next mathematics")
     cfg = model.config
@@ -745,12 +745,17 @@ def glm5next(model, recipe, sources):
         cfg[key] for key in ("hidden_size", "moe_intermediate_size", "n_routed_experts")
     )
     recipe.provenance.update(
-        mapping="glm5next",
+        mapping="glm5next_5080" if rtx5080 else "glm5next",
         nvidia_nvfp4="preserve_codes_scales; RN_FP32(1/multiplier) divisors",
         convolution_order="tap_then_qkv_channels",
         mla_prepare_order="latent_index_key_pool_gate_query_a_index_weight",
         mla_factor_order="head_channel_latent",
     )
+    if rtx5080:
+        if "text/token_embedding" in model.parameters:
+            _assign(recipe, "text/token_embedding", Q5)
+        if "text/output_head" in model.parameters:
+            _assign(recipe, "text/output_head", Q5)
     for name, parameter in model.parameters.items():
         if name.startswith("text/") and "/mlp/" in name and parameter.projection:
             recipe.assign(
@@ -768,7 +773,15 @@ def glm5next(model, recipe, sources):
             )
             or "/moe/shared/" in name
         ):
-            _assign(recipe, name, Q8)
+            if rtx5080 and name.startswith("text/"):
+                fmt = (
+                    Q5
+                    if name.endswith(("/kda/output", "/attention/output", "/moe/shared/down"))
+                    else Q4
+                )
+            else:
+                fmt = Q8
+            _assign(recipe, name, fmt)
     recipe.place("text/*", (0,))
     _glm_dflash2(model, recipe)
     for component in ("vision", "mtp"):
@@ -879,6 +892,16 @@ def glm5next(model, recipe, sources):
             recipe.use(
                 name, model.parameters[name].inputs[0], activation_policy="AllowA8"
             )
+
+
+def glm5next(model, recipe, sources):
+    """NVIDIA Main NVFP4, Q8 projections/shared FFN and block-FP8 MTP experts."""
+    _glm5next_impl(model, recipe, sources, rtx5080=False)
+
+
+def glm5next_5080(model, recipe, sources):
+    """16 GiB Blackwell GLM5Next: Q4/Q5 dense/attention weights + NVFP4 NVMe-mapped experts."""
+    _glm5next_impl(model, recipe, sources, rtx5080=True)
 
 
 def glm5next_fp4_local(model, recipe, sources):
@@ -1083,6 +1106,7 @@ def inkling2(model, recipe, sources):
 
 RECIPES = {
     "glm5next": glm5next,
+    "glm5next_5080": glm5next_5080,
     "glm5next_fp4_local": glm5next_fp4_local,
     "inkling2": inkling2,
     "qwen3_6_27b": qwen3_6_27b,

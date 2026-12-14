@@ -52,6 +52,16 @@ struct DirectStorageHostRead {
     void* destination = nullptr;
 };
 
+// MFlashKV-inspired two-phase GPU staging wave handle for overlapped NVMe/GPU Zstd submit+finish.
+struct DirectStorageDeviceWave {
+    std::size_t window_index    = 0;
+    std::size_t window_offset   = 0;
+    std::size_t first_segment   = 0;
+    std::uint64_t fence_value   = 0;
+    std::vector<std::size_t> segment_offsets;
+    bool active                 = false;
+};
+
 struct DirectStorage14Capabilities {
     bool initialized = false;
     bool zstd_gpu_supported = false;
@@ -98,6 +108,20 @@ public:
                                      std::vector<std::byte>& out_compressed);
     [[nodiscard]] bool decompress_zstd_cpu(std::span<const std::byte> src,
                                            std::span<std::byte> dst);
+
+    // Two-phase asynchronous device queue API (double-buffered 32 MiB VRAM staging windows):
+    //   1. submit_device_batch enqueues NVMe + GPU Zstd work and returns immediately.
+    //   2. finish_device_batch binds the external semaphore wait and runs consumer scatter onto stream.
+    [[nodiscard]] DirectStorageStatus
+    submit_device_batch(std::span<const std::filesystem::path> files,
+                        std::span<const DirectStorageSegment> segments, std::size_t first_segment,
+                        DirectStorageDeviceWave& out_wave, std::size_t& out_next_segment);
+
+    [[nodiscard]] DirectStorageStatus
+    finish_device_batch(DirectStorageDeviceWave& wave, cudaStream_t stream,
+                        const DirectStorageDeviceBatchConsumer& consumer);
+
+    void abort_device_batch(DirectStorageDeviceWave& wave) noexcept;
 
     // Streams `segments` directly from NVMe into the persistent VRAM staging buffer (with
     // GPU Zstd decompression for any Zstd segment) and invokes `consumer` per batch.

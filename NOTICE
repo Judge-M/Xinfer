@@ -18,6 +18,8 @@ Architectural Acknowledgments:
   (https://github.com/Wallawalla47/Infernix), MIT License.
 - Grammar-guided speculative draft verification and AVX2/AVX-VNNI MoE microkernel optimizations
   informed by jesdga95/basalt (https://github.com/jesdga95/basalt), MIT License.
+- GPU cooperative PureLRU cache directory and overlapped NVMe submit/finish batching patterns
+  from MiniMax-AI/MFlashKV (https://github.com/MiniMax-AI/MFlashKV), MIT License.
 
 Third-Party Components:
 - Microsoft DirectStorage 1.4.0 SDK binaries/headers under third_party/directstorage-1.4.0/

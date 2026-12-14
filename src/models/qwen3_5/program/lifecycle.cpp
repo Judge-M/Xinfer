@@ -146,10 +146,21 @@ void RankProgramImpl::execute_disk_work(const ContextWork& work) {
                 .bytes       = dst.bytes,
             });
         }
+        // Two-phase overlapped submit/finish across all non-empty DiskKV families
+        // so NVMe DMA + GPU Zstd decompression overlap before D2D scatter.
+        std::array<std::optional<io::DiskKVBridge::PendingDeviceBatch>, 3> pending;
+        for (std::size_t k = 0; k < batches.size(); ++k) {
+            if (batches[k].empty()) continue;
+            pending[k] = disk_kv->submit_restore_batch_to_device(
+                to_kind(static_cast<std::uint8_t>(k)), batches[k]);
+        }
         for (std::size_t k = 0; k < batches.size(); ++k) {
             if (batches[k].empty()) continue;
             const auto kind = to_kind(static_cast<std::uint8_t>(k));
-            if (!disk_kv->restore_batch_to_device(kind, batches[k], device.transfer_stream())) {
+            const bool ok   = pending[k] &&
+                            disk_kv->finish_restore_batch_to_device(*pending[k],
+                                                                    device.transfer_stream());
+            if (!ok) {
                 for (const auto& t : batches[k]) {
                     std::vector<std::byte> host_buf(t.bytes);
                     if (!disk_kv->restore_page_to_host(t.id, kind, host_buf)) {

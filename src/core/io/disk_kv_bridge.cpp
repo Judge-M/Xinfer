@@ -253,6 +253,42 @@ bool DiskKVBridge::restore_page_to_host(const DiskKVIdentity& id, DiskKVKind kin
     return read;
 }
 
+std::optional<DiskKVBridge::PendingDeviceBatch>
+DiskKVBridge::submit_restore_batch_to_device(DiskKVKind kind,
+                                             std::span<const DiskKVRestoreTarget> targets) {
+    Family& target = family(kind);
+    if (!target.store) {
+        if (targets.empty()) return PendingDeviceBatch{.kind = kind};
+        return std::nullopt;
+    }
+    auto inner = target.store->submit_restore_batch_to_device(targets);
+    if (!inner) {
+        std::lock_guard lock(stats_mutex_);
+        stats_.restore_misses += targets.size();
+        return std::nullopt;
+    }
+    return PendingDeviceBatch{
+        .kind         = kind,
+        .target_count = targets.size(),
+        .inner        = std::move(*inner),
+    };
+}
+
+bool DiskKVBridge::finish_restore_batch_to_device(PendingDeviceBatch& batch, cudaStream_t stream) {
+    if (batch.target_count == 0) return true;
+    Family& target = family(batch.kind);
+    if (!target.store) return false;
+    const bool ok = target.store->finish_restore_batch_to_device(batch.inner, stream);
+    std::lock_guard lock(stats_mutex_);
+    if (ok) {
+        stats_.restores += batch.target_count;
+        stats_.restore_bytes += batch.target_count * target.stride;
+    } else {
+        stats_.restore_misses += batch.target_count;
+    }
+    return ok;
+}
+
 bool DiskKVBridge::restore_batch_to_device(DiskKVKind kind,
                                            std::span<const DiskKVRestoreTarget> targets,
                                            cudaStream_t stream) {

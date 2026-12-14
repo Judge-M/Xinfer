@@ -114,7 +114,14 @@ ConstructedModel construct_model(EngineOptions& options) {
             switch (arch) {
             case models::Architecture::Glm5Next:
                 if (has("dflash2")) options.speculative.backend = SpeculativeBackend::DFlash2;
-                else if (has("mtp")) options.speculative.backend = SpeculativeBackend::Mtp;
+                else if (has("mtp")) {
+                    // GLM5Next's FP8 MTP component adds ~6.8 GiB to GPU resident weights;
+                    // skip it during --spec auto on 16 GiB GPUs so MoE expert cache fits.
+                    const auto vram =
+                        device_memory_snapshot(Device::cuda(options.device), options.vram_past_budget)
+                            .available_bytes();
+                    if (vram >= (18ULL << 30)) options.speculative.backend = SpeculativeBackend::Mtp;
+                }
                 break;
             case models::Architecture::Qwen3_5:
             case models::Architecture::Qwen3_5Moe:

@@ -45,8 +45,12 @@ bool contains_ci(std::string_view haystack, std::string_view needle) {
 std::unordered_set<std::string> collect_uncompressed_ids(const Directory& dir) {
     std::unordered_set<std::string> excluded;
     for (const auto& [param_name, binding] : dir.bindings) {
+        const bool is_routed_expert =
+            param_name.rfind("mtp/", 0) != 0 &&
+            (contains_ci(param_name, "/moe/experts/") ||
+             (contains_ci(param_name, "expert") && !contains_ci(param_name, "shared")));
         if (!contains_ci(param_name, "ple") && !contains_ci(param_name, "per_layer") &&
-            !contains_ci(param_name, "embed")) {
+            !contains_ci(param_name, "embed") && !is_routed_expert) {
             continue;
         }
         for (const auto& part : binding.parts) {
@@ -63,10 +67,12 @@ bool is_compress_eligible(const Object& object,
     if (!std::holds_alternative<TensorObject>(object)) return false;
     const auto& t = std::get<TensorObject>(object);
     if (t.bytes < 65536ULL) return false;
-    // Keep random-access NVMe Disk PLE, host-pinned embeddings, and CSF tables raw 4K-aligned.
+    // Keep random-access NVMe Disk PLE, host-pinned embeddings, CSF tables, and offloaded
+    // MoE expert banks raw 4K-aligned so OS MappedHost streaming works without RAM copies.
     if (excluded_ids.contains(t.id) || contains_ci(t.id, "ple") ||
         contains_ci(t.id, "per_layer") || contains_ci(t.id, "embed") ||
-        t.layout == "row_paged_g16_4k_v1" || t.format == "nf4_g16_e4m3fn" ||
+        contains_ci(t.id, "expert") || t.layout == "row_paged_g16_4k_v1" ||
+        t.layout == "batched_block_scale_k16_m128x4_v1" || t.format == "nf4_g16_e4m3fn" ||
         t.layout.find("csf") != std::string::npos) {
         return false;
     }
@@ -180,6 +186,7 @@ XinferPackStats pack_xinfer(const std::filesystem::path& input_path,
         std::uint64_t logical_begin = 0;
         std::uint64_t bytes         = 0;
         bool compress_eligible      = false;
+        bool keep_single_file       = false;
     };
     std::vector<PlannedSpan> spans;
     const auto excluded_ids = collect_uncompressed_ids(dir);
@@ -187,28 +194,33 @@ XinferPackStats pack_xinfer(const std::filesystem::path& input_path,
     for (std::size_t i = 0; i < dir.objects.size(); ++i) {
         const auto& obj        = dir.objects[i];
         const auto obj_begin   = object_offset(obj);
-        const auto obj_end     = obj_begin + object_bytes(obj);
+        const auto obj_bytes   = object_bytes(obj);
+        const auto obj_end     = obj_begin + obj_bytes;
         const bool eligible    = is_compress_eligible(obj, excluded_ids);
+        // Keep >=16 MiB uncompressed host-mappable tensors aligned to chunk starts and whole-file.
+        const bool keep_single = !eligible && std::holds_alternative<TensorObject>(obj) &&
+                                 obj_bytes >= (16ULL << 20);
         if (obj_begin > cursor) {
-            // Keep inter-object padding attached to an uncompressed span.
-            if (!spans.empty() && !spans.back().compress_eligible) {
+            // Keep inter-object padding attached to a plain uncompressed span.
+            if (!spans.empty() && !spans.back().compress_eligible && !spans.back().keep_single_file) {
                 spans.back().bytes += (obj_begin - cursor);
             } else {
-                spans.push_back({cursor, obj_begin - cursor, false});
+                spans.push_back({cursor, obj_begin - cursor, false, false});
             }
         }
-        if (!spans.empty() && spans.back().compress_eligible == eligible) {
-            spans.back().bytes += (obj_end - obj_begin);
+        if (!keep_single && !spans.empty() && spans.back().compress_eligible == eligible &&
+            !spans.back().keep_single_file) {
+            spans.back().bytes += obj_bytes;
         } else {
-            spans.push_back({obj_begin, obj_end - obj_begin, eligible});
+            spans.push_back({obj_begin, obj_bytes, eligible, keep_single});
         }
         cursor = obj_end;
     }
     if (cursor < dir.payload_bytes) {
-        if (!spans.empty() && !spans.back().compress_eligible) {
+        if (!spans.empty() && !spans.back().compress_eligible && !spans.back().keep_single_file) {
             spans.back().bytes += (dir.payload_bytes - cursor);
         } else {
-            spans.push_back({cursor, dir.payload_bytes - cursor, false});
+            spans.push_back({cursor, dir.payload_bytes - cursor, false, false});
         }
     }
 
@@ -216,13 +228,18 @@ XinferPackStats pack_xinfer(const std::filesystem::path& input_path,
         std::uint64_t logical_begin     = 0;
         std::uint32_t uncompressed_bytes = 0;
         bool compress_eligible          = false;
+        std::uint64_t atomic_span_bytes = 0;
     };
     std::vector<RawChunkPlan> chunk_plans;
     for (const auto& s : spans) {
+        const std::uint64_t aligned_span =
+            s.keep_single_file ? align_up(s.bytes, kPayloadAlignment, "atomic xinfer tensor align")
+                               : 0ULL;
         for (std::uint64_t off = 0; off < s.bytes; off += ZstdWeightCache::kChunkBytes) {
             const auto len = static_cast<std::uint32_t>(
                 std::min<std::uint64_t>(ZstdWeightCache::kChunkBytes, s.bytes - off));
-            chunk_plans.push_back({s.logical_begin + off, len, s.compress_eligible});
+            chunk_plans.push_back(
+                {s.logical_begin + off, len, s.compress_eligible, off == 0 ? aligned_span : 0ULL});
         }
     }
 
@@ -336,8 +353,12 @@ XinferPackStats pack_xinfer(const std::filesystem::path& input_path,
                 align_up(stored, kPayloadAlignment, "chunk physical align");
 
             const std::size_t cur_idx = final_paths.size() - 1;
+            const bool atomic_rollover =
+                plan.atomic_span_bytes > 0 &&
+                plan.atomic_span_bytes <= options.max_file_bytes - kPayloadAlignment &&
+                cur_file_pos + plan.atomic_span_bytes > options.max_file_bytes;
             if (file_logical_bytes[cur_idx] > 0 &&
-                cur_file_pos + aligned_stored > options.max_file_bytes) {
+                (atomic_rollover || cur_file_pos + aligned_stored > options.max_file_bytes)) {
                 open_next_file(false);
             }
 

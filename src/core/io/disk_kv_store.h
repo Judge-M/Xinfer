@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -95,6 +96,18 @@ public:
 
     // Restores one page into host memory (via DirectStorage 1.4.0 or mapped read).
     bool read_page(const DiskKVIdentity& id, std::span<std::byte> destination);
+
+    // Two-phase asynchronous GPU restore matching MFlashKV's submit/finish batch model.
+    struct PendingDeviceRestoreState;
+    struct PendingDeviceRestore {
+        std::shared_ptr<PendingDeviceRestoreState> state;
+        [[nodiscard]] explicit operator bool() const noexcept { return state != nullptr; }
+    };
+
+    [[nodiscard]] std::optional<PendingDeviceRestore>
+    submit_restore_batch_to_device(std::span<const DiskKVRestoreTarget> targets);
+
+    bool finish_restore_batch_to_device(PendingDeviceRestore& pending, cudaStream_t stream);
 
     // Restores a batch of pages directly into CUDA device pointers via DirectStorage 1.4.0
     // (with GPU Zstd decompression for compressed slots). Returns true if every target

@@ -67,6 +67,7 @@ Running larger Mixture-of-Experts (MoE) and 27B dense models on a mainstream gam
 - **`--spec auto --draft-tokens auto` & `--ngram-draft-tokens auto`**: Automatically selects the native speculative backend (`mtp`, `dspark`, `dflash`, `dflash2`) and draft window, plus N-gram copy drafting (`tools` / `chat`).
 - **`--expert-stripe DIR1,DIR2` & `tools/stripe_parts.py`**: Stripes multi-part `.xinfer` continuation shards across multiple NVMe drives to scale aggregate offload read bandwidth.
 - **MCP & Interactive Artifacts**: Built-in stdio MCP server (`tools/xinfer_mcp.py`), `GET /v1/mcp`, `POST /api/connect-check` in **API & Agents**, and a collapsible sandboxed HTML/SVG artifact preview drawer in **Chat Playground**.
+- **Windows MFlashKV (`PureLRU` & Double-Buffered DirectStorage 1.4.0)**: MIT-licensed cooperative GPU `PureLRU` cache directory ([`src/core/pure_lru.h`](src/core/pure_lru.h)) for CUDA Graph-safe eviction/lookup, plus two-phase overlapped `submit` / `finish` waves (`DirectStorageDeviceWave`, `2 x 32 MiB` VRAM staging windows) across `DirectStorage14Engine` and `DiskKVBridge`.
 - **Windows WDDM Memory & Host Commit Planning**: Safely calculates remaining dedicated VRAM even when Windows WDDM clamps `cudaMemGetInfo()`, and accounts for Windows virtual commit (`ullAvailPageFile`) for large pageable `HostExperts` models on 32 GiB RAM PCs.
 - **Budget-Aware Host Context**: Reserves 4 GiB for Windows/workers and scales automatic L2 host KV cache safely on 32 GiB RAM PCs (shrinking further when `--disk-kv-path` is active).
 
@@ -84,7 +85,7 @@ All model architectures below run in Xinfer with text generation (`xinfer`), Ope
 | **Qwen4-35B-A3B (`qwen4_35b_a3b`)** | Qwen4Moe (`Qwen4Exp`, 256 experts + Disk PLE) | **16 GiB/12 GiB GPU + 32 GiB RAM (`Q4`/`Q5` `HostExperts` + DirectStorage NF4 PLE on NVMe + `--disk-kv-path`)** | Native 1M context architecture; MTP & Vision supported cleanly |
 | **Inkling-2-Mini** | Inkling2 MoE | **8 GiB / 12 GiB / 16 GiB GPU + 32 GiB RAM (`HostExperts` + `--embedding-host`; `2.82 GiB` dense GPU weights)** | Sparse 26.4B / 3.4B active w/ `dspark` (`K=7`) & CUDA Graphs |
 | **Qwen3.8-Flash-Next** | Qwen4Exp (512 experts, Disk PLE) | **Runs via DirectStorage 1.4.0 NVMe Disk PLE + Host/NVMe offload on 32 GiB RAM + 16 GiB/12 GiB Blackwell (RTX 5080/5070 Ti/5060 Ti 16GB/5070)** | `mtp`; pair with `--weight-zstd-cache` & `--disk-kv-path` on fast NVMe SSD |
-| **GLM-5.3-Flash** | GLM5Next MoE | **Runs via `HostExperts` + DirectStorage 1.4.0 weight/KV streaming (`glm5next` / `glm5next_fp4_local`)** | `mtp` or `dflash2` |
+| **GLM-5.3-Flash** | GLM5Next MoE | **16 GiB GPU + 32 GiB RAM (`HostExperts` + `--embedding-host` + `--spec none`, NVMe-mapped `NVFP4` experts; `glm5next` / `glm5next_5080`)** | `--spec auto` skips 6.84 GiB MTP on 16 GiB GPUs; use `mtp`/`dflash2` on 24 GB+ |
 
 > Upstream `groupwise-int` and `nvfp4` higher-BPW presets (`qwen3_8_27b`, `qwen3_8_27b_nvfp4`, etc.) remain supported too for cards with extra VRAM; on 16 GiB cards, use `qwen3_8_27b_5080` and `qwen3_6_27b_5080`.
 
@@ -107,8 +108,8 @@ Zero-Python 1-Click Install packages in `< 4 GB` DirectStorage-packed `.xinfer` 
 | **Huihui-Inkling-2-Mini-abliterated** | 8–16 GB + 32 GB RAM | `inkling2` (`text,dspark`) | `18.45 GiB` (5 shards) | [Xinfer/Huihui-Inkling-2-Mini-abliterated-Xinfer](https://huggingface.co/Xinfer/Huihui-Inkling-2-Mini-abliterated-Xinfer) |
 | **Qwen3.8-Flash-Next** | 16 GB + 32 GB RAM + NVMe | `qwen3_8_flash_next` (`text,vision,mtp`) | `101.00 GiB` (28 shards) | [Xinfer/Qwen3.8-Flash-Next-Xinfer](https://huggingface.co/Xinfer/Qwen3.8-Flash-Next-Xinfer) |
 | **Huihui-Qwen3.8-Flash-Next-abliterated** | 16 GB + 32 GB RAM + NVMe | `qwen3_8_flash_next` (`text,vision,mtp`) | `101.00 GiB` (28 shards) | [Xinfer/Huihui-Qwen3.8-Flash-Next-abliterated-Xinfer](https://huggingface.co/Xinfer/Huihui-Qwen3.8-Flash-Next-abliterated-Xinfer) |
-| **GLM-5.3-Flash** | 24 GB+ / Multi-GPU + NVMe | `glm5next` | `177.71 GiB` (48 shards) | [Xinfer/GLM-5.3-Flash-Xinfer](https://huggingface.co/Xinfer/GLM-5.3-Flash-Xinfer) |
-| **GLM-5.3-Flash-abliterated** | 24 GB+ / Multi-GPU + NVMe | `glm5next` | `177.82 GiB` (48 shards) | [Xinfer/GLM-5.3-Flash-abliterated-Xinfer](https://huggingface.co/Xinfer/GLM-5.3-Flash-abliterated-Xinfer) |
+| **GLM-5.3-Flash** | 16 GB+ + 32 GB RAM + NVMe | `glm5next` (`text,vision,mtp`; `--spec none` on 16 GB) | `178.14 GiB` (89 shards) | [Xinfer/GLM-5.3-Flash-Xinfer](https://huggingface.co/Xinfer/GLM-5.3-Flash-Xinfer) |
+| **GLM-5.3-Flash-abliterated** | 16 GB+ + 32 GB RAM + NVMe | `glm5next` (`text,vision,mtp`; `--spec none` on 16 GB) | `178.22 GiB` (89 shards) | [Xinfer/GLM-5.3-Flash-abliterated-Xinfer](https://huggingface.co/Xinfer/GLM-5.3-Flash-abliterated-Xinfer) |
 | **Qwen3.5-9B** | 12 GB | `qwen3_5_9b_12gb` (`text,vision,mtp`) | `6.27 GiB` (2 shards) | [Xinfer/Qwen3.5-9B-Xinfer](https://huggingface.co/Xinfer/Qwen3.5-9B-Xinfer) |
 | **Huihui-Qwen3.5-9B-abliterated** | 12 GB | `qwen3_5_9b_12gb` (`text,vision,mtp`) | `6.27 GiB` (2 shards) | [Xinfer/Huihui-Qwen3.5-9B-abliterated-Xinfer](https://huggingface.co/Xinfer/Huihui-Qwen3.5-9B-abliterated-Xinfer) |
 | **Qwen3.5-4B** | 8 GB | `qwen3_5_4b_8gb` (`text,vision,mtp`) | `3.53 GiB` (1 file) | [Xinfer/Qwen3.5-4B-Xinfer](https://huggingface.co/Xinfer/Qwen3.5-4B-Xinfer) |

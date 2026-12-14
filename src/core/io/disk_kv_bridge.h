@@ -78,6 +78,19 @@ public:
     bool restore_page_to_host(const DiskKVIdentity& id, DiskKVKind kind,
                               std::span<std::byte> destination);
 
+    // Two-phase overlapped GPU restore API (submit NVMe+Zstd wave, then finish D2D scatter).
+    struct PendingDeviceBatch {
+        DiskKVKind kind          = DiskKVKind::MainKV;
+        std::size_t target_count = 0;
+        DiskKVStore::PendingDeviceRestore inner;
+        [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(inner); }
+    };
+
+    [[nodiscard]] std::optional<PendingDeviceBatch>
+    submit_restore_batch_to_device(DiskKVKind kind, std::span<const DiskKVRestoreTarget> targets);
+
+    bool finish_restore_batch_to_device(PendingDeviceBatch& batch, cudaStream_t stream);
+
     // Restores a batch of pages/states directly into GPU VRAM destinations via
     // DirectStorage 1.4.0 (decompressing Zstd on the GPU when compressed).
     bool restore_batch_to_device(DiskKVKind kind, std::span<const DiskKVRestoreTarget> targets,
