@@ -1,15 +1,27 @@
 # FindFFMPEG.cmake - resolve vcpkg FFmpeg on Windows without requiring pkg-config.
 include(FindPackageHandleStandardArgs)
 
-set(_ffmpeg_vcpkg_tree "")
-if(DEFINED FFMPEG_VCPKG_TREE AND EXISTS "${FFMPEG_VCPKG_TREE}/include/libavformat/avformat.h")
-  set(_ffmpeg_vcpkg_tree "${FFMPEG_VCPKG_TREE}")
-elseif(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/x64-windows/include/libavformat/avformat.h")
-  set(_ffmpeg_vcpkg_tree "${CMAKE_SOURCE_DIR}/vcpkg_installed/x64-windows")
-elseif(DEFINED ENV{VCPKG_ROOT} AND DEFINED ENV{VCPKG_TARGET_TRIPLET} AND
-       EXISTS "$ENV{VCPKG_ROOT}/installed/$ENV{VCPKG_TARGET_TRIPLET}/include/libavformat/avformat.h")
-  set(_ffmpeg_vcpkg_tree "$ENV{VCPKG_ROOT}/installed/$ENV{VCPKG_TARGET_TRIPLET}")
+set(_ffmpeg_triplet "x64-windows")
+if(DEFINED VCPKG_TARGET_TRIPLET AND NOT "${VCPKG_TARGET_TRIPLET}" STREQUAL "")
+  set(_ffmpeg_triplet "${VCPKG_TARGET_TRIPLET}")
+elseif(DEFINED ENV{VCPKG_TARGET_TRIPLET} AND NOT "$ENV{VCPKG_TARGET_TRIPLET}" STREQUAL "")
+  set(_ffmpeg_triplet "$ENV{VCPKG_TARGET_TRIPLET}")
 endif()
+
+set(_ffmpeg_vcpkg_tree "")
+foreach(_ffmpeg_candidate IN ITEMS
+    "${FFMPEG_VCPKG_TREE}"
+    "${VCPKG_INSTALLED_DIR}/${_ffmpeg_triplet}"
+    "${CMAKE_BINARY_DIR}/vcpkg_installed/${_ffmpeg_triplet}"
+    "${CMAKE_BINARY_DIR}/vcpkg_installed/x64-windows"
+    "${CMAKE_SOURCE_DIR}/vcpkg_installed/${_ffmpeg_triplet}"
+    "${CMAKE_SOURCE_DIR}/vcpkg_installed/x64-windows"
+    "$ENV{VCPKG_ROOT}/installed/${_ffmpeg_triplet}")
+  if(_ffmpeg_candidate AND EXISTS "${_ffmpeg_candidate}/include/libavformat/avformat.h")
+    set(_ffmpeg_vcpkg_tree "${_ffmpeg_candidate}")
+    break()
+  endif()
+endforeach()
 
 if(NOT _ffmpeg_vcpkg_tree)
   find_package_handle_standard_args(FFMPEG

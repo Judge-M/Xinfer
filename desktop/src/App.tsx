@@ -96,7 +96,7 @@ export default function App() {
   const [filterVram, setFilterVram] = useState<"all" | VramTier>("all");
 
   // App version & self-update state
-  const [appVersion, setAppVersion] = useState("0.3.1");
+  const [appVersion, setAppVersion] = useState("0.4.0");
   const [updateInfo, setUpdateInfo] = useState<ReleaseUpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updatingApp, setUpdatingApp] = useState(false);
@@ -238,11 +238,11 @@ export default function App() {
         if (paths.models_dir) setScanDir(paths.models_dir);
         if (paths.wcache_dir) setWcacheDir(paths.wcache_dir);
         if (paths.disk_kv_dir) setDiskKvDir(paths.disk_kv_dir);
-        void checkForUpdates(true, paths.app_version || "0.3.1");
+        void checkForUpdates(true, paths.app_version || "0.4.0");
       })
       .catch(() => {
         // Browser preview fallback when running Vite outside Tauri
-        void checkForUpdates(true, "0.3.1");
+        void checkForUpdates(true, "0.4.0");
       });
 
     let unlisten: (() => void) | undefined;
