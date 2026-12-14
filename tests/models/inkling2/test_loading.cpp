@@ -262,7 +262,8 @@ void verify_host(const std::filesystem::path& artifact_path) {
         DeploymentOptions single_dep;
         single_dep.control_host = "127.0.0.1";
         single_dep.parallel     = {.tp = 1, .ep = 1, .dp = 1, .pp = 1, .adp = 1};
-        single_dep.nodes        = {{0, {}, "/worker", artifact_path, {}}};
+        single_dep.nodes = {
+            {0, {}, artifact_path.root_name().string() + "/worker", artifact_path, {}}};
         single_dep.ranks        = {{0, 0, 0}};
         const auto single_plan  = ink::plan_parallel(*full, single_dep);
         require(single_plan.ranks.size() == 1 && single_plan.topology.ranks.size() == 1,
@@ -315,6 +316,43 @@ int verify_gpu(const std::filesystem::path& artifact_path) {
         const auto inp = shard->input(WeightUseId{w.text.layers[6].attention.query, pass});
         require(inp.weight.parts.front().parent->data != nullptr,
                 "resident core layer query pointer null");
+    }
+
+    // Verify HostExperts + embedding_host placement materialization.
+    {
+        artifact::Reader reader(artifact_path);
+        auto definition = ink::read_definition(
+            reader, {.vision = true, .speculative = SpeculativeBackend::DSpark});
+        auto plan = ink::plan_single_rank(*definition);
+        auto load = ink::resolve_rank_load(reader, definition, std::move(plan), device.device(),
+                                           Device::cpu(), /*embedding_host=*/true);
+        require(load.offload_experts(), "expected HostExperts load plan");
+        auto offloaded = ink::materialize_model(std::move(load), device);
+        require(offloaded->expert_banks().size() == 24, "expected 24 host expert banks");
+        require(offloaded->resident_experts({0}) == nullptr, "unexpected resident expert bank");
+        for (std::uint32_t l = 0; l < 24; ++l) {
+            const auto& bank = offloaded->expert_banks()[l];
+            require(bank.gate_up.parent && bank.gate_up.parent->device == Device::cpu() &&
+                        bank.down.parent && bank.down.parent->device == Device::cpu() &&
+                        bank.gate_up_upload.host.data && bank.down_upload.host.data,
+                    "offloaded expert bank backing invalid at layer " + std::to_string(l));
+        }
+        const auto& ow = offloaded->definition().weights();
+        require(offloaded->weight(ow.text.embedding).view.parts.front().parent->device ==
+                    Device::cpu(),
+                "expected text embedding on CPU host");
+        require(offloaded->weight(ow.dspark->embedding).view.parts.front().parent->device ==
+                    Device::cpu(),
+                "expected dspark embedding on CPU host");
+        require(offloaded->weight(ow.text.head).view.parts.front().parent->device ==
+                    device.device(),
+                "expected output head on GPU device");
+        require(offloaded->storage_stats().device_capacity_bytes <
+                    shard->storage_stats().device_capacity_bytes / 4,
+                "expected HostExperts + embedding_host to shrink GPU weights below 25% of resident");
+        std::cout << "PASS Inkling2 GPU offloaded materialization ("
+                  << offloaded->storage_stats().device_capacity_bytes << " bytes on GPU, "
+                  << offloaded->storage_stats().host_capacity_bytes << " bytes on CPU)\n";
     }
     std::cout << "PASS Inkling2 GPU materialization ("
               << shard->storage_stats().device_capacity_bytes << " bytes resident)\n";

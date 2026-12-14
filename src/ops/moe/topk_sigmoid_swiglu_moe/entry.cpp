@@ -27,7 +27,7 @@ WholeStorage allocate_whole(Arena& arena, int tokens) {
     return s;
 }
 
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
 const detail::moe_sigmoid::ShapePolicy& routed_shape(const SwiGLUProfile& p) {
     switch (p.gate_up_type) {
     case QType::NVFP4:
@@ -45,7 +45,7 @@ const detail::moe_sigmoid::ShapePolicy& routed_shape(const SwiGLUProfile& p) {
 
 std::size_t routed_capacity(const RoutedSwiGLUProfile& p, ExpertSubsetKind subset, int first,
                             int last) {
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
     if (p.ffn.intermediate == 1024 || p.ffn.gate_up_type == QType::NVFP4_MUL) {
         detail::validate_expert_profile(p);
         detail::validate_interval(first, last);
@@ -63,7 +63,7 @@ std::size_t routed_capacity(const RoutedSwiGLUProfile& p, ExpertSubsetKind subse
     return detail::moe_routed::contribution_workspace_capacity_bytes(p, subset, first, last);
 }
 
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
 detail::RoutedSwiGLUContribution
 routed_contribution(const Tensor& x, const RoutedSwiGLUProfile& p, const CudaSwiGLUExperts& experts,
                     const ExpertRoutes& routes, ExpertSubset subset, WholeStorage& storage,
@@ -96,7 +96,7 @@ void validate(const SigmoidMoeProfile& p, ExpertSubsetKind subset, int first, in
     detail::validate_subset_kind(subset);
     if (p.routing.route.hidden != 4096 || p.routed.ffn.hidden != 4096 || p.shared.hidden != 4096 ||
         p.routed.experts != p.routing.route.experts || p.routed.top_k != p.routing.route.top_k ||
-        p.shared.intermediate != 1024 ||
+        (p.shared.intermediate != 1024 && p.shared.intermediate != 2048) ||
         (p.routed.ffn.gate_up_type != QType::NVFP4 &&
          p.routed.ffn.gate_up_type != QType::NVFP4_MUL &&
          p.routed.ffn.gate_up_type != QType::FP8_E4M3FN_BLOCK128X128_BF16))
@@ -146,14 +146,14 @@ void topk_sigmoid_swiglu_moe(const Tensor& x, const SigmoidMoeProfile& p,
     operands.workspace(scratch.storage());
     operands.finish();
     if (subset.kind == ExpertSubsetKind::None) {
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
         detail::swiglu_ffn::launch_ffn_join(
             x, w.shared, out, {nullptr, nullptr, detail::moe_cuda::token_validity(validity)},
             *p.shared.clamp_limit, scratch, execution.stream());
 #endif
         return;
     }
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
     auto storage = allocate_whole(scratch, tokens);
     topk_sigmoid_route(x, p.routing, w.control, w.correction_bias, storage.routes, validity,
                        scratch, execution);

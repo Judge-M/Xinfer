@@ -33,6 +33,11 @@ void encode_rank_load(Encoder& out, const RankLoadRequest& request) {
     out.u64(request.host_reservation_bytes);
     out.boolean(request.control_owner);
     out.boolean(request.narrow_dflash_targets);
+    out.boolean(request.main_experts.has_value());
+    if (request.main_experts) {
+        out.u8(static_cast<std::uint8_t>(request.main_experts->type()));
+        out.u32(static_cast<std::uint32_t>(request.main_experts->index()));
+    }
 }
 
 RankLoadRequest decode_rank_load(Decoder& in) {
@@ -59,6 +64,14 @@ RankLoadRequest decode_rank_load(Decoder& in) {
     request.host_reservation_bytes = in.u64();
     request.control_owner          = in.boolean();
     request.narrow_dflash_targets  = in.boolean();
+    if (in.boolean()) {
+        const auto type  = static_cast<DeviceType>(in.u8());
+        const auto index = in.u32();
+        request.main_experts =
+            type == DeviceType::CUDA ? Device::cuda(static_cast<int>(index))
+            : type == DeviceType::CPU ? Device::cpu()
+                                      : Device{};
+    }
     return request;
 }
 

@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -46,12 +47,27 @@ struct Fixture {
     std::vector<std::byte> payload;
 
     Fixture() : payload(1344) {
+#ifdef _WIN32
+        std::random_device rd;
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            auto candidate = std::filesystem::temp_directory_path() /
+                             ("ninfer-artifact-" + std::to_string(rd()) + "-" +
+                              std::to_string(attempt));
+            std::error_code ec;
+            if (std::filesystem::create_directories(candidate, ec)) {
+                directory = std::move(candidate);
+                break;
+            }
+        }
+        if (directory.empty()) { throw std::runtime_error("cannot create fixture directory"); }
+#else
         auto pattern = (std::filesystem::temp_directory_path() / "ninfer-artifact-XXXXXX").string();
         std::vector<char> buffer(pattern.begin(), pattern.end());
         buffer.push_back('\0');
         const char* path = ::mkdtemp(buffer.data());
         if (!path) { throw std::runtime_error("cannot create fixture directory"); }
         directory = path;
+#endif
         entry     = directory / "model.ninfer";
         root      = {
             {"components",

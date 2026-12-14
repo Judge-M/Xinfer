@@ -10,7 +10,9 @@
 #include <system_error>
 #include <utility>
 
+#include <cstdint>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -142,6 +144,66 @@ DirectReadWindow direct_read_window(FileView file, std::uint64_t offset, std::si
     const auto count    = (required + alignment - 1) / alignment * alignment;
     (void)position(offset - prefix);
     return {offset - prefix, count, prefix, required};
+}
+
+MappedFile::MappedFile(const std::filesystem::path& path) {
+    descriptor_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (descriptor_ < 0) fail(path, "open");
+    struct stat status {};
+    if (::fstat(descriptor_, &status)) {
+        const int err = errno;
+        close();
+        fail(path, "fstat", err);
+    }
+    if (status.st_size < 0 || !S_ISREG(status.st_mode)) {
+        close();
+        fail(path, "expected regular file", EINVAL);
+    }
+    if (status.st_size == 0) { return; }
+    bytes_      = static_cast<std::size_t>(status.st_size);
+    void* view  = ::mmap(nullptr, bytes_, PROT_READ, MAP_SHARED, descriptor_, 0);
+    if (view == MAP_FAILED) {
+        const int err = errno;
+        bytes_        = 0;
+        close();
+        fail(path, "mmap", err);
+    }
+    data_ = static_cast<const std::byte*>(view);
+}
+
+MappedFile::~MappedFile() { close(); }
+
+MappedFile::MappedFile(MappedFile&& other) noexcept
+    : data_(std::exchange(other.data_, nullptr)), bytes_(std::exchange(other.bytes_, 0)),
+      descriptor_(std::exchange(other.descriptor_, -1)) {}
+
+MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
+    if (this != &other) {
+        close();
+        data_       = std::exchange(other.data_, nullptr);
+        bytes_      = std::exchange(other.bytes_, 0);
+        descriptor_ = std::exchange(other.descriptor_, -1);
+    }
+    return *this;
+}
+
+void MappedFile::close() noexcept {
+    if (data_ && bytes_) { ::munmap(const_cast<std::byte*>(data_), bytes_); }
+    data_  = nullptr;
+    bytes_ = 0;
+    if (descriptor_ >= 0) {
+        ::close(descriptor_);
+        descriptor_ = -1;
+    }
+}
+
+void prefetch_memory(const void* address, std::size_t bytes) noexcept {
+    if (!address || !bytes) return;
+    const auto page_size = static_cast<std::uintptr_t>(::sysconf(_SC_PAGESIZE));
+    const auto mask      = page_size ? page_size - 1 : std::uintptr_t{4095};
+    const auto begin     = reinterpret_cast<std::uintptr_t>(address) & ~mask;
+    const auto end       = reinterpret_cast<std::uintptr_t>(address) + bytes;
+    (void)::madvise(reinterpret_cast<void*>(begin), end - begin, MADV_WILLNEED);
 }
 
 } // namespace ninfer::io

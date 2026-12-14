@@ -30,6 +30,21 @@ void selection() {
     }
 }
 
+void hybrid_and_core_zero() {
+    const CpuTopologyInfo hybrid{.processors = {
+                                     {0, 0, 0, 1},
+                                     {1, 0, 0, 1},
+                                     {2, 1, 0, 0},
+                                     {3, 2, 0, 0},
+                                     {4, 3, 1, 1},
+                                 }};
+    require(cpu_worker_order(hybrid) == CpuAffinity({0, 4, 2, 3}), "P-core efficiency ordering");
+    require(exclude_core_zero(cpu_worker_order(hybrid), hybrid) == CpuAffinity({4, 2, 3}),
+            "core 0 SMT siblings excluded");
+    require(parse_cpu_cores("2,4-6,10") == CpuAffinity({2, 4, 5, 6, 10}), "parse_cpu_cores");
+    (void)exempt_process_from_power_throttling();
+}
+
 void affinity() {
     CpuTopology topology;
     const auto original = current_thread_affinity(topology);
@@ -77,6 +92,7 @@ void startup() {
 int main() {
     try {
         selection();
+        hybrid_and_core_zero();
         affinity();
         startup();
         std::cout << "OK CPU system\n";

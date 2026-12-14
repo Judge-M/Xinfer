@@ -47,6 +47,39 @@ private:
     FileView view_;
 };
 
+// One read-only zero-copy memory mapping of an entire regular file.
+class MappedFile {
+public:
+    MappedFile() noexcept = default;
+    explicit MappedFile(const std::filesystem::path& path);
+    ~MappedFile();
+    MappedFile(MappedFile&&) noexcept;
+    MappedFile& operator=(MappedFile&&) noexcept;
+    MappedFile(const MappedFile&)            = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+
+    [[nodiscard]] std::span<const std::byte> span() const noexcept { return {data_, bytes_}; }
+
+    [[nodiscard]] const std::byte* data() const noexcept { return data_; }
+
+    [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
+
+private:
+    void close() noexcept;
+
+    const std::byte* data_ = nullptr;
+    std::size_t bytes_     = 0;
+#if defined(_WIN32)
+    std::intptr_t file_handle_    = -1;
+    std::intptr_t mapping_handle_ = -1;
+#else
+    int descriptor_ = -1;
+#endif
+};
+
+// Best-effort OS page-cache prefetch for a virtual address range (used on file-mapped offload).
+void prefetch_memory(const void* address, std::size_t bytes) noexcept;
+
 struct DirectReadWindow {
     std::uint64_t offset;
     std::size_t bytes;

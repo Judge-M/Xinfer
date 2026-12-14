@@ -3,8 +3,18 @@
 #include "core/memory.h"
 
 #include <cstddef>
+#include <cstdint>
 
 namespace ninfer {
+
+struct HostLargePageStatus {
+    bool attempted          = false;
+    bool granted            = false;
+    std::size_t page_bytes  = 0;
+    unsigned long error     = 0;
+};
+
+[[nodiscard]] HostLargePageStatus host_large_page_status() noexcept;
 
 class HostBuffer {
 public:
@@ -29,9 +39,13 @@ public:
     [[nodiscard]] ConstMemorySpan span() const noexcept { return {data_, bytes_, device()}; }
 
 private:
+    enum class Kind : std::uint8_t { None, Virtual, LargePages, AlignedHeap };
+
     void* data_            = nullptr;
     std::size_t bytes_     = 0;
     std::size_t alignment_ = 256;
+    std::size_t raised_ws_ = 0;
+    Kind kind_             = Kind::None;
 };
 
 // Owns CUDA registration, not the Host allocation. The caller finishes all uses

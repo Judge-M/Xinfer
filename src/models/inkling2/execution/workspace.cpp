@@ -28,7 +28,8 @@ void scratch(WorkspaceLayoutBuilder& a, std::size_t bytes) {
 }
 
 std::size_t main_body_bytes(const ModelProfile& p, const ExecutionShape& s, int min_width,
-                            int max_width, int batch, int sm_count, bool ragged) {
+                            int max_width, int batch, int sm_count, bool ragged,
+                            const moe::Plan* offload) {
     WorkspaceLayoutBuilder a;
     const auto& c           = p.config.text;
     const int h             = dimension(c.hidden);
@@ -101,13 +102,17 @@ std::size_t main_body_bytes(const ModelProfile& p, const ExecutionShape& s, int 
                                    h, dimension(c.loop->gate_rank), 1, min_col, max_col));
                 }
                 (void)a.alloc(DType::BF16, {h, max_col});
-                auto moe_scope = a.scope();
-                (void)workspace::moe(a, c, max_col);
-                scratch(a, ops::topk_sigmoid_route_workspace_capacity_bytes(mp.routing, min_col,
-                                                                            max_col));
-                scratch(a, ops::routed_swiglu_workspace_capacity_bytes(
-                               mp.routed, mp.subset, DType::BF16, ops::MoeEpilogue::Write, min_col,
-                               max_col));
+                if (offload) {
+                    scratch(a, offload->workspace_bytes(mp.bank, min_col, max_col, !ragged));
+                } else {
+                    auto moe_scope = a.scope();
+                    (void)workspace::moe(a, c, max_col);
+                    scratch(a, ops::topk_sigmoid_route_workspace_capacity_bytes(mp.routing, min_col,
+                                                                                max_col));
+                    scratch(a, ops::routed_swiglu_workspace_capacity_bytes(
+                                   mp.routed, mp.subset, DType::BF16, ops::MoeEpilogue::Write,
+                                   min_col, max_col));
+                }
             }
         }
     }
@@ -117,15 +122,16 @@ std::size_t main_body_bytes(const ModelProfile& p, const ExecutionShape& s, int 
 } // namespace
 
 WorkspacePlan plan_workspace(const ModelProfile& p, const ExecutionShape& s,
-                             std::int32_t sm_count, std::size_t vision_memory_budget) {
+                             std::int32_t sm_count, std::size_t vision_memory_budget,
+                             const moe::Plan* offload) {
     WorkspacePlan out;
     const int chunk = dimension(s.prefill_chunk);
-    out.prefill     = main_body_bytes(p, s, 1, chunk, 1, sm_count, /*ragged=*/true);
+    out.prefill     = main_body_bytes(p, s, 1, chunk, 1, sm_count, /*ragged=*/true, offload);
 
     for (std::uint32_t b = 1; b <= s.max_concurrency; ++b) {
         const int batch = dimension(b);
-        out.ordinary =
-            std::max(out.ordinary, main_body_bytes(p, s, 1, 1, batch, sm_count, /*ragged=*/false));
+        out.ordinary    = std::max(
+            out.ordinary, main_body_bytes(p, s, 1, 1, batch, sm_count, /*ragged=*/false, offload));
     }
 
     const int head_cols =
@@ -162,8 +168,8 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const ExecutionShape& s,
                                         ops::CandidateFormat::Keys, false),
         });
         for (int b = 1; b <= batch; ++b) {
-            out.general_bytes =
-                std::max(out.general_bytes, main_body_bytes(p, s, 2, k + 1, b, sm_count, false));
+            out.general_bytes = std::max(
+                out.general_bytes, main_body_bytes(p, s, 2, k + 1, b, sm_count, false, offload));
             for (int steps = 1; steps <= k; ++steps)
                 out.general_bytes =
                     std::max(out.general_bytes, dspark_proposal_bytes(p, b, steps, buckets));

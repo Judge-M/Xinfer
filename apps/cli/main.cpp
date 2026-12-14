@@ -7,6 +7,7 @@
 #include "product/speculative_options.h"
 
 #include "ninfer/engine.h"
+#include "core/cpu/system.h"
 #include "product/statistics.h"
 
 #include <algorithm>
@@ -257,6 +258,7 @@ void print_generation_summary(const ninfer::GenerationResult& result,
 } // namespace
 
 int main(int argc, char** argv) {
+    (void)ninfer::exempt_process_from_power_throttling();
     ninfer::product::CliOptions cli;
     try {
         cli = ninfer::product::parse_cli_options(argc, argv);

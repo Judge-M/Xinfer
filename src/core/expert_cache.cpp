@@ -2,6 +2,7 @@
 
 #include "core/buffer.h"
 #include "core/transfer.h"
+#include "core/vmm_buffer.h"
 
 #include <algorithm>
 #include <array>
@@ -177,6 +178,9 @@ struct ExpertCache::Impl {
     ExpertCacheRequirements requirements;
     CudaExecutionView transfer;
     DeviceBuffer pool, offsets, divisors;
+    VmmBuffer vmm_pool;
+    bool use_vmm = false;
+    bool calibration_zeroed = false;
     std::vector<ExpertBankDeviceView> views;
     std::vector<Entry> entries;
     std::vector<std::unique_ptr<Slot>> slots;
@@ -188,13 +192,40 @@ struct ExpertCache::Impl {
     bool has_unpinned_source = false;
     bool failed              = false;
 
+    void* pool_data() noexcept { return use_vmm ? vmm_pool.data() : pool.data(); }
+    const void* pool_data() const noexcept { return use_vmm ? vmm_pool.data() : pool.data(); }
+    MemorySpan pool_span() noexcept { return use_vmm ? vmm_pool.span() : pool.span(); }
+    std::size_t pool_capacity() const noexcept {
+        return requirements.config.capacity_bytes;
+    }
+    std::size_t pool_mapped() const noexcept {
+        return use_vmm ? std::min(pool_capacity(), vmm_pool.mapped_size()) : pool.size();
+    }
+
+    static bool should_use_vmm(const ExpertCacheRequirements& req, const DeviceContext& ctx) noexcept {
+        return req.config.elastic_vram && req.config.capacity_bytes > 0 &&
+               VmmBuffer::is_supported(ctx.device());
+    }
+
+    static std::size_t vmm_segment_size(const ExpertCacheRequirements& req) noexcept {
+        return req.config.elastic_segment_bytes ? req.config.elastic_segment_bytes
+                                                : (32ULL << 20);
+    }
+
     Impl(std::span<const ExpertBankSource> input, const ExpertCacheRequirements& req,
          const DeviceContext& ctx, CudaExecutionView upload, std::span<const ExpertPlacement> fixed)
         : sources(input.begin(), input.end()),
           requirements(describe_expert_cache(input, req.config)), transfer(upload),
-          pool(ctx.device(), requirements.config.capacity_bytes),
+          pool(should_use_vmm(requirements, ctx)
+                   ? DeviceBuffer{}
+                   : DeviceBuffer(ctx.device(), requirements.config.capacity_bytes)),
           offsets(ctx.device(), requirements.offset_bytes),
-          divisors(ctx.device(), requirements.divisor_bytes) {
+          divisors(ctx.device(), requirements.divisor_bytes),
+          vmm_pool(should_use_vmm(requirements, ctx)
+                       ? VmmBuffer(ctx.device(), requirements.config.capacity_bytes,
+                                   requirements.config.fixed_bytes, vmm_segment_size(requirements))
+                       : VmmBuffer{}),
+          use_vmm(should_use_vmm(requirements, ctx)) {
         for (std::size_t b = 0; b < sources.size(); ++b) {
             if (!requirements.banks[b].resident &&
                 (!sources[b].gate_up_upload.host.host_pinned ||
@@ -235,14 +266,14 @@ struct ExpertCache::Impl {
                 view.format      = matrix.layout.format;
                 view.layout      = matrix.layout.layout;
                 const auto plane = [&](const LayoutRegion& region) -> const std::byte* {
-                    return pool.data() && region.bytes
-                               ? static_cast<const std::byte*>(pool.data()) + region.offset
+                    return pool_data() && region.bytes
+                               ? static_cast<const std::byte*>(pool_data()) + region.offset
                                : nullptr;
                 };
                 view.codes           = plane(image.codes);
                 view.high            = plane(image.high);
                 view.scales          = plane(image.scales);
-                view.indexed_storage = pool.span();
+                view.indexed_storage = pool_span();
                 view.offsets =
                     static_cast<const std::uint64_t*>(layout.offsets.bind(offsets.span()).data);
                 if (divisor_region.bytes) {
@@ -374,11 +405,13 @@ struct ExpertCache::Impl {
 
     void replace(LayoutRegion region, std::span<const ExpertPlacement> placements,
                  bool initialize = false) {
-        if (region.offset % 256 || region.bytes % 256 || region.offset > pool.size() ||
-            region.bytes > pool.size() - region.offset ||
+        if (region.offset % 256 || region.bytes % 256 || region.offset > pool_capacity() ||
+            region.bytes > pool_capacity() - region.offset ||
             (!initialize && region.offset < requirements.config.fixed_bytes)) {
             throw std::invalid_argument("expert replacement requires a mutable aligned region");
         }
+        const auto end    = region.offset + region.bytes;
+        const auto mapped = pool_mapped();
         std::vector<std::pair<std::size_t, std::size_t>> targets;
         targets.reserve(placements.size());
         for (const auto& placement : placements) {
@@ -386,7 +419,9 @@ struct ExpertCache::Impl {
             if (!i || placement.offset % 256 || placement.offset > region.bytes ||
                 size(*i) > region.bytes - placement.offset)
                 throw std::invalid_argument("expert placement exceeds its region");
-            targets.emplace_back(*i, region.offset + placement.offset);
+            const auto abs_offset = region.offset + placement.offset;
+            if (!initialize && abs_offset + size(*i) > mapped) continue;
+            targets.emplace_back(*i, abs_offset);
         }
         std::sort(targets.begin(), targets.end());
         for (std::size_t n = 1; n < targets.size(); ++n) {
@@ -399,7 +434,6 @@ struct ExpertCache::Impl {
             if (targets[n - 1].second + size(targets[n - 1].first) > targets[n].second)
                 throw std::invalid_argument("expert placements overlap");
         }
-        const auto end = region.offset + region.bytes;
         std::vector<std::size_t> retired;
         for (std::size_t i = 0; i < entries.size(); ++i) {
             const auto& entry = entries[i];
@@ -490,8 +524,8 @@ struct ExpertCache::Impl {
                                 count);
                     return slot.data_staging_view.subspan(slot.payload_bytes, count);
                 }();
-                slot.data_copies.append(pool.span().subspan(entry.offset + target + from, count),
-                                        src_view);
+                slot.data_copies.append(
+                    pool_span().subspan(entry.offset + target + from, count), src_view);
                 entry.copied += count;
                 slot.payload_bytes += count;
             }
@@ -520,8 +554,8 @@ struct ExpertCache::Impl {
             const auto source_bytes      = (rows - 1) * stride + bytes;
             const auto destination_bytes = (rows - 1) * size(first) + bytes;
             copy_host_2d_async(
-                pool.span().subspan(entries[first].offset + target, destination_bytes), size(first),
-                source.subspan(offset, source_bytes), stride, bytes, rows, transfer);
+                pool_span().subspan(entries[first].offset + target, destination_bytes),
+                size(first), source.subspan(offset, source_bytes), stride, bytes, rows, transfer);
             ++counters.data_copy_calls;
         });
     }
@@ -573,6 +607,80 @@ struct ExpertCache::Impl {
             entry.ready_generation = slot.generation;
         }
         ++next_slot;
+    }
+
+    void mark_ready_for_calibration(LayoutRegion region,
+                                    std::span<const ExpertPlacement> placements) {
+        if (!calibration_zeroed && pool_mapped() > 0 && pool_data() != nullptr) {
+            cuda_check(cudaMemsetAsync(pool_data(), 0, pool_mapped(), transfer.stream()));
+            calibration_zeroed = true;
+        }
+        replace(region, placements, true);
+        if (placements.empty() || slots.empty()) return;
+        auto& slot = *slots[next_slot % slots.size()];
+        if (slot.pending) {
+            slot.done.synchronize();
+            slot.pending = false;
+        }
+        completed.clear();
+        for (const auto& placement : placements) {
+            if (auto i = index(placement.key)) {
+                entries[*i].copied = payload_size(*i);
+                completed.push_back(*i);
+            }
+        }
+        finish_upload(slot);
+    }
+
+    std::size_t shrink_elastic(std::size_t keep_bytes) {
+        if (!use_vmm) return pool.size();
+        (void)cudaStreamSynchronize(transfer.stream());
+        for (auto& use : uses) {
+            if (use->execution) (void)cudaStreamSynchronize(use->execution->stream());
+        }
+        reap();
+        const std::size_t floor = std::max(requirements.config.fixed_bytes, keep_bytes);
+        const std::size_t seg   = vmm_pool.segment_size();
+        std::size_t target_map  = pool_capacity();
+        if (floor < pool_capacity() && seg > 0) {
+            const std::size_t aligned_floor = ((floor + seg - 1) / seg) * seg;
+            target_map = std::min(pool_capacity(), std::max(vmm_pool.fixed_size(), aligned_floor));
+        }
+        ++writer_epoch;
+        bool any_retired = false;
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            auto& entry = entries[i];
+            if (entry.state == State::Absent || entry.offset + size(i) <= target_map) continue;
+            wait_readers(i);
+            counters.used_bytes -= size(i);
+            entry.state  = State::Absent;
+            entry.offset = absent;
+            entry.copied = 0;
+            entry.pins   = 0;
+            ++entry.generation;
+            mark_dirty(i);
+            std::erase(required, i);
+            std::erase(prefetch, i);
+            any_retired = true;
+        }
+        if (any_retired && !dirty.empty() && !slots.empty()) {
+            auto& slot = *slots[next_slot % slots.size()];
+            if (slot.pending) {
+                slot.done.synchronize();
+                slot.pending = false;
+            }
+            slot.payload_bytes = 0;
+            slot.data_copies.clear();
+            finish_upload(slot);
+            slot.done.synchronize();
+            reap();
+        }
+        return std::min(pool_capacity(), vmm_pool.shrink(floor));
+    }
+
+    std::size_t grow_elastic(std::size_t target_bytes) {
+        if (!use_vmm) return pool.size();
+        return std::min(pool_capacity(), vmm_pool.grow(target_bytes));
     }
 
     ExpertCacheProgress progress(ExpertUploadBudget budget) {
@@ -665,6 +773,13 @@ void ExpertCache::replace(LayoutRegion region, std::span<const ExpertPlacement> 
     impl_->healthy();
     outside_capture(impl_->transfer);
     impl_->replace(region, placements);
+}
+
+void ExpertCache::mark_ready_for_calibration(LayoutRegion region,
+                                             std::span<const ExpertPlacement> placements) {
+    impl_->healthy();
+    outside_capture(impl_->transfer);
+    impl_->mark_ready_for_calibration(region, placements);
 }
 
 void ExpertCache::prepare(const ExpertCacheRequest& request) {
@@ -798,6 +913,24 @@ const ExpertBankDeviceView& ExpertCache::view(ExpertBankId bank) const {
 
 std::uint64_t ExpertCache::uploaded_bytes() const noexcept { return impl_->counters.data_bytes; }
 
+bool ExpertCache::elastic() const noexcept { return impl_->use_vmm; }
+
+std::size_t ExpertCache::capacity_bytes() const noexcept { return impl_->pool_capacity(); }
+
+std::size_t ExpertCache::mapped_bytes() const noexcept { return impl_->pool_mapped(); }
+
+std::size_t ExpertCache::shrink_elastic(std::size_t keep_bytes) {
+    impl_->healthy();
+    outside_capture(impl_->transfer);
+    return impl_->shrink_elastic(keep_bytes);
+}
+
+std::size_t ExpertCache::grow_elastic(std::size_t target_bytes) {
+    impl_->healthy();
+    outside_capture(impl_->transfer);
+    return impl_->grow_elastic(target_bytes);
+}
+
 ExpertCacheUsage ExpertCache::usage() const {
     impl_->reap();
     auto out = impl_->counters;
@@ -816,6 +949,10 @@ ExpertCacheUsage ExpertCache::usage() const {
             ++out.ready_experts_per_bank[impl_->entries[i].key.bank.index];
         }
     }
+    out.elastic        = impl_->use_vmm;
+    out.capacity_bytes = impl_->pool_capacity();
+    out.mapped_bytes   = impl_->pool_mapped();
+    out.fixed_bytes    = impl_->requirements.config.fixed_bytes;
     return out;
 }
 

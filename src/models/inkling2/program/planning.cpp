@@ -78,8 +78,10 @@ context::ContextDirectorySpec schema(const ExecutionPlan& p, std::size_t capacit
 } // namespace
 
 std::size_t ExecutionPlan::pinned_bytes() const {
+    const auto expert =
+        moe ? moe->description().bridge_pinned_bytes + moe->description().cpu_workspace_bytes : 0;
     return frame.host_ingress.bytes + frame.sampling_ingress.bytes + pinned_output_bytes +
-           2 * mapping_elements * sizeof(std::int64_t) + pinned_context_counts_bytes() +
+           2 * mapping_elements * sizeof(std::int64_t) + pinned_context_counts_bytes() + expert +
            (workspace.vision ? workspace.vision->encoder.host_staging_bytes : 0);
 }
 
@@ -88,7 +90,8 @@ std::size_t ExecutionPlan::pinned_context_counts_bytes() const {
 }
 
 std::size_t ExecutionPlan::fixed_device_bytes() const {
-    return fixed_bytes + workspace.bytes + (workspace.vision ? workspace.vision->output_bytes : 0);
+    return fixed_bytes + workspace.bytes + (workspace.vision ? workspace.vision->output_bytes : 0) +
+           (moe ? moe->description().device_bytes : 0);
 }
 
 std::size_t ExecutionPlan::device_bytes() const {
@@ -101,21 +104,26 @@ std::size_t ExecutionPlan::reservation_bytes() const {
 
 ExecutionPlan plan_execution(std::shared_ptr<const execution::ModelProfile> profile,
                              const EngineOptions& o, std::int32_t sm_count,
-                             BatchExecutionSpec batches) {
+                             BatchExecutionSpec batches, std::shared_ptr<const moe::Plan> moe,
+                             bool graph_probe, bool narrow_dspark) {
     if (!profile)
         throw std::invalid_argument("Inkling2 execution planning requires its weight profile");
     ExecutionPlan out;
-    out.profile = std::move(profile);
-    out.shape   = make_shape(*out.profile, o);
-    out.batches = std::make_shared<const BatchExecutionPlan>(std::move(batches));
+    out.profile     = std::move(profile);
+    out.shape       = make_shape(*out.profile, o);
+    out.shape.narrow_dspark_targets = narrow_dspark;
+    out.batches     = std::make_shared<const BatchExecutionPlan>(std::move(batches));
+    out.moe                  = std::move(moe);
+    out.graph_probe          = graph_probe;
+    out.checkpoint_interval  = o.context_cache.checkpoint_interval;
     if (out.batches->resident_capacity() != out.shape.max_concurrency ||
         out.batches->attention_owners() != 1)
         throw std::invalid_argument("Inkling2 batch plan differs from its execution resources");
     out.decode_routes  = make_decode_routes(out.shape, *out.batches);
     out.use_cuda_graph = !out.batches->graph_rows().empty();
     out.state          = plan_state(*out.profile, out.shape.swa_kv_storage);
-    out.workspace =
-        execution::plan_workspace(*out.profile, out.shape, sm_count, o.vision_memory_budget_bytes);
+    out.workspace      = execution::plan_workspace(*out.profile, out.shape, sm_count,
+                                                   o.vision_memory_budget_bytes, out.moe.get());
 
     const auto& c = out.profile->config.text;
     LayoutBuilder b;

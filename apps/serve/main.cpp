@@ -4,6 +4,7 @@
 #include "serve/generation_service.h"
 #include "serve/http_server.h"
 #include "product/config/options.h"
+#include "core/cpu/system.h"
 
 #include <spdlog/logger.h>
 
@@ -28,6 +29,7 @@ void handle_signal(int) { g_stop_requested.store(true, std::memory_order_relaxed
 } // namespace
 
 int main(int argc, char** argv) {
+    (void)ninfer::exempt_process_from_power_throttling();
     ninfer::product::ServeOptions options;
     try {
         options = ninfer::product::parse_serve_options(argc, argv);

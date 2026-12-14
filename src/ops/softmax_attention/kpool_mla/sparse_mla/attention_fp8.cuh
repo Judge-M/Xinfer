@@ -37,7 +37,8 @@ struct MlaFp8Storage {
 template <int Tokens, int HeadGroups>
 __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void NINFER_MLA_KERNEL(
     mla_attention_fp8_kernel)(const __grid_constant__ NINFER_MLA_ARGUMENTS a,
-                              const __grid_constant__ CUtensorMap map) {
+                              NINFER_TMA_PARAM(CUtensorMap) map_param) {
+    const auto& map = ninfer::deref_tma(map_param);
     constexpr int Parts = 2, Threads = 64 * HeadGroups;
     constexpr int Chunk = Tokens == 64 ? 32 : Tokens;
     const int local = blockIdx.x / (4 / HeadGroups), split = blockIdx.y;
@@ -167,6 +168,7 @@ __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void NINF
     float acc[32][4]{};
     OnlineSoftmaxRow state[2];
     const float scale = a.scale * common::kLog2E;
+    if (tid < Chunk / 4) ninfer::acquire_staged_maps(&map);
     stage(start, 0);
     if constexpr (Tokens == 64) stage(start + Chunk, 1);
     for (int k0 = start, iteration = 0; k0 < stop; k0 += Tokens, ++iteration) {

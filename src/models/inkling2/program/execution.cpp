@@ -86,14 +86,30 @@ void RankProgramImpl::forward() {
                 resources.plan.decode_routes->select_route(f.physical.shape, shape.speculative, 0);
             const auto bucket =
                 ops::select_context_bucket(std::max(1U, f.batch.max_visible_tokens));
-            const bool device_decision = do_sample && f.decision.has_value();
+            const bool split = graphs->topology() == ProposalTopology::SplitProposal;
+            const bool device_decision = !split && do_sample && f.decision.has_value();
             if (device_decision) upload_sampling();
             (void)graphs->start_target(
-                *f.graph_route, {.bucket = bucket, .head = do_sample, .decision = device_decision});
+                *f.graph_route,
+                {.bucket        = bucket,
+                 .head          = do_sample,
+                 .active_tokens = static_cast<std::int32_t>(f.batch.active_tokens),
+                 .decision      = device_decision});
+            if (split) {
+                f.phase = ComputePhase::AwaitTargetGraph;
+                advance_target_graph();
+                return;
+            }
             if (device_decision) {
                 await_result();
                 return;
             }
+        } else if (resources.experts) {
+            begin_target(f.batch, /*capture=*/false);
+            start_text_run(TextRunMode::OrdinaryDecode, f.batch, target_update(f.batch),
+                           target_hidden(f.batch), do_sample);
+            advance_text_run();
+            return;
         } else {
             execute_target(f.batch, do_sample);
         }
@@ -113,6 +129,13 @@ void RankProgramImpl::forward() {
                           : std::nullopt;
     f.timed_prefill = f.sequence && prefill_timer.has_value();
     if (f.timed_prefill) prefill_timer->start();
+    if (resources.experts) {
+        start_text_run(TextRunMode::Sequence, f.batch,
+                       execution::PackedPrefillUpdate{f.sequence_ragged}, f.hidden, false,
+                       std::move(visual));
+        advance_text_run();
+        return;
+    }
     main_forward(f.batch, execution::PackedPrefillUpdate{f.sequence_ragged}, f.hidden, {},
                  std::move(visual));
     {
@@ -143,6 +166,11 @@ void RankProgramImpl::forward_packed_prefill(const ForwardWork& work) {
         f.hidden        = resources.tensor(frame.prefill_hidden).slice(1, 0, f.tokens);
         f.timed_prefill = prefill_timer.has_value();
         if (f.timed_prefill) prefill_timer->start();
+        if (resources.experts) {
+            start_text_run(TextRunMode::PackedPrefill, f.batch, packed.update, f.hidden, false);
+            advance_text_run();
+            return;
+        }
         main_forward(f.batch, packed.update, f.hidden);
         ops::scatter_ragged_last_columns(f.hidden, packed.update.ragged,
                                          resources.states.hidden(f.batch.destination_offsets),
@@ -165,8 +193,29 @@ void RankProgramImpl::forward_packed_prefill(const ForwardWork& work) {
 
 execution::TextRun RankProgramImpl::text_run(const execution::BatchView& call,
                                              execution::StateUpdate update) {
-    return execution::TextRun(parameters, {resources.workspace, {resources.states, resources.main}},
-                              call, std::move(update), cuda);
+    return execution::TextRun(
+        parameters,
+        {resources.workspace, {resources.states, resources.main}, resources.experts.get()},
+        call, std::move(update), cuda);
+}
+
+void RankProgramImpl::finish_main_forward(const execution::BatchView& call, bool ragged,
+                                          const Tensor& aux) {
+    if (ragged && parameters.dspark) {
+        const auto& seq = std::get_if<ForwardWork>(&compute->request.work.operation) &&
+                                  compute->packed
+                              ? compute->packed->update.ragged
+                              : compute->sequence_ragged;
+        const auto meta = prepare_dspark_ragged(seq);
+        execution::dspark_append_context(parameters, dspark_execution(), call, aux, meta, cuda);
+    } else if (parameters.dspark && call.tokens == 1) {
+        const auto e = dspark_execution();
+        execution::dspark_append_context(parameters, e, call, aux, call.valid_columns, cuda);
+        auto scope = e.arena.scope();
+        auto frnn  = e.arena.alloc(DType::BF16, {aux.ne[0], call.rows});
+        execution::dspark_mix_frnn(parameters, aux, frnn, cuda);
+        ops::scatter(frnn, e.states.dspark_f_rnn(call.destination_offsets), call.live_rows, cuda);
+    }
 }
 
 void RankProgramImpl::main_forward(const execution::BatchView& call, execution::StateUpdate update,
@@ -190,6 +239,118 @@ void RankProgramImpl::main_forward(const execution::BatchView& call, execution::
         auto frnn  = e.arena.alloc(DType::BF16, {aux.ne[0], call.rows});
         execution::dspark_mix_frnn(parameters, aux, frnn, cuda);
         ops::scatter(frnn, e.states.dspark_f_rnn(call.destination_offsets), call.live_rows, cuda);
+    }
+}
+
+void RankProgramImpl::start_text_run(TextRunMode mode, const execution::BatchView& call,
+                                     execution::StateUpdate update, Tensor hidden, bool head,
+                                     std::optional<models::vision::EmbeddingView> visual) {
+    auto& f           = *compute;
+    f.text_mode       = mode;
+    f.text_head       = head;
+    const bool ragged = std::holds_alternative<execution::PackedPrefillUpdate>(update);
+    f.target_aux      = target_aux(call, ragged);
+    f.hidden          = hidden;
+    f.text_run = std::make_unique<execution::TextRun>(text_run(call, std::move(update)));
+    f.text_run->stem(std::move(visual));
+    f.text_run->begin_forward(f.hidden, f.target_aux);
+    f.phase = ComputePhase::AwaitTextRun;
+}
+
+void RankProgramImpl::advance_text_run() {
+    auto& f = *compute;
+    if (!f.text_run->advance_visit()) return;
+    f.text_run.reset();
+    finish_text_run();
+}
+
+void RankProgramImpl::finish_text_run() {
+    auto& f           = *compute;
+    const bool ragged = f.text_mode == TextRunMode::Sequence ||
+                        f.text_mode == TextRunMode::PackedPrefill;
+    finish_main_forward(f.batch, ragged, f.target_aux);
+
+    switch (f.text_mode) {
+    case TextRunMode::OrdinaryDecode:
+    case TextRunMode::SpeculativeVerify: {
+        if (f.batch.tokens == 1)
+            ops::scatter(f.hidden.view({f.hidden.ne[0], f.batch.rows}),
+                         resources.states.hidden(f.batch.destination_offsets), f.batch.live_rows,
+                         cuda);
+        if (f.text_head)
+            project_head(f.hidden.view({f.hidden.ne[0], f.batch.tokens * f.batch.rows}));
+        timer.end_target();
+        f.head_ready         = f.text_head;
+        const auto* forward  = std::get_if<ForwardWork>(&f.request.work.operation);
+        const bool do_sample = f.text_mode == TextRunMode::SpeculativeVerify ||
+                               (forward && forward->sample != SampleKind::None);
+        if (do_sample) {
+            f.phase = ComputePhase::Decision;
+            decide();
+        } else {
+            timer.record_result();
+            compute_done.record(cuda.stream());
+            f.phase = ComputePhase::AwaitForward;
+        }
+        break;
+    }
+    case TextRunMode::Sequence: {
+        const auto& row0 = f.window ? *f.window : work_rows(f.request.work).front();
+        auto last         = f.hidden.slice(1, static_cast<std::int32_t>(f.tokens) - 1, 1);
+        const auto offset = row0.states.at(parameters.profile->local.rank).destination;
+        auto destination  = resources.states.hidden(offset);
+        copy_bytes_async({destination.data, destination.bytes(), cuda.device()},
+                         {last.data, last.bytes(), cuda.device()}, cuda);
+        if (f.timed_prefill) prefill_timer->record_stop();
+        const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
+        if (forward && forward->sample != SampleKind::None) {
+            f.phase = ComputePhase::Decision;
+            decide();
+        } else {
+            timer.record_result();
+            compute_done.record(cuda.stream());
+            f.phase = ComputePhase::AwaitForward;
+        }
+        break;
+    }
+    case TextRunMode::PackedPrefill: {
+        ops::scatter_ragged_last_columns(f.hidden, f.packed->update.ragged,
+                                         resources.states.hidden(f.batch.destination_offsets),
+                                         cuda);
+        if (f.timed_prefill) prefill_timer->record_stop();
+        const int sampled = extent(f.packed->sampled_members.size());
+        if (sampled) {
+            f.sampled_hidden = resources.packed(
+                frame.pending_hidden,
+                {dimension(parameters.profile->config.text.hidden), sampled});
+            ops::gather(resources.states.hidden(row(frame.packed.sampled_offsets, sampled)),
+                        row(frame.rows.live_rows, sampled), f.sampled_hidden, cuda);
+            f.phase = ComputePhase::Decision;
+            decide();
+        } else {
+            timer.record_result();
+            compute_done.record(cuda.stream());
+            f.phase = ComputePhase::AwaitForward;
+        }
+        break;
+    }
+    }
+}
+
+void RankProgramImpl::advance_target_graph() {
+    auto& f = *compute;
+    if (graphs->target(*f.graph_route).poll() != TargetProgress::Complete) return;
+    const auto* forward  = std::get_if<ForwardWork>(&f.request.work.operation);
+    const bool do_spec   = std::holds_alternative<SpeculativeWork>(f.request.work.operation);
+    const bool do_sample = do_spec || (forward && forward->sample != SampleKind::None);
+    f.head_ready         = do_sample;
+    if (do_sample) {
+        f.phase = ComputePhase::Decision;
+        decide();
+    } else {
+        timer.record_result();
+        compute_done.record(cuda.stream());
+        f.phase = ComputePhase::AwaitForward;
     }
 }
 
@@ -327,6 +488,12 @@ void RankProgramImpl::advance_compute() {
     switch (f.phase) {
     case ComputePhase::Forward:
         forward();
+        break;
+    case ComputePhase::AwaitTargetGraph:
+        advance_target_graph();
+        break;
+    case ComputePhase::AwaitTextRun:
+        advance_text_run();
         break;
     case ComputePhase::AwaitForward:
         if (compute_done.ready()) finish_forward();

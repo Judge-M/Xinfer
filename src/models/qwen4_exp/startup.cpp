@@ -6,7 +6,8 @@
 namespace ninfer::models::qwen4_exp {
 Startup::Startup(const artifact::Reader& definition_source, const artifact::Reader& rank_source,
                  const EngineOptions& options, Device device)
-    : reader_(rank_source), definition_(read_definition(definition_source, load_options(options))) {
+    : reader_(rank_source), definition_(read_definition(definition_source, load_options(options))),
+      embedding_host_(options.embedding_host) {
     if (options.deployment) {
         const auto parallel = plan_parallel(*definition_, *options.deployment);
         if (parallel.ranks.size() != 1)
@@ -16,17 +17,18 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
         options.max_concurrency, 1,
         options.use_cuda_graph && options.purpose == EnginePurpose::Generation));
     profile       = execution::describe_model(*definition_);
-    auto resident = resolve_load(reader_, definition_, device);
+    auto resident = resolve_load(reader_, definition_, device, {}, table_, embedding_host_);
     table_        = resident.ple_table_owner();
     placements_.push_back({WeightPlacement::Resident,
                            resident.materialization().device_capacity_bytes,
-                           resident.materialization().host_capacity_bytes});
+                           resident.materialization().resident_host_capacity_bytes});
     offload_ = describe_moe_plan(*profile, options.moe);
     if (offload_) {
-        const auto host = resolve_load(reader_, definition_, device, Device::cpu(), table_);
+        const auto host =
+            resolve_load(reader_, definition_, device, Device::cpu(), table_, embedding_host_);
         placements_.push_back({WeightPlacement::HostExperts,
                                host.materialization().device_capacity_bytes,
-                               host.materialization().host_capacity_bytes});
+                               host.materialization().resident_host_capacity_bytes});
     }
 }
 
@@ -36,7 +38,8 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
     const bool host = placement == WeightPlacement::HostExperts;
     if (host && !offload_) return {};
     auto planned = plan_execution(profile, table_->geometry(), options, batches_, device, available,
-                                  host ? offload_ : nullptr, true, available_host_bytes);
+                                  host ? offload_ : nullptr, true, available_host_bytes,
+                                  definition_->artifact_id());
     if (!planned) return {};
     const auto capacity = planned->capacity;
     const auto chunk    = planned->shape.prefill_chunk;
@@ -48,7 +51,8 @@ std::unique_ptr<ModelShard> Startup::materialize(DeviceContext& device, WeightPl
                                                  const StartupObserver& observer) {
     auto resolved = resolve_load(
         reader_, definition_, device.device(),
-        placement == WeightPlacement::HostExperts ? Device::cpu() : device.device(), table_);
+        placement == WeightPlacement::HostExperts ? Device::cpu() : device.device(), table_,
+        embedding_host_);
     return materialize_model(std::move(resolved), device, &observer);
 }
 

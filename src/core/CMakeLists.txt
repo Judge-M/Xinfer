@@ -51,6 +51,7 @@ add_library(ninfer_core ${_ninfer_core_lib_type}
   weight_view.cpp
   weight_bank.cpp
   expert_cache.cpp
+  vmm_buffer.cpp
   decode_graph.cpp
   decode_graph.cu
 )

@@ -11,6 +11,7 @@ namespace {
 
 void check(cudaError_t error, const char* operation) {
     if (error != cudaSuccess) {
+        (void)cudaGetLastError();
         throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(error));
     }
 }

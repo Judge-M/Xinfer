@@ -15,7 +15,9 @@ class GraphInputs;
 
 enum class ComputePhase {
     Forward,
+    MainLayers,
     AwaitForward,
+    AwaitTargetGraph,
     Decision,
     AwaitResult,
     Score,
@@ -53,6 +55,15 @@ struct ComputeFrame {
     bool sequence = false, timed_prefill = false, counts_pending = false;
     bool head_ready     = false;
     bool release_vision = false;
+    std::unique_ptr<execution::TextRun> main_run;
+    std::uint32_t main_layer = 0;
+    Tensor main_output;
+    std::optional<models::vision::EmbeddingView> main_visual;
+    bool main_packed         = false;
+    bool main_target         = false;
+    bool main_sample         = false;
+    bool main_forced_control = false;
+    bool main_mixer_done     = false;
 
     [[nodiscard]] std::span<const std::uint32_t> sampling_members() const noexcept {
         return packed ? packed->sampled_members : physical.members;
@@ -100,7 +111,14 @@ public:
     [[nodiscard]] execution::StateUpdate target_update(int width);
     void target_forward(const execution::BatchView&, Tensor hidden, bool forced_control,
                         const execution::MlaSubmit& = {});
-    [[nodiscard]] execution::TextRun text_run(const execution::BatchView&, execution::StateUpdate);
+    [[nodiscard]] execution::TextRun text_run(const execution::BatchView&, execution::StateUpdate,
+                                              bool with_experts = true);
+    [[nodiscard]] std::int32_t active_tokens(const execution::BatchView&) const noexcept;
+    void start_main_layers(const execution::BatchView&, execution::StateUpdate, Tensor hidden,
+                           std::optional<models::vision::EmbeddingView>, bool packed, bool target,
+                           bool sample, bool forced_control);
+    void advance_main_layers();
+    void after_main_layers();
     [[nodiscard]] execution::MtpRun mtp_run(std::uint32_t step, const execution::BatchView&);
     [[nodiscard]] execution::MlaSelection mtp_selection(std::uint32_t step, int local);
     void copy_result(int rows, bool verify, SampleKind kind = SampleKind::NextToken);

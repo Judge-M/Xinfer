@@ -5,6 +5,7 @@
 #include "models/inkling2/work.h"
 
 #include <algorithm>
+#include <numeric>
 #include <stdexcept>
 
 namespace ninfer::models::inkling2 {
@@ -16,6 +17,55 @@ bool can_narrow_dspark_targets(const EngineOptions& options) noexcept {
            options.speculative.length_policy == SpeculativeLengthPolicy::Adaptive &&
            options.speculative.draft_tokens >= 2;
 }
+
+std::vector<std::uint32_t> target_widths_for(const EngineOptions& options) {
+    if (!can_narrow_dspark_targets(options)) return {};
+    std::vector<std::uint32_t> widths;
+    for (const auto width : {2U, 4U})
+        if (width <= options.speculative.draft_tokens) widths.push_back(width);
+    widths.push_back(options.speculative.draft_tokens + 1);
+    return widths;
+}
+
+std::shared_ptr<const moe::Plan> describe_moe_plan(const ModelDefinition& source,
+                                                   const execution::ModelProfile& profile) {
+    std::vector<ExpertBankCacheSpec> banks;
+    banks.reserve(source.expert_banks().size());
+    for (const auto& bank : source.expert_banks())
+        banks.push_back({bank.gate_up.layout, bank.down.layout, /*resident=*/false});
+
+    std::vector<moe::LayerSpec> layers;
+    layers.reserve(profile.text.layers.size());
+    for (const auto& lp : profile.text.layers) {
+        const auto& mp = lp.moe_passes.at(0);
+        moe::LayerSpec spec{
+            .bank            = mp.bank,
+            .profile         = {mp.routed, {}},
+            .epilogue        = ops::MoeEpilogue::Write,
+            .hybrid          = {64, 15},
+            .sigmoid_routing = mp.routing,
+        };
+        spec.priority.resize(mp.routed.experts);
+        std::iota(spec.priority.begin(), spec.priority.end(), 0U);
+        layers.push_back(std::move(spec));
+    }
+
+    std::vector<ExpertBankId> traversal;
+    traversal.reserve(profile.config.text.logical_layers.size());
+    for (const auto& logical : profile.config.text.logical_layers) {
+        traversal.push_back(profile.text.layers.at(logical.physical_layer)
+                                .moe_passes.at(logical.pass_index)
+                                .bank);
+    }
+    return moe::describe_plan(banks, layers, traversal);
+}
+
+BatchExecutionSpec batch_spec(const EngineOptions& options) {
+    return make_batch_execution_spec(
+        options.max_concurrency, 1,
+        options.use_cuda_graph && options.purpose == EnginePurpose::Generation);
+}
+
 } // namespace
 
 RankPreparation::RankPreparation(const artifact::Reader& reader, RankLoadRequest request,
@@ -201,13 +251,30 @@ Frontend create_frontend(const ModelDefinition& definition, const EngineOptions&
 }
 
 Startup::Startup(const artifact::Reader& reader, const artifact::Reader& rank,
-                 const EngineOptions& options, Device)
-    : definition_(read_definition(reader, load_options(options))) {
+                 const EngineOptions& options, Device device)
+    : reader_(reader), definition_(read_definition(reader, load_options(options))),
+      embedding_host_(options.embedding_host) {
     if (reader.artifact_id() != rank.artifact_id())
         throw artifact::ArtifactError("Inkling2 local artifact differs from coordinator");
     rank_ = options.deployment ? plan_parallel(*definition_, *options.deployment).ranks.at(0)
                                : plan_single_rank(*definition_);
     if (rank_.size != 1) throw std::invalid_argument("Inkling2 local startup requires one rank");
+
+    const auto resident = resolve_rank_load(reader_, definition_, rank_, device, device,
+                                            embedding_host_);
+    profile             = execution::describe_model(*definition_, resident.weight_data(),
+                                                    resident.expert_data(), resident.rank_plan());
+    offload_            = describe_moe_plan(*definition_, *profile);
+    placements_.push_back({WeightPlacement::Resident,
+                           resident.materialization().device_capacity_bytes,
+                           resident.materialization().resident_host_capacity_bytes});
+    if (offload_ && !offload_->description().layers.empty()) {
+        const auto host = resolve_rank_load(reader_, definition_, rank_, device, Device::cpu(),
+                                            embedding_host_);
+        placements_.push_back({WeightPlacement::HostExperts,
+                               host.materialization().device_capacity_bytes,
+                               host.materialization().resident_host_capacity_bytes});
+    }
 }
 
 Frontend Startup::frontend(const EngineOptions& options) const {
@@ -216,6 +283,109 @@ Frontend Startup::frontend(const EngineOptions& options) const {
 
 bool Startup::narrow_targets(const EngineOptions& options) const noexcept {
     return can_narrow_dspark_targets(options);
+}
+
+std::vector<std::uint32_t> Startup::narrow_target_widths(const EngineOptions& options,
+                                                         WeightPlacement) const {
+    return target_widths_for(options);
+}
+
+std::optional<Startup::ExecutionPlan>
+Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlacement placement,
+              std::size_t available, std::size_t available_host_bytes,
+              std::span<const std::uint32_t> target_widths) const {
+    const bool host_experts      = placement == WeightPlacement::HostExperts;
+    const auto& policy           = options.context_capacity;
+    constexpr bool shared_memory = NINFER_SHARED_PHYSICAL_MEMORY != 0;
+    const auto batches_spec      = batch_spec(options);
+    const bool narrow            = !target_widths.empty();
+    auto prototype               = host_experts ? offload_ : std::shared_ptr<const moe::Plan>{};
+
+    auto base = plan_execution(profile, options, device.multiprocessor_count(), batches_spec,
+                               prototype, /*graph_probe=*/false, narrow);
+    const auto base_capacity    = describe_execution_capacity(base);
+    const auto required_context = policy.mode == ContextCapacityMode::Explicit
+                                      ? runtime::ContextCapacity{policy.explicit_bytes}
+                                      : base_capacity.minimum_capacity();
+    const auto required_bytes   = base_capacity.reservation_bytes(required_context) +
+                                (shared_memory ? base_capacity.control_bytes(required_context) : 0);
+    if (required_bytes > available) return std::nullopt;
+
+    if (!host_experts) {
+        auto resolution = runtime::resolve_context_capacity(policy, base_capacity, available,
+                                                            available_host_bytes, shared_memory);
+        base.capacity   = resolution;
+        return Startup::ExecutionPlan{
+            std::move(base),
+            resolution,
+            placement,
+            base.shape.prefill_chunk,
+            {{target_widths.begin(), target_widths.end()}, {}},
+        };
+    }
+
+    const BatchExecutionPlan batches(batches_spec);
+    auto geometries = moe::decode_geometries(batches, options.speculative.draft_tokens + 1);
+    for (const auto width :
+         target_widths.first(target_widths.empty() ? 0 : target_widths.size() - 1)) {
+        for (const auto rows : batches.graph_rows())
+            geometries.push_back(moe::decode_geometry(batches, rows, width));
+    }
+    const auto max_tokens = std::max<std::int32_t>(
+        dimension(base.shape.prefill_chunk),
+        dimension((options.speculative.draft_tokens + 1U) * options.max_concurrency));
+    auto moe = offload_->resolve(
+        available - required_bytes, max_tokens, geometries, options.moe.cpu_workers,
+        options.moe.cpu_cores,
+        moe::make_schedule_runtime_options(options, definition_->artifact_id()));
+    if (!moe) return std::nullopt;
+
+    auto final_plan = plan_execution(profile, options, device.multiprocessor_count(), batches_spec,
+                                     moe, /*graph_probe=*/false, narrow);
+    const auto final_capacity = describe_execution_capacity(final_plan);
+    if (final_capacity.reservation_bytes(required_context) +
+            (shared_memory ? final_capacity.control_bytes(required_context) : 0) >
+        available)
+        return std::nullopt;
+
+    auto resolution     = runtime::resolve_context_capacity(policy, final_capacity, available,
+                                                            available_host_bytes, shared_memory);
+    final_plan.capacity = resolution;
+    return Startup::ExecutionPlan{
+        std::move(final_plan),
+        resolution,
+        placement,
+        final_plan.shape.prefill_chunk,
+        {{target_widths.begin(), target_widths.end()}, std::move(moe)},
+    };
+}
+
+std::size_t Startup::upper_context_bytes(DeviceContext& device, const EngineOptions& options,
+                                         const ExecutionPlan& candidate, std::size_t available,
+                                         std::size_t available_host_bytes) const {
+    const auto baseline =
+        plan(device, options, candidate.placement, available, available_host_bytes);
+    return baseline ? baseline->capacity.device_bytes : 0;
+}
+
+std::unique_ptr<ModelShard> Startup::materialize(DeviceContext& device, WeightPlacement placement,
+                                                 const StartupObserver& observer) {
+    auto resolved = resolve_rank_load(
+        reader_, definition_, rank_, device.device(),
+        placement == WeightPlacement::HostExperts ? Device::cpu() : device.device(),
+        embedding_host_);
+    return materialize_model(std::move(resolved), device, &observer);
+}
+
+GraphPreparationPlan Startup::graph_plan(const EngineOptions& options,
+                                         const ExecutionPreparation& prep) const {
+    return describe_graph_preparation(options, prep.moe.get(), prep.target_widths);
+}
+
+Startup::Calibration Startup::calibrate(const execution::Parameters& parameters,
+                                        DeviceContext& device, const EngineOptions& options,
+                                        const ExecutionPreparation& prep) const {
+    return calibrate_graphs(parameters, device, options, prep.moe, prep.target_widths);
 }
 
 std::unique_ptr<RankPreparation> Startup::preparation(const artifact::Reader& reader,
@@ -249,6 +419,13 @@ std::string Startup::prefill_signature(std::uint32_t chunk) const {
     return "inkling2:h=" + std::to_string(c.hidden) +
            ";logical=" + std::to_string(c.logical_layer_count()) +
            ";chunk=" + std::to_string(chunk);
+}
+
+std::string Startup::prefill_signature(const ExecutionPreparation& prep,
+                                       std::uint32_t chunk) const {
+    auto out = prefill_signature(chunk);
+    if (prep.moe) out += ";offload=" + std::to_string(prep.moe->description().cache_bytes);
+    return out;
 }
 
 } // namespace ninfer::models::inkling2

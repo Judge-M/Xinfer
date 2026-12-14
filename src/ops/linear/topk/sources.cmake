@@ -13,11 +13,14 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/q8/shapes/n248320_k5120/sliced.cu"
 )
 
-if(NINFER_TARGET STREQUAL "dgx_spark")
+if(NINFER_TARGET STREQUAL "dgx_spark" OR NINFER_TARGET STREQUAL "rtx5090")
   target_sources(ninfer_ops_non_rdc PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/keys/dgx_spark/bf16.cu"
-    "${CMAKE_CURRENT_LIST_DIR}/keys/dgx_spark/mxfp8.cu"
     "${CMAKE_CURRENT_LIST_DIR}/keys/dgx_spark/q4.cu")
+endif()
+if(NINFER_TARGET STREQUAL "dgx_spark")
+  target_sources(ninfer_ops_non_rdc PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/keys/dgx_spark/mxfp8.cu")
 endif()
 
 target_sources(ninfer_ops_non_rdc PRIVATE

@@ -8,15 +8,15 @@
 namespace ninfer::ops {
 namespace {
 constexpr const char* op = "kda_input_proj_conv";
-constexpr int channels   = detail::kda_input::kProjectionFeatures;
 constexpr int hidden     = detail::kda_input::kInputFeatures;
 
 void validate_profile(const LinearProfile& p) {
     const bool q8 = p.qtype == QType::Q8_G32_FP16 && p.layout == QuantLayout::RowSplit &&
-                    p.policy == LinearPolicy::A16Only;
+                    p.policy == LinearPolicy::A16Only && (p.n == 12288 || p.n == 24576);
     const bool mx = p.qtype == QType::MXFP8 && p.layout == QuantLayout::RowGroupScale &&
-                    (p.policy == LinearPolicy::A16Only || p.policy == LinearPolicy::AllowA8);
-    if ((!q8 && !mx) || p.n != channels || p.k != hidden)
+                    (p.policy == LinearPolicy::A16Only || p.policy == LinearPolicy::AllowA8) &&
+                    p.n == detail::kda_input::kProjectionFeatures;
+    if ((!q8 && !mx) || p.k != hidden)
         throw std::invalid_argument("KDA input: unsupported projection profile");
 }
 
@@ -29,13 +29,13 @@ std::size_t capacity(const LinearProfile& p, int batch, int first, int last, boo
     (void)Tensor::metadata(DType::BF16, {hidden, last, batch}).bytes();
     return p.qtype == QType::MXFP8
                ? detail::kda_input::mxfp8_workspace_capacity(batch, first, last, update, p.policy)
-               : detail::kda_input::workspace_capacity(batch, first, last, update);
+               : detail::kda_input::workspace_capacity(batch, first, last, update, p.n);
 }
 
 std::size_t ragged_capacity(const LinearProfile& p, int tokens, int segments) {
     return p.qtype == QType::MXFP8
                ? detail::kda_input::ragged_mxfp8_workspace(tokens, segments, p.policy).bytes
-               : detail::kda_input::ragged_q8_workspace(tokens, segments);
+               : detail::kda_input::ragged_q8_workspace(tokens, segments, p.n);
 }
 
 void execute(const Tensor& x, const SingleProjectionWeight& qkv, const Tensor& weights,
@@ -48,10 +48,12 @@ void execute(const Tensor& x, const SingleProjectionWeight& qkv, const Tensor& w
     const int tensor_batch = ragged ? 1 : batch;
     const auto profile     = linear_profile(qkv);
     if (packed) validate_profile(profile);
-    const auto bytes = packed ? ragged_capacity(profile, width, batch)
-                              : capacity(profile, batch, width, width, !records.data);
-    const auto& w    = qkv.weight;
-    const bool mx    = w.qtype == QType::MXFP8;
+    const auto bytes    = packed ? ragged_capacity(profile, width, batch)
+                                 : capacity(profile, batch, width, width, !records.data);
+    const auto& w       = qkv.weight;
+    const int channels  = w.n;
+    const int out_width = channels / 3;
+    const bool mx       = w.qtype == QType::MXFP8;
     common::operand::device(w.device, cuda.device(), op, "weight");
     common::operand::device(workspace.device(), cuda.device(), op, "workspace");
     if (!mx &&
@@ -79,7 +81,7 @@ void execute(const Tensor& x, const SingleProjectionWeight& qkv, const Tensor& w
     if (valid.data)
         common::operand::tensor(valid, DType::I32, {batch}, 4, op, "valid columns", cuda.device());
     for (const auto* t : {&out.query, &out.key, &out.value})
-        common::operand::tensor(*t, DType::BF16, {hidden, width, tensor_batch}, 16, op, "output",
+        common::operand::tensor(*t, DType::BF16, {out_width, width, tensor_batch}, 16, op, "output",
                                 cuda.device());
     if (records.data) {
         common::operand::tensor(records, DType::BF16, {channels, width, batch}, 16, op,
@@ -141,7 +143,8 @@ void execute(const Tensor& x, const SingleProjectionWeight& qkv, const Tensor& w
         batch,
         packed ? static_cast<const std::int32_t*>(ragged->cu_seqlens.data) : nullptr,
         packed ? static_cast<const std::int32_t*>(ragged->seq_lengths.data) : nullptr,
-        packed ? static_cast<const std::int32_t*>(ragged->token_to_seq.data) : nullptr};
+        packed ? static_cast<const std::int32_t*>(ragged->token_to_seq.data) : nullptr,
+        channels};
     const auto input = ragged && !packed ? x.view({hidden, width, 1}) : x;
     if (mx)
         detail::kda_input::launch_mxfp8(input, w, qkv.policy, a, scratch_data, cuda.stream());
@@ -169,7 +172,7 @@ std::size_t kda_input_proj_conv_update_ragged_workspace_capacity_bytes(
         const auto packed =
             p.qtype == QType::MXFP8
                 ? detail::kda_input::ragged_mxfp8_workspace(max_tokens, segments, p.policy).bytes
-                : detail::kda_input::ragged_q8_workspace_capacity(first, max_tokens, segments);
+                : detail::kda_input::ragged_q8_workspace_capacity(first, max_tokens, segments, p.n);
         peak = std::max(peak, packed);
     }
     return peak;

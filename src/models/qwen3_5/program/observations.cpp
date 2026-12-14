@@ -66,6 +66,8 @@ RankMemoryUsage RankProgramImpl::observe_resources() const {
         summary.cpu_workspace_bytes = plan.cpu_workspace_bytes;
         summary.uploaded_bytes      = resources.moe->uploaded_bytes();
         summary.prefetched_bytes    = usage.prefetched_bytes;
+        summary.elastic_vram        = usage.elastic;
+        summary.mapped_bytes        = usage.elastic ? usage.mapped_bytes : summary.cache_bytes;
         out.experts                 = std::move(summary);
     }
     return out;

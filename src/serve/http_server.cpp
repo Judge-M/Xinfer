@@ -485,6 +485,93 @@ void HttpServer::register_routes() {
     server_.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
         handle_messages(req, res);
     });
+    server_.Get("/v1/vram", [this](const httplib::Request& req, httplib::Response& res) {
+        handle_vram_get(req, res);
+    });
+    server_.Post("/v1/vram", [this](const httplib::Request& req, httplib::Response& res) {
+        handle_vram_post(req, res);
+    });
+}
+
+namespace {
+
+nlohmann::json render_vram_snapshot(const ninfer::EngineSnapshot& stats) {
+    nlohmann::json out{{"model", ""},
+                       {"elastic", false},
+                       {"capacity_bytes", 0},
+                       {"mapped_bytes", 0},
+                       {"fixed_bytes", 0},
+                       {"used_bytes", 0},
+                       {"ready_bytes", 0},
+                       {"device_free_bytes", 0},
+                       {"device_total_bytes", 0}};
+    if (!stats.ranks.empty()) {
+        const auto& rank = stats.ranks.front();
+        if (rank.physical_memory) {
+            out["device_free_bytes"]  = rank.physical_memory->cuda_free_bytes;
+            out["device_total_bytes"] = rank.physical_memory->cuda_total_bytes;
+        }
+        if (rank.memory.experts) {
+            const auto& ex        = *rank.memory.experts;
+            out["elastic"]        = ex.elastic_vram;
+            out["capacity_bytes"] = ex.cache_bytes;
+            out["mapped_bytes"]   = ex.elastic_vram ? ex.mapped_bytes : ex.cache_bytes;
+            out["fixed_bytes"]    = ex.fixed_bytes;
+            out["used_bytes"]     = ex.used_bytes;
+            out["ready_bytes"]    = ex.ready_bytes;
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+void HttpServer::handle_vram_get(const httplib::Request&, httplib::Response& res) const {
+    auto body    = render_vram_snapshot(observations_.normalize(service_->snapshot()));
+    body["model"] = public_model_id_;
+    res.set_content(body.dump(), "application/json");
+}
+
+void HttpServer::handle_vram_post(const httplib::Request& req, httplib::Response& res) {
+    try {
+        const auto json = nlohmann::json::parse(req.body.empty() ? "{}" : req.body);
+        std::size_t target_bytes = 0;
+        if (json.contains("target_bytes") && json["target_bytes"].is_number_unsigned()) {
+            target_bytes = json["target_bytes"].get<std::size_t>();
+        } else if (json.contains("budget_bytes") && json["budget_bytes"].is_number_unsigned()) {
+            target_bytes = json["budget_bytes"].get<std::size_t>();
+        } else if (json.contains("target_mib") && json["target_mib"].is_number_unsigned()) {
+            target_bytes = json["target_mib"].get<std::size_t>() << 20;
+        } else if (json.value("shrink_to_fixed", false)) {
+            target_bytes = 0;
+        } else {
+            ApiError error;
+            error.status  = 400;
+            error.type    = "invalid_request_error";
+            error.code    = "invalid_vram_request";
+            error.message = "expected target_bytes, budget_bytes, target_mib, or shrink_to_fixed";
+            write_openai_error(res, error);
+            return;
+        }
+        const auto updated = service_->adjust_vram_budget(target_bytes);
+        auto body          = render_vram_snapshot(observations_.normalize(updated));
+        body["model"]      = public_model_id_;
+        res.set_content(body.dump(), "application/json");
+    } catch (const nlohmann::json::exception& e) {
+        ApiError error;
+        error.status  = 400;
+        error.type    = "invalid_request_error";
+        error.code    = "invalid_json";
+        error.message = e.what();
+        write_openai_error(res, error);
+    } catch (const std::exception& e) {
+        ApiError error;
+        error.status  = 500;
+        error.type    = "server_error";
+        error.code    = "vram_adjust_failed";
+        error.message = e.what();
+        write_openai_error(res, error);
+    }
 }
 
 void HttpServer::handle_models(const httplib::Request&, httplib::Response& res) const {

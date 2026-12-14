@@ -351,15 +351,15 @@ void SwapServer::register_routes() {
                 });
 
     for (const char* path : {"/v1/chat/completions", "/v1/responses", "/v1/responses/input_tokens",
-                             "/v1/messages", "/v1/messages/count_tokens"}) {
+                             "/v1/messages", "/v1/messages/count_tokens", "/v1/vram"}) {
         server_.Post(path, [this](const httplib::Request& req, httplib::Response& res) {
             if (!authorize(req, res)) return;
             handle_proxy_post(req, res);
         });
     }
 
-    for (const char* path :
-         {"/health", "/metrics", "/monitor/info", "/monitor/snapshot", "/monitor/events"}) {
+    for (const char* path : {"/health", "/metrics", "/monitor/info", "/monitor/snapshot",
+                             "/monitor/events", "/v1/vram"}) {
         server_.Get(path, [this](const httplib::Request& req, httplib::Response& res) {
             handle_proxy_passthrough(req, res);
         });
@@ -409,6 +409,15 @@ void SwapServer::register_routes() {
         write_json(res, 200, {{"lines", std::move(lines)}});
     });
 
+    server_.Get("/v1/mcp", [this](const httplib::Request& req, httplib::Response& res) {
+        if (!authorize(req, res)) return;
+        handle_mcp_info(req, res);
+    });
+    server_.Post("/api/connect-check",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+                     if (!authorize(req, res)) return;
+                     handle_connect_check(req, res);
+                 });
     server_.Get("/api/hardware", [this](const httplib::Request& req, httplib::Response& res) {
         handle_hardware(req, res);
     });
@@ -617,6 +626,108 @@ void SwapServer::handle_swap_unload(const httplib::Request&, httplib::Response& 
     std::lock_guard swap_lock(swap_mutex_);
     unload_active_locked();
     write_json(res, 200, {{"status", "idle"}});
+}
+
+void SwapServer::handle_mcp_info(const httplib::Request&, httplib::Response& res) {
+    std::lock_guard lock(state_mutex_);
+    const std::string base = "http://127.0.0.1:" + std::to_string(bound_port_ ? bound_port_ : config_.port);
+    const auto repo = resolve_config_working_dir(config_);
+    write_json(res, 200,
+               {{"protocol", "mcp-2024-11-05"},
+                {"transport", "stdio"},
+                {"command", "python"},
+                {"args", Json::array({(repo / "tools" / "xinfer_mcp.py").string(), "--url", base})},
+                {"base_url", base},
+                {"openai_base_url", base + "/v1"},
+                {"anthropic_base_url", base},
+                {"state", state_name(state_)},
+                {"active_model", (active_ && state_ == BackendState::Ready) ? active_->model_id : ""},
+                {"models_count", config_.models.size()},
+                {"tools",
+                 Json::array({"xinfer_list_models", "xinfer_vram_status", "xinfer_load_model",
+                              "xinfer_chat"})}});
+}
+
+void SwapServer::handle_connect_check(const httplib::Request& req, httplib::Response& res) {
+    std::string requested_model;
+    try {
+        if (!req.body.empty()) {
+            requested_model = Json::parse(req.body).value("model", std::string{});
+        }
+    } catch (...) {}
+
+    const auto start = std::chrono::steady_clock::now();
+    std::uint16_t backend_port = 0;
+    std::string active_id;
+    BackendState cur_state = BackendState::Idle;
+    {
+        std::lock_guard lock(state_mutex_);
+        cur_state    = state_;
+        backend_port = active_ ? active_->port : 0;
+        active_id    = active_ ? active_->model_id : "";
+    }
+
+    if ((cur_state != BackendState::Ready || backend_port == 0) && !requested_model.empty()) {
+        std::string err;
+        if (!ensure_model_ready(requested_model, err)) {
+            write_error(res, 503, err, "server_error");
+            return;
+        }
+        std::lock_guard lock(state_mutex_);
+        cur_state    = state_;
+        backend_port = active_ ? active_->port : 0;
+        active_id    = active_ ? active_->model_id : "";
+    }
+
+    if (cur_state != BackendState::Ready || backend_port == 0) {
+        write_json(res, 200,
+                   {{"ok", true},
+                    {"proxy_ready", true},
+                    {"inference_tested", false},
+                    {"state", state_name(cur_state)},
+                    {"active_model", ""},
+                    {"message", "xinfer-swap API & MCP proxy online (load a model to verify live chat roundtrip)"}});
+        return;
+    }
+
+    const Json probe_body = {
+        {"model", requested_model.empty() ? active_id : requested_model},
+        {"messages", Json::array({{{"role", "user"}, {"content", "Reply with only the word OK."}}})},
+        {"max_tokens", 8},
+        {"temperature", 0.0},
+        {"stream", false},
+    };
+    httplib::Client client("127.0.0.1", backend_port);
+    client.set_connection_timeout(5, 0);
+    client.set_read_timeout(60, 0);
+    auto upstream = client.Post("/v1/chat/completions", probe_body.dump(), "application/json");
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    if (!upstream || upstream->status != 200) {
+        write_json(res, 502,
+                   {{"ok", false},
+                    {"proxy_ready", true},
+                    {"inference_tested", true},
+                    {"active_model", active_id},
+                    {"latency_ms", elapsed_ms},
+                    {"error", upstream ? upstream->body : "Active backend unreachable"}});
+        return;
+    }
+    std::string reply_preview;
+    try {
+        const auto parsed = Json::parse(upstream->body);
+        if (parsed.contains("choices") && !parsed["choices"].empty()) {
+            reply_preview = parsed["choices"][0]["message"].value("content", std::string{});
+        }
+    } catch (...) {}
+    write_json(res, 200,
+               {{"ok", true},
+                {"proxy_ready", true},
+                {"inference_tested", true},
+                {"state", "ready"},
+                {"active_model", active_id},
+                {"latency_ms", elapsed_ms},
+                {"reply", reply_preview}});
 }
 
 void SwapServer::upsert_model_spec(SwapModelSpec spec) {

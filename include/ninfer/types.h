@@ -63,9 +63,14 @@ static_assert(SpeculativeLengthPolicy{} == SpeculativeLengthPolicy::Adaptive);
 struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
     // Startup-fixed K: MTP 1..5; DFlash and DFlash2 1..15; DSpark 1..7 (query width K+1).
-    std::uint32_t draft_tokens = 0;
-    ProposalHead proposal_head = ProposalHead::Full;
+    std::uint32_t draft_tokens     = 0;
+    ProposalHead proposal_head     = ProposalHead::Full;
     SpeculativeLengthPolicy length_policy = SpeculativeLengthPolicy::Adaptive;
+    bool backend_auto              = false;
+    bool draft_tokens_auto         = false;
+    std::uint32_t ngram_draft_tokens = 0;
+    bool ngram_draft_tokens_auto   = false;
+    std::uint32_t ngram_min_match  = 12;
 };
 
 enum class StartupPhase : std::uint8_t {
@@ -159,6 +164,15 @@ struct MoeOptions {
     std::optional<std::vector<std::vector<std::uint32_t>>> expert_priority;
     // Zero selects physical cores while reserving a control-thread core when available.
     std::uint32_t cpu_workers = 0;
+    // Explicit OS logical CPU IDs for the HostExperts pool (empty = auto topology placement).
+    std::vector<std::uint32_t> cpu_cores;
+    // Persisted hot-expert profile (.xprof): loads prior routing hits and records new hits.
+    bool expert_profile_enabled = true;
+    std::filesystem::path expert_profile_path;
+    // Lossy decode tail skip: 0 disables; 1..top_k-1 drops miss-heavy tail picks.
+    std::int32_t route_tail_skip = 0;
+    // >0 adds a logit/probability selection boost toward experts held in VRAM cache during decode.
+    float route_prior = 0.0F;
 };
 
 struct ObservabilityOptions {
@@ -172,6 +186,8 @@ struct EngineOptions {
     std::filesystem::path chat_template_path;
     // Optional directory for DirectStorage 1.4.0 Zstd-compressed weight cache (.ds14zst).
     std::filesystem::path weight_zstd_cache_path;
+    // Optional NVMe directories for round-robin continuation shard striping (--expert-stripe).
+    std::vector<std::filesystem::path> expert_stripe_dirs;
     std::size_t grammar_cache_bytes = 256ULL * 1024 * 1024;
     EnginePurpose purpose           = EnginePurpose::Generation;
     int device                      = 0;
@@ -179,6 +195,10 @@ struct EngineOptions {
     ContextCapacityPolicy context_capacity;
     // Per-rank planning allowance that startup allocations may consume. Zero adds no allowance.
     std::size_t memory_headroom_bytes  = kDefaultMemoryHeadroomBytes;
+    // Optional explicit minimum free VRAM floor (--min-free-vram-mib), overrides memory_headroom_bytes.
+    std::optional<std::size_t> min_free_vram_bytes;
+    bool vram_past_budget              = false;
+    bool vram_elastic                  = false;
     std::uint32_t max_concurrency      = 1;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;

@@ -3,8 +3,11 @@
 #include "models/common/moe/execution.h"
 #include "models/common/batch.h"
 #include "core/expert_cache.h"
+#include "ninfer/observability/resources.h"
+#include "ninfer/types.h"
 
 #include <array>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -33,12 +36,33 @@ struct HybridPolicy {
     std::uint32_t reference_workers = 0;
 };
 
+struct ScheduleRuntimeOptions {
+    bool elastic_vram           = false;
+    bool expert_profile_enabled = true;
+    bool fast_calibration       = false;
+    std::filesystem::path expert_profile_path;
+    std::int32_t route_tail_skip = 0;
+    float route_prior            = 0.0F;
+    std::array<std::byte, 16> artifact_id{};
+};
+
+class Schedule;
+
+[[nodiscard]] ScheduleRuntimeOptions
+make_schedule_runtime_options(const EngineOptions& options,
+                              const std::array<std::byte, 16>& artifact_id = {});
+
+[[nodiscard]] MoeMemorySummary observe_moe_summary(const Schedule& schedule,
+                                                   std::uint64_t host_weights_bytes    = 0,
+                                                   std::uint64_t registered_host_bytes = 0);
+
 struct LayerSpec {
     ExpertBankId bank;
     ops::MoeProfile profile;
     ops::MoeEpilogue epilogue = ops::MoeEpilogue::Write;
     std::vector<std::uint32_t> priority;
     HybridPolicy hybrid;
+    std::optional<ops::SigmoidRouteProfile> sigmoid_routing{};
 };
 
 struct LayerDescription {
@@ -103,10 +127,10 @@ class Plan {
 public:
     virtual ~Plan()                                                               = default;
     [[nodiscard]] virtual const ScheduleDescription& description() const noexcept = 0;
-    [[nodiscard]] virtual std::shared_ptr<const Plan> resolve(std::size_t available,
-                                                              std::int32_t max_tokens,
-                                                              std::span<const TokenGeometry>,
-                                                              std::uint32_t cpu_workers) const = 0;
+    [[nodiscard]] virtual std::shared_ptr<const Plan>
+    resolve(std::size_t available, std::int32_t max_tokens, std::span<const TokenGeometry>,
+            std::uint32_t cpu_workers, std::span<const std::uint32_t> cpu_cores = {},
+            const ScheduleRuntimeOptions& runtime = {}) const = 0;
     [[nodiscard]] virtual std::size_t workspace_bytes(ExpertBankId, std::int32_t first,
                                                       std::int32_t last,
                                                       bool masked_tokens) const                = 0;
@@ -118,7 +142,8 @@ public:
 };
 
 [[nodiscard]] std::shared_ptr<const Plan> describe_plan(std::span<const ExpertBankCacheSpec>,
-                                                        std::span<const LayerSpec>);
+                                                        std::span<const LayerSpec>,
+                                                        std::span<const ExpertBankId> traversal = {});
 
 // One Program owns each schedule. Models retain mathematical traversal order; the schedule
 // owns expert availability, CPU activity, transfers and their completion.
@@ -166,18 +191,21 @@ public:
     // start accepts one layer, borrowing its operands and arena through poll/cancel.
     // Completion means submission, not Device retirement. Keep Activity across yields.
     [[nodiscard]] virtual bool start(ExpertBankId, const Tensor&, Tensor&, ops::MoeTokenValidity,
-                                     MemoryArena&, const ops::MoeExecutionHints&) = 0;
+                                     MemoryArena&, const ops::MoeExecutionHints&,
+                                     const Parameters* call_parameters = nullptr) = 0;
     [[nodiscard]] virtual bool poll()                                             = 0;
     // Discard work not yet submitted; already queued consumers retain their backing.
     virtual void cancel() = 0;
     [[nodiscard]] virtual std::shared_ptr<const LayerGraphDefinition>
     capture_layer(ExpertBankId, CudaExecutionView, TokenGeometry, const MixerBody& mixer,
-                  const GpuBody&, const std::function<void()>& feature)           = 0;
+                  const GpuBody&, const std::function<void()>& feature,
+                  const Parameters* call_parameters = nullptr)                    = 0;
     virtual void restore_cache_after_preparation()                                = 0;
     virtual void synchronize() const                                              = 0;
     [[nodiscard]] virtual std::uint64_t uploaded_bytes() const noexcept           = 0;
     [[nodiscard]] virtual ExpertCacheUsage cache_usage() const                    = 0;
     [[nodiscard]] virtual const ScheduleDescription& description() const noexcept = 0;
+    virtual std::size_t adjust_vram_budget(std::size_t target_bytes)              = 0;
 
 private:
     virtual void begin_activity(std::int32_t physical_tokens, std::int32_t active_tokens) = 0;

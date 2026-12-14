@@ -4,6 +4,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -25,15 +26,27 @@ private:
 struct DeviceMemorySnapshot {
     std::size_t cuda_free_bytes = 0, total_bytes = 0;
     std::size_t system_available_bytes = 0, system_total_bytes = 0;
+    std::size_t dxgi_budget_bytes = 0, dxgi_usage_bytes = 0;
+    std::size_t dxgi_shared_usage_bytes = 0, nvml_free_bytes = 0;
     bool shared_physical_memory = false;
+    bool wddm_budget_enforced   = false;
+    std::size_t system_commit_available_bytes = 0;
 
     [[nodiscard]] std::size_t available_bytes() const noexcept {
         if (!shared_physical_memory) return cuda_free_bytes;
         return system_available_bytes < total_bytes ? system_available_bytes : total_bytes;
     }
+
+    // Discrete Windows systems can commit pageable host weights above standby/free RAM up to
+    // available virtual commit (bounded below physical RAM to avoid heavy swap thrashing).
+    [[nodiscard]] std::size_t host_available_bytes() const noexcept {
+        if (shared_physical_memory) return system_available_bytes;
+        return std::max(system_available_bytes, system_commit_available_bytes);
+    }
 };
 
-[[nodiscard]] DeviceMemorySnapshot device_memory_snapshot(Device);
+[[nodiscard]] DeviceMemorySnapshot device_memory_snapshot(Device,
+                                                          bool allow_vram_past_budget = false);
 [[nodiscard]] std::int64_t device_memory_growth(DeviceMemorySnapshot before,
                                                 DeviceMemorySnapshot after);
 

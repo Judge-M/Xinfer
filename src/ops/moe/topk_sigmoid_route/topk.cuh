@@ -5,7 +5,8 @@ namespace ninfer::ops::detail::moe_cuda::routing {
 template <int Warps>
 __global__ __launch_bounds__(Warps * 32) void sigmoid_correction_top8(
     const float* logits, const float* bias, int* ids, float* coefficients, int tokens,
-    float scaling_factor, float normalization_epsilon, TokenValidity validity) {
+    float scaling_factor, float normalization_epsilon, TokenValidity validity,
+    const std::int32_t* resident_mask, float route_prior) {
     const int token = blockIdx.x * Warps + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (token >= tokens) return;
     if (!validity.contains(token)) {
@@ -15,12 +16,16 @@ __global__ __launch_bounds__(Warps * 32) void sigmoid_correction_top8(
         }
         return;
     }
-    const float* scores = logits + std::int64_t(token) * 288;
+    const bool apply_prior = resident_mask != nullptr && route_prior > 0.0F;
+    const float* scores    = logits + std::int64_t(token) * 288;
     float value[9], probability[9];
 #pragma unroll
     for (int j = 0; j < 9; ++j) {
-        probability[j] = common::sigmoid(scores[lane + 32 * j]);
-        value[j]       = probability[j] + bias[lane + 32 * j];
+        const int expert = lane + 32 * j;
+        probability[j]   = common::sigmoid(scores[expert]);
+        const float boost =
+            apply_prior && resident_mask[expert] > 0 ? route_prior : 0.0F;
+        value[j] = probability[j] + bias[expert] + boost;
     }
     int chosen      = 0;
     float numerator = 0, den = normalization_epsilon;

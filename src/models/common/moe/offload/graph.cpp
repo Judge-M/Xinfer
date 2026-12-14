@@ -51,8 +51,8 @@ GraphPlan graph_plan(const Plan& schedule, ExpertBankId bank, TokenGeometry geom
 }
 
 LayerGraphExecutable::LayerGraphExecutable(const LayerGraphDefinition& source)
-    : mixer_slices_(source.mixer_slices), steady_slices_(source.steady_slices), plan_(source.plan),
-      validity_(source.validity) {
+    : call_parameters_(source.parameters), mixer_slices_(source.mixer_slices),
+      steady_slices_(source.steady_slices), plan_(source.plan), validity_(source.validity) {
     instantiate(mixer_, source.mixer);
     instantiate(steady_, source.steady);
     instantiate(feature_, source.feature);
@@ -83,7 +83,7 @@ void LayerGraphExecutable::upload(cudaStream_t stream) {
 void capture_layer(LayerGraphDefinition& definition, Resources& resources, ExpertBankId bank,
                    CudaExecutionView cuda, TokenGeometry geometry, const MixerBody& mixer,
                    const std::function<void(const PreparedExecution&)>& gpu_moe,
-                   const std::function<void()>& feature) {
+                   const std::function<void()>& feature, const Parameters* call_parameters) {
     const auto record_mixer = [&](std::vector<DecodeGraphKernelSlice>& slices) {
         mixer([&](const std::function<void()>& readout) {
             auto& slice = slices.emplace_back();
@@ -91,19 +91,20 @@ void capture_layer(LayerGraphDefinition& definition, Resources& resources, Exper
             return slice.size();
         });
     };
-    definition.plan   = graph_plan(resources.plan(), bank, geometry);
-    const auto tokens = geometry.physical_tokens;
+    definition.plan       = graph_plan(resources.plan(), bank, geometry);
+    definition.parameters = call_parameters;
+    const auto tokens     = geometry.physical_tokens;
     definition.mixer.capture(cuda.stream(), [&] { record_mixer(definition.mixer_slices); });
     using Kind = ops::ExpertSubsetKind;
     for (auto kind : {Kind::All, Kind::None, Kind::MaskOnes}) {
         const auto index = moe_graph_index(kind);
         if (!definition.plan.subsets[index]) continue;
-        const auto call = resources.describe_layer(bank, tokens, kind);
+        const auto call = resources.describe_layer(bank, tokens, kind, call_parameters);
         definition.subsets[index].capture(cuda.stream(), [&] { gpu_moe(call); });
     }
     if (definition.plan.steady) {
         const auto kind = *definition.plan.steady;
-        const auto call = resources.describe_layer(bank, tokens, kind);
+        const auto call = resources.describe_layer(bank, tokens, kind, call_parameters);
         definition.steady.capture(cuda.stream(), [&] {
             record_mixer(definition.steady_slices);
             gpu_moe(call);
@@ -167,7 +168,8 @@ bool LayerGraphExecutable::advance() {
             if (invocation.stage == Stage::Prepare) {
                 if (variant < 3 ? !plan_.subsets[variant] : !plan_.steady) continue;
                 const auto kind = variant < 3 ? kinds[variant] : *plan_.steady;
-                invocation.call.emplace(resources.prepare_calibration_layer(bank, kind));
+                invocation.call.emplace(
+                    resources.prepare_calibration_layer(bank, kind, call_parameters_));
                 auto& graph = variant < 3 ? subsets_[variant] : steady_;
                 graph.launch(cuda.stream());
                 resources.gpu_submitted(bank);
@@ -181,7 +183,7 @@ bool LayerGraphExecutable::advance() {
         }
     } else {
         if (invocation.stage == Stage::Prepare) {
-            auto call = resources.try_prepare_layer(bank);
+            auto call = resources.try_prepare_layer(bank, call_parameters_);
             if (!call) return false;
             invocation.call.emplace(std::move(*call));
             if (invocation.combined)
@@ -195,6 +197,7 @@ bool LayerGraphExecutable::advance() {
         }
         const auto complete = try_complete(*invocation.call, invocation.output, validity_);
         if (!complete) return false;
+        resources.record_routes(*invocation.call);
         resources.finish_layer(*complete);
     }
     if (feature_.ready()) feature_.launch(cuda.stream());

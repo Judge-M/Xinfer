@@ -1,6 +1,8 @@
 #pragma once
 
 #include "models/common/context/transfer.h"
+#include "models/common/moe/schedule.h"
+#include "models/glm5next/execution/parameters.h"
 #include "models/glm5next/program/planning.h"
 #include "ninfer/ops/kda_replay.h"
 
@@ -15,7 +17,8 @@ struct ContextCommunication {
 // offsets, row leases and publication. DeviceContext outlives this owner.
 class Resources {
 public:
-    Resources(ExecutionPlan, DeviceContext&, ContextCommunication = {});
+    Resources(const execution::Parameters&, ExecutionPlan, DeviceContext&,
+              ContextCommunication = {}, moe::ResourcePurpose = moe::ResourcePurpose::Execution);
     ~Resources();
     Resources(const Resources&)            = delete;
     Resources& operator=(const Resources&) = delete;
@@ -56,6 +59,7 @@ public:
     std::unique_ptr<CacheViews> mtp;
     std::unique_ptr<context::ContextStorage> context;
     std::unique_ptr<context::ContextMigration> compute_actions, context_actions;
+    std::unique_ptr<moe::Schedule> experts;
 
     struct Replay {
         KdaReplayRecords records;

@@ -17,6 +17,10 @@ kernel::Plan select_plan(CpuFeatures features) {
         plan.kernel      = &kernel::avx512;
         plan.max_columns = 4;
         break;
+    case Isa::AvxVnni:
+        plan.kernel      = &kernel::avx_vnni;
+        plan.max_columns = 4;
+        break;
     case Isa::Avx2:
         plan.kernel      = &kernel::avx2;
         plan.max_columns = 2;

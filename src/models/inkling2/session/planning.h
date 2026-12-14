@@ -4,6 +4,7 @@
 #include "models/common/context/directory.h"
 #include "models/common/speculative/round_plan.h"
 #include "models/inkling2/execution_shape.h"
+#include "models/inkling2/parallel/preparation.h"
 #include "models/inkling2/state/context.h"
 
 #include <cstdint>
@@ -12,6 +13,16 @@
 #include <vector>
 
 namespace ninfer::models::inkling2 {
+
+struct ExecutionPlan;
+
+struct LocalSessionPlan {
+    PreparedContext prepared;
+    std::uint32_t checkpoint_interval = 8192;
+    std::uint32_t vision_max_features = 0;
+};
+
+[[nodiscard]] LocalSessionPlan plan_session(const ExecutionPlan&);
 
 struct SessionModelInfo {
     std::uint32_t public_tokens       = 0;

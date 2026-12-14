@@ -77,6 +77,7 @@ struct CpuExecutor::Impl {
     Impl(const CpuTopology& topology, CpuTeamPlan selected)
         : plan(std::move(selected)), count(checked_count(plan.worker_cpus.size())),
           states(std::make_unique<Worker[]>(count)), barrier(count) {
+        (void)exempt_process_from_power_throttling();
         validate_cpu_affinity(topology.info(), plan.worker_cpus);
         threads = cpu_detail::start_workers(
             count,

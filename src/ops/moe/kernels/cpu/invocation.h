@@ -13,6 +13,8 @@ struct Invocation {
     const std::int32_t* mask;
     float* output;
     int tokens;
+    std::optional<SwiGLUSoftcap> softcap{};
+    std::optional<float> clamp_limit{};
 };
 
 inline bool participates(ExpertSubsetKind kind, const std::int32_t* mask, int expert) noexcept {

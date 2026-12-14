@@ -146,6 +146,9 @@ void RankProgramImpl::discard(runtime::ExecutionTicket ticket, runtime::CommandS
     std::erase_if(events, [&](const auto& e) {
         return std::visit([&](const auto& v) { return v.ticket == ticket; }, e);
     });
+    if (resources.experts) resources.experts->cancel();
+    if (graphs && compute->graph_route) graphs->target(*compute->graph_route).cancel();
+    compute->main_run.reset();
     timer.resolve();
     timer.record_retirement();
     compute_done.record(cuda.stream());
@@ -320,5 +323,9 @@ GraphPreparationSample RankProgram::prepare_execution(GraphPreparationMode mode)
 void RankProgram::release_execution() { impl_->release_graphs(); }
 
 void RankProgram::reset_measurement_peaks() noexcept { impl_->reset_peaks(); }
+
+std::size_t RankProgram::adjust_vram_budget(std::size_t target_bytes) {
+    return impl_->resources.experts ? impl_->resources.experts->adjust_vram_budget(target_bytes) : 0;
+}
 
 } // namespace ninfer::models::glm5next

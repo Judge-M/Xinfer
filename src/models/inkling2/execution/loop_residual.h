@@ -9,9 +9,24 @@ namespace ninfer::models::inkling2::execution {
 
 class LoopResidualRun {
 public:
+    struct State {
+        std::uint32_t num_blocks     = 0;
+        std::uint32_t prelude_blocks = 0;
+        bool prelude_dests_ready     = false;
+    };
+
     LoopResidualRun(const Parameters&, workspace::MainRoots&, const BatchView&, const StateViews&,
                     const ops::RaggedSequenceView*, const RecordWindow*, Tensor aux,
                     std::optional<std::uint32_t> final_aux_slot, MemoryArena&, CudaExecutionView);
+
+    [[nodiscard]] State state() const noexcept {
+        return {num_blocks_, prelude_blocks_, prelude_dests_ready_};
+    }
+    void restore(State saved) noexcept {
+        num_blocks_          = saved.num_blocks;
+        prelude_blocks_      = saved.prelude_blocks;
+        prelude_dests_ready_ = saved.prelude_dests_ready;
+    }
 
     void begin_visit(const LogicalLayerConfig& logical, std::size_t visit_index);
     void after_attention(const LogicalLayerConfig& logical, const Tensor& attn_proj,

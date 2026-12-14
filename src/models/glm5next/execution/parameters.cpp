@@ -87,18 +87,46 @@ public:
     }
 
     MoeParameters moe(const MoeWeights& w) const {
-        const auto& bank = model_.experts(w.bank);
-        const auto view  = bank.view();
+        const auto* resident = model_.resident_experts(w.bank);
         ops::ExpertInputUsage gate_up, down;
         gate_up.include(model_.input(w.gate));
         gate_up.include(model_.input(w.up));
         down.include(model_.input(w.down));
+        const auto desc     = model_.expert_data()[w.bank.index];
+        const auto& cfg     = model_.definition().config().text;
+        auto routed_prof    = moe::describe_experts(
+            desc, static_cast<std::int32_t>(cfg.moe.top_k), gate_up.policy(), down.policy());
+        routed_prof.ffn.clamp_limit = cfg.swiglu_limit;
+        const auto& gu_format = resident ? resident->view().gate_up.format : desc.gate_up.format;
+        const auto& dn_format = resident ? resident->view().down.format : desc.down.format;
+        const ops::ExpertActivationCalibration cal{
+            gate_up.calibration(gu_format), down.calibration(dn_format)};
+        const auto view   = resident ? resident->view() : ExpertBankDeviceView{};
+        const auto subset = resident ? resident->subset() : ops::ExpertSubset{};
+        auto router_w     = linear({w.router}).weight;
+        auto corr_bias    = tensor(w.correction_bias);
+        auto shared_w     = dense(w.shared);
+        auto shared_prof  = ops::swiglu_profile(shared_w);
+        shared_prof.clamp_limit = cfg.swiglu_limit;
+        const ops::SigmoidRouteProfile routing{
+            {static_cast<std::int32_t>(cfg.hidden), static_cast<std::int32_t>(cfg.moe.experts),
+             static_cast<std::int32_t>(cfg.moe.top_k)},
+            cfg.moe.routed_scaling_factor,
+            1e-20F};
+        moe::Parameters offload{
+            {routed_prof, shared_prof},
+            router_w,
+            shared_w,
+            w.bank,
+            cal,
+            view,
+            subset,
+            routing,
+            corr_bias};
         return {
-            {linear({w.router}).weight,
-             tensor(w.correction_bias),
-             {view, {gate_up.calibration(view.gate_up.format), down.calibration(view.down.format)}},
-             dense(w.shared)},
-            bank.subset()};
+            {router_w, corr_bias, {view, cal}, shared_w},
+            subset,
+            std::move(offload)};
     }
 
     BlockParameters block(const BlockWeights& w) const {

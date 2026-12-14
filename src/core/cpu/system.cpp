@@ -132,6 +132,9 @@ void bind_current_thread(const CpuTopology& topology, std::span<const std::uint3
 CpuAffinity cpu_worker_order(const CpuTopologyInfo& topology, bool use_smt) {
     auto processors = topology.processors;
     std::sort(processors.begin(), processors.end(), [](const auto& a, const auto& b) {
+        if (a.efficiency_class != b.efficiency_class) {
+            return a.efficiency_class > b.efficiency_class;
+        }
         return std::tie(a.cache, a.core, a.cpu) < std::tie(b.cache, b.core, b.cpu);
     });
     CpuAffinity result, siblings;
@@ -152,6 +155,10 @@ CpuTeamPlan plan_cpu_team(const CpuTopologyInfo& topology, std::uint32_t workers
         throw std::invalid_argument("CPU team size exceeds the selected processors");
     cpus.resize(workers);
     return {std::move(cpus)};
+}
+
+std::optional<unsigned long> exempt_process_from_power_throttling() noexcept {
+    return std::nullopt;
 }
 
 std::vector<std::thread> cpu_detail::start_workers(std::uint32_t count,

@@ -34,7 +34,8 @@ enum class HostAccess { CpuOnly, CudaTransfer };
 struct PlacementRequest {
     ObjectHandle object;
     Device device;
-    HostAccess host_access = HostAccess::CpuOnly;
+    HostAccess host_access  = HostAccess::CpuOnly;
+    bool allow_file_mapping = false;
 };
 
 struct TensorPlacement {
@@ -48,6 +49,16 @@ struct TensorRequest {
     HostAccess host_access = HostAccess::CpuOnly;
     // Nonzero domains keep separately packed groups from sharing individual matrices.
     std::uint64_t storage_domain = 0;
+    // Allow read-only OS file mapping instead of allocating Host RAM when eligible.
+    bool allow_file_mapping = false;
+};
+
+struct MappedHostPlacement {
+    StorageId storage;
+    std::size_t file_index    = 0;
+    std::uint64_t file_offset = 0;
+    std::size_t bytes         = 0;
+    bool cuda_transfer        = false;
 };
 
 struct MaterializationPlan {
@@ -58,6 +69,11 @@ struct MaterializationPlan {
     std::size_t host_capacity_bytes      = 0;
     std::size_t host_alignment           = 256;
     std::size_t registered_host_bytes    = 0; // Aligned prefix of the Host backing.
+    std::size_t priority_registered_host_bytes = 0; // Prefix holding domain-0 registered tensors.
+    std::size_t resident_host_capacity_bytes           = 0;
+    std::size_t resident_registered_host_bytes         = 0;
+    std::size_t resident_priority_registered_host_bytes = 0;
+    std::size_t mapped_host_bytes                      = 0;
     std::uint64_t preparation_read_bytes = 0;
     std::vector<EncodedTensor> tensors;
     std::vector<StorageId> requests;
@@ -66,6 +82,9 @@ struct MaterializationPlan {
     // Host placements are relative to their respective registered/ordinary regions.
     std::vector<TensorPlacement> ordinary_host_objects;
     std::vector<TensorPlacement> registered_host_objects;
+    std::vector<TensorPlacement> resident_ordinary_host_objects;
+    std::vector<TensorPlacement> resident_registered_host_objects;
+    std::vector<MappedHostPlacement> mapped_host_objects;
     PreparedResources resources;
 };
 

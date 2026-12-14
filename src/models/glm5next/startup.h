@@ -59,6 +59,10 @@ private:
     ParallelBinding binding_;
     runtime::PreparationMemory memory_;
     bool control_owner_;
+    std::optional<Device> main_experts_;
+    DeviceMemorySnapshot initial_snapshot_;
+    std::array<std::byte, 16> artifact_id_{};
+    std::shared_ptr<const moe::Plan> moe_prototype_;
     std::optional<ResolvedLoadPlan> load_;
     ExecutionPlan plan_;
     runtime::ContextCapacityPlan capacity_;

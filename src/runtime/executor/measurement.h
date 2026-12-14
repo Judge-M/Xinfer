@@ -1,14 +1,23 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace ninfer::runtime {
 
-enum class MeasurementAction : std::uint8_t { Reset, Begin, End, Cancel, ResetStartup };
+enum class MeasurementAction : std::uint8_t {
+    Reset,
+    Begin,
+    End,
+    Cancel,
+    ResetStartup,
+    AdjustVramBudget
+};
 
 struct MeasurementCommand {
     MeasurementAction action;
-    bool profile = false;
+    bool profile                 = false;
+    std::size_t vram_budget_bytes = 0;
 };
 
 // Used on the rank's CUDA thread, after earlier execution and its continuations retire.
@@ -37,6 +46,11 @@ public:
             break;
         case MeasurementAction::Cancel:
             end();
+            break;
+        case MeasurementAction::AdjustVramBudget:
+            if constexpr (requires { program.adjust_vram_budget(command.vram_budget_bytes); }) {
+                (void)program.adjust_vram_budget(command.vram_budget_bytes);
+            }
             break;
         }
     }

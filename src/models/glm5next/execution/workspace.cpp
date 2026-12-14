@@ -70,15 +70,18 @@ std::size_t prefill_attention_workspace(const ModelProfile&, const ExecutionShap
                                         int last, int sm_count);
 
 std::size_t body(const ModelProfile& p, const ExecutionShape& s, int first, int last, int batch,
-                 int sm_count, bool prefill, bool mtp, std::size_t attention_bytes) {
+                 int sm_count, bool prefill, bool mtp, std::size_t attention_bytes,
+                 const moe::Plan* offload = nullptr) {
     const auto policy = sequence_parallel_policy(p.local.size);
     if (prefill && !mtp && policy.minimum_columns && first < policy.minimum_columns &&
         last >= policy.minimum_columns)
         return std::max(
             body(p, s, first, policy.minimum_columns - 1, batch, sm_count, prefill, mtp,
-                 prefill_attention_workspace(p, s, first, policy.minimum_columns - 1, sm_count)),
+                 prefill_attention_workspace(p, s, first, policy.minimum_columns - 1, sm_count),
+                 offload),
             body(p, s, policy.minimum_columns, last, batch, sm_count, prefill, mtp,
-                 prefill_attention_workspace(p, s, policy.minimum_columns, last, sm_count)));
+                 prefill_attention_workspace(p, s, policy.minimum_columns, last, sm_count),
+                 offload));
     WorkspaceLayoutBuilder a;
     const int minimum = dimension(std::uint64_t(first) * batch);
     const int columns = dimension(std::uint64_t(last) * batch);
@@ -138,10 +141,13 @@ std::size_t body(const ModelProfile& p, const ExecutionShape& s, int first, int 
         }
         if (const auto* d = std::get_if<DenseProfile>(&layer.ffn))
             scratch(a, ops::swiglu_workspace_capacity_bytes(d->math, minimum, columns));
-        else
-            scratch(a, ops::topk_sigmoid_swiglu_moe_workspace_capacity_bytes(
-                           std::get<MoeProfile>(layer.ffn).math,
-                           std::get<MoeProfile>(layer.ffn).subset, minimum, columns));
+        else {
+            const auto& m = std::get<MoeProfile>(layer.ffn);
+            scratch(a, ops::topk_sigmoid_swiglu_moe_workspace_capacity_bytes(m.math, m.subset,
+                                                                              minimum, columns));
+            if (!mtp && offload)
+                scratch(a, offload->workspace_bytes(m.bank, minimum, columns, !prefill));
+        }
     }
     scratch(a, attention_bytes);
     return a.peak_bytes();
@@ -217,11 +223,11 @@ std::size_t prefill_attention_workspace(const ModelProfile& p, const ExecutionSh
 } // namespace
 
 WorkspacePlan plan_workspace(const ModelProfile& p, const ExecutionShape& s, int sm_count,
-                             std::size_t vision_budget) {
+                             std::size_t vision_budget, const moe::Plan* offload) {
     WorkspacePlan out;
     const int chunk                = dimension(s.prefill_chunk);
     out.prefill                    = body(p, s, 1, chunk, 1, sm_count, true, false,
-                                          prefill_attention_workspace(p, s, 1, chunk, sm_count));
+                                          prefill_attention_workspace(p, s, 1, chunk, sm_count), offload);
     std::size_t ordinary_attention = 0, verify_attention = 0, draft_attention = 0,
                 history_attention = 0;
     // Local attention geometry is independent of the global roots. Accumulate its
@@ -230,8 +236,9 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const ExecutionShape& s, int
         const int batch    = dimension(b);
         ordinary_attention = std::max(
             ordinary_attention, attention_workspace(p, s, 1, 1, batch, sm_count, false, false));
-        out.ordinary = std::max(
-            out.ordinary, body(p, s, 1, 1, batch, sm_count, false, false, ordinary_attention));
+        out.ordinary =
+            std::max(out.ordinary, body(p, s, 1, 1, batch, sm_count, false, false,
+                                        ordinary_attention, offload));
         if (p.mtp || p.draft) {
             verify_attention =
                 std::max(verify_attention,
@@ -239,7 +246,7 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const ExecutionShape& s, int
                                              batch, sm_count, true, false));
             out.verify =
                 std::max(out.verify, body(p, s, 2, dimension(std::uint64_t(s.draft_tokens) + 1),
-                                          batch, sm_count, false, false, verify_attention));
+                                          batch, sm_count, false, false, verify_attention, offload));
         }
         if (p.mtp) {
             draft_attention = std::max(

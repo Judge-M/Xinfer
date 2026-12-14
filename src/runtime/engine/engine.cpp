@@ -551,4 +551,9 @@ EngineSnapshot Engine::end_measurement() {
     return impl_->measure({runtime::MeasurementAction::End});
 }
 
+EngineSnapshot Engine::adjust_vram_budget(std::size_t target_bytes) {
+    if (!impl_) throw std::logic_error("Engine is moved from");
+    return impl_->measure({runtime::MeasurementAction::AdjustVramBudget, false, target_bytes});
+}
+
 } // namespace ninfer

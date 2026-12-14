@@ -71,7 +71,7 @@ void launch_nvfp4_a4_quantize(const Tensor& x, const Weight& weight, Nvfp4A4Work
         }
     }
     switch (weight.k) {
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
     case 4096:
         launch_quantize_exact<Nvfp4ActivationGeometry<4096>>(x, weight, workspace, layout, stream,
                                                              programmatic);

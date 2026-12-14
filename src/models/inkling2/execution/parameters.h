@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/moe/execution.h"
 #include "models/inkling2/execution/profile.h"
 #include "models/inkling2/model.h"
 #include "ninfer/ops/loop_message.h"
@@ -34,6 +35,7 @@ struct MoePassParameters {
     Weight router;
     ops::CudaSwiGLUExperts routed;
     ops::ExpertSubset subset;
+    std::optional<moe::Parameters> offload;
 };
 
 struct PhysicalLayerParameters {
@@ -118,6 +120,7 @@ struct Parameters {
     std::shared_ptr<const ModelProfile> profile;
     std::size_t device_weight_bytes = 0;
     std::size_t host_weight_bytes   = 0;
+    std::vector<ExpertBankSource> expert_banks;
     TextParameters text;
     std::optional<VisionParameters> vision;
     std::optional<DSparkParameters> dspark;

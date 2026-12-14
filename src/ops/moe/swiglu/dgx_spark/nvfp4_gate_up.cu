@@ -53,7 +53,7 @@ void launch(const Tensor& x, const Weight& w, Output out, Product product, Memor
 
 void launch_nvfp4_gu_float(const Tensor& x, const Weight& w, float* y, float limit, MemoryArena& ws,
                            cudaStream_t stream) {
-    launch(x, w, SwiGluFloatOutput{y, 6144}, ClampedSwiGluProduct{limit}, ws, stream);
+    launch(x, w, SwiGluFloatOutput{y, w.n / 2}, ClampedSwiGluProduct{limit}, ws, stream);
 }
 
 void launch_nvfp4_gu_quantized(const Tensor& x, const Weight& w, Nvfp4A4Workspace dst,
@@ -67,7 +67,7 @@ void launch_nvfp4_gu_quantized(const Tensor& x, const Weight& w, Nvfp4A4Workspac
     const auto p = nvfp4_a4_operands(w, src, t, layout);
     const QuantizedProductOutput out{
         dst.codes,   dst.scales, down_divisor,
-        down_layout, t,          nvfp4_a4_padded_tokens(t, down_layout)};
+        down_layout, t,          nvfp4_a4_padded_tokens(t, down_layout), w.n / 2};
     launch_nvfp4_gu_quantized_tma(p, out, limit, stream);
 }
 } // namespace ninfer::ops::detail::swiglu_ffn

@@ -22,6 +22,7 @@ struct BatchView {
     Tensor main_tables;
     Tensor dspark_tables;
     std::uint32_t max_visible_tokens = 0;
+    std::uint32_t active_tokens      = 0;
 };
 
 struct SequenceUpdate {

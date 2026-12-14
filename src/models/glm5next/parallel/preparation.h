@@ -30,6 +30,7 @@ struct RankLoadRequest {
     std::size_t host_reservation_bytes = 0;
     bool control_owner                 = false;
     bool narrow_dflash_targets         = false;
+    std::optional<Device> main_experts;
 };
 
 struct PreparedContext {

@@ -12,6 +12,8 @@ kernel::Plan select_plan(CpuFeatures features) {
         return {.run = kernel::run_avx512_bf16, .token_block = token_block, .max_columns = 8};
     case Isa::Avx512:
         return {.run = kernel::run_avx512, .token_block = token_block, .max_columns = 8};
+    case Isa::AvxVnni:
+        return {.run = kernel::run_avx_vnni, .token_block = token_block, .max_columns = 8};
     case Isa::Avx2:
         return {.run = kernel::run_avx2, .token_block = token_block, .max_columns = 2};
     }
@@ -22,10 +24,10 @@ kernel::Plan select_plan(CpuFeatures features) {
 #endif
 }
 
-std::size_t capacity(int tokens) { return kernel::capacity(tokens, token_block); }
+std::size_t capacity(int tokens) { return kernel::capacity(kernel::kQwenShape, tokens, token_block); }
 
 void launch(const moe_cpu::Invocation& args, MemoryArena& arena, CpuExecutionView execution) {
-    kernel::launch(args, select_plan(execution.features()), arena, execution);
+    kernel::launch(args, kernel::kQwenShape, select_plan(execution.features()), arena, execution);
 }
 } // namespace
 

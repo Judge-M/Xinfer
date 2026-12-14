@@ -89,20 +89,28 @@ public:
     [[nodiscard]] bool settled() const noexcept;
     // Immutable bindings for capture. No cache acquisition or submission is performed.
     [[nodiscard]] PreparedExecution describe_layer(ExpertBankId bank, std::int32_t tokens,
-                                                   ops::ExpertSubsetKind kind);
-    [[nodiscard]] std::optional<PreparedExecution> try_prepare_layer(ExpertBankId bank);
+                                                   ops::ExpertSubsetKind kind,
+                                                   const Parameters* call_parameters = nullptr);
+    [[nodiscard]] std::optional<PreparedExecution>
+    try_prepare_layer(ExpertBankId bank, const Parameters* call_parameters = nullptr);
     [[nodiscard]] bool calibrating() const noexcept;
     // Calibration retains the candidate's execution variants but streams one full bank.
-    [[nodiscard]] PreparedExecution prepare_calibration_layer(ExpertBankId, ops::ExpertSubsetKind);
+    [[nodiscard]] PreparedExecution
+    prepare_calibration_layer(ExpertBankId, ops::ExpertSubsetKind,
+                              const Parameters* call_parameters = nullptr);
     void gpu_submitted(ExpertBankId bank);
     void progress();
+    void record_routes(const PreparedExecution& call);
+    void end_step();
     void finish_layer(bool cpu_work) noexcept;
     void cancel();
     void restore_cache_after_preparation();
+    std::size_t adjust_vram_budget(std::size_t target_bytes);
     // The plan fixes each layer's Write/AddResidual semantics.
     [[nodiscard]] bool start(ExpertBankId bank, const Tensor& hidden, Tensor& output,
                              ops::MoeTokenValidity validity, MemoryArena& workspace,
-                             const ops::MoeExecutionHints& hints);
+                             const ops::MoeExecutionHints& hints,
+                             const Parameters* call_parameters = nullptr);
     [[nodiscard]] bool poll();
     void synchronize() const;
     [[nodiscard]] std::uint64_t uploaded_bytes() const noexcept;

@@ -6,6 +6,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/kernels/cuda/groupwise_int/grouped_swiglu.cu"
   "${CMAKE_CURRENT_LIST_DIR}/kernels/cuda/groupwise_int/grouping.cu"
   "${CMAKE_CURRENT_LIST_DIR}/kernels/cuda/routing/route.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/kernels/cuda/routing/route_lossy.cu"
   "${CMAKE_CURRENT_LIST_DIR}/kernels/cuda/groupwise_int/token_swiglu.cu"
   "${CMAKE_CURRENT_LIST_DIR}/topk_softmax_route/bf16/shapes/h2048_e256_k8.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/topk_softmax_route/entry.cpp"
@@ -36,7 +37,7 @@ if(NINFER_TARGET STREQUAL "rtx5090")
   target_sources(ninfer_ops PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/topk_sigmoid_route/bf16/rtx5090/shapes/h2304_e128_k8.cu")
 endif()
-if(NINFER_TARGET STREQUAL "dgx_spark")
+if(NINFER_TARGET STREQUAL "dgx_spark" OR NINFER_TARGET STREQUAL "rtx5090")
   target_sources(ninfer_ops PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/swiglu/dgx_spark/nvfp4.cu"
     "${CMAKE_CURRENT_LIST_DIR}/swiglu/dgx_spark/nvfp4_gate_up.cu"

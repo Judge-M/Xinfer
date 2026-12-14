@@ -1,5 +1,6 @@
 #include "product/config/schema.h"
 
+#include "core/cpu/system.h"
 #include "product/speculative_options.h"
 
 #include <algorithm>
@@ -209,10 +210,12 @@ void check_layer(const StartupPatch& patch, EntryPoint entry, const std::filesys
     };
     if (const auto& backend = assignment(patch, Field::SpecBackend);
         backend && applies_to(field_spec(Field::SpecBackend), entry) &&
-        std::get<std::string>(backend->value) == "none") {
-        if (const auto& drafts = assignment(patch, Field::DraftTokens);
-            drafts && std::get<std::uint64_t>(drafts->value) != 0)
-            fail(Field::DraftTokens, "disabled speculative backend requires zero drafts");
+        (std::get<std::string>(backend->value) == "none" ||
+         std::get<std::string>(backend->value) == "off")) {
+        if (const auto& drafts = assignment(patch, Field::DraftTokens); drafts) {
+            if (const auto* n = std::get_if<std::uint64_t>(&drafts->value); !n || *n != 0)
+                fail(Field::DraftTokens, "disabled speculative backend requires zero drafts");
+        }
         if (const auto& head = assignment(patch, Field::ProposalHead);
             head && std::get<std::string>(head->value) != "full")
             fail(Field::ProposalHead, "disabled speculative backend requires the full head");
@@ -249,7 +252,8 @@ void check_layer(const StartupPatch& patch, EntryPoint entry, const std::filesys
 void merge_layer(StartupPatch& merged, StartupPatch layer, EntryPoint entry) {
     if (const auto& backend = assignment(layer, Field::SpecBackend);
         backend && applies_to(field_spec(Field::SpecBackend), entry) &&
-        std::get<std::string>(backend->value) == "none") {
+        (std::get<std::string>(backend->value) == "none" ||
+         std::get<std::string>(backend->value) == "off")) {
         assignment(merged, Field::DraftTokens)  = Assignment{std::uint64_t{0}, backend->source};
         assignment(merged, Field::ProposalHead) = Assignment{std::string("full"), backend->source};
         assignment(merged, Field::SpecLengthPolicy) = Assignment{DefaultValue{}, backend->source};
@@ -347,7 +351,9 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
         if (!setting || !applies_to(spec, entry)) continue;
         launch.provenance.fields.emplace(spec.key, setting->source);
         const auto& value = setting->value;
-        if (std::holds_alternative<DefaultValue>(value)) continue;
+        if (std::holds_alternative<DefaultValue>(value) && spec.field != Field::DraftTokens &&
+            spec.field != Field::NgramDraftTokens)
+            continue;
         const auto u64     = [&] { return std::get<std::uint64_t>(value); };
         const auto u32     = [&] { return static_cast<std::uint32_t>(u64()); };
         const auto real    = [&] { return static_cast<float>(std::get<double>(value)); };
@@ -397,6 +403,58 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
         case Field::MemoryHeadroom:
             engine.memory_headroom_bytes = u64();
             break;
+        case Field::MinFreeVramMib:
+            engine.min_free_vram_bytes = static_cast<std::size_t>(u64() << 20);
+            break;
+        case Field::VramPastBudget:
+            engine.vram_past_budget = boolean();
+            break;
+        case Field::VramElastic:
+            engine.vram_elastic = boolean();
+            break;
+        case Field::PoolWorkers:
+            engine.moe.cpu_workers = u32();
+            break;
+        case Field::PoolCores:
+            engine.moe.cpu_cores = parse_cpu_cores(string());
+            break;
+        case Field::ExpertProfile:
+            engine.moe.expert_profile_path    = path();
+            engine.moe.expert_profile_enabled = true;
+            break;
+        case Field::ExpertProfileCache:
+            engine.moe.expert_profile_enabled = boolean();
+            break;
+        case Field::RouteTailSkip:
+            engine.moe.route_tail_skip = static_cast<std::int32_t>(u64());
+            break;
+        case Field::RoutePrior:
+            engine.moe.route_prior = real();
+            break;
+        case Field::ExpertStripe: {
+            engine.expert_stripe_dirs.clear();
+            const std::string& raw = string();
+            std::size_t start      = 0;
+            while (start <= raw.size()) {
+                const auto sep  = raw.find_first_of(",;", start);
+                const auto end  = sep == std::string::npos ? raw.size() : sep;
+                auto token      = std::string_view(raw).substr(start, end - start);
+                while (!token.empty() && (token.front() == ' ' || token.front() == '\t'))
+                    token.remove_prefix(1);
+                while (!token.empty() && (token.back() == ' ' || token.back() == '\t'))
+                    token.remove_suffix(1);
+                if (!token.empty()) {
+                    auto dir = std::filesystem::path(token);
+                    if (setting->source.kind == ConfigSourceKind::File && dir.is_relative())
+                        dir = command.config_path.parent_path() / dir;
+                    engine.expert_stripe_dirs.push_back(
+                        std::filesystem::absolute(dir).lexically_normal());
+                }
+                if (sep == std::string::npos) break;
+                start = sep + 1;
+            }
+            break;
+        }
         case Field::PrefillChunk:
             engine.prefill_chunk = u32();
             break;
@@ -446,10 +504,28 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
             engine.context_cost.preset_path = path();
             break;
         case Field::SpecBackend:
-            engine.speculative.backend = parse_speculative_backend(string());
+            apply_speculative_backend(engine.speculative, string());
             break;
         case Field::DraftTokens:
-            engine.speculative.draft_tokens = u32();
+            if (std::holds_alternative<DefaultValue>(value)) {
+                engine.speculative.draft_tokens_auto = true;
+                engine.speculative.draft_tokens      = 0;
+            } else {
+                engine.speculative.draft_tokens_auto = false;
+                engine.speculative.draft_tokens      = u32();
+            }
+            break;
+        case Field::NgramDraftTokens:
+            if (std::holds_alternative<DefaultValue>(value)) {
+                engine.speculative.ngram_draft_tokens_auto = true;
+                engine.speculative.ngram_draft_tokens      = 0;
+            } else {
+                engine.speculative.ngram_draft_tokens_auto = false;
+                engine.speculative.ngram_draft_tokens      = u32();
+            }
+            break;
+        case Field::NgramMinMatch:
+            engine.speculative.ngram_min_match = u32();
             break;
         case Field::ProposalHead:
             engine.speculative.proposal_head =

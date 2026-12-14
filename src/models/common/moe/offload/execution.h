@@ -26,7 +26,8 @@ struct ExecutionRequirements {
 // GPU subset is All, None or MaskOnes; the CPU always consumes its complement.
 [[nodiscard]] ExecutionRequirements
 describe_execution(const ops::MoeProfile& profile, ops::ExpertSubsetKind gpu_subset,
-                   ops::MoeEpilogue epilogue, std::int32_t min_tokens, std::int32_t max_tokens);
+                   ops::MoeEpilogue epilogue, std::int32_t min_tokens, std::int32_t max_tokens,
+                   const ops::SigmoidRouteProfile* sigmoid_routing = nullptr);
 
 struct HostExecutionView {
     CpuExecutionView cpu;
@@ -62,6 +63,8 @@ struct PreparedExecution {
     ExecutionView execution;
     Frame frame;
     ExecutionRequirements requirements;
+    std::int32_t route_tail_skip = 0;
+    float route_prior            = 0.0F;
 };
 
 [[nodiscard]] PreparedExecution prepare_execution(const Parameters&, PartitionView,

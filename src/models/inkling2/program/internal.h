@@ -17,6 +17,8 @@ class GraphInputs;
 
 enum class ComputePhase {
     Forward,
+    AwaitTargetGraph,
+    AwaitTextRun,
     AwaitForward,
     Decision,
     AwaitResult,
@@ -25,6 +27,8 @@ enum class ComputePhase {
     PendingCommit,
     Retiring
 };
+
+enum class TextRunMode { OrdinaryDecode, Sequence, PackedPrefill, SpeculativeVerify };
 
 struct PackedPrefill {
     execution::PackedPrefillUpdate update;
@@ -49,6 +53,10 @@ struct ComputeFrame {
     execution::BatchView batch;
     Tensor hidden;
     Tensor sampled_hidden;
+    Tensor target_aux;
+    std::unique_ptr<execution::TextRun> text_run;
+    TextRunMode text_mode = TextRunMode::Sequence;
+    bool text_head        = false;
     GpuExecutionObservation gpu;
     AttentionWorkCounters attention;
     bool sequence = false, timed_prefill = false, counts_pending = false;
@@ -101,6 +109,13 @@ public:
     void main_forward(const execution::BatchView&, execution::StateUpdate, Tensor hidden,
                       const execution::FullAttentionSubmit&        = {},
                       std::optional<models::vision::EmbeddingView> = {});
+    void finish_main_forward(const execution::BatchView&, bool ragged, const Tensor& aux);
+    void start_text_run(TextRunMode, const execution::BatchView&, execution::StateUpdate,
+                        Tensor hidden, bool head,
+                        std::optional<models::vision::EmbeddingView> = {});
+    void advance_text_run();
+    void finish_text_run();
+    void advance_target_graph();
     void project_head(Tensor hidden);
 
     [[nodiscard]] execution::StateUpdate target_update(const execution::BatchView&);
@@ -137,7 +152,8 @@ public:
     void set_sampling_config(const WorkRow&, std::int32_t slot);
     void upload_sampling();
     [[nodiscard]] execution::BatchView decode_batch(std::int32_t tokens, std::int32_t rows,
-                                                    std::uint32_t visible);
+                                                    std::uint32_t visible,
+                                                    std::uint32_t active_tokens = 0);
     void select_frame(PhysicalBatchShape);
     [[nodiscard]] Tensor row(const TensorRegion&, std::int32_t rows);
     [[nodiscard]] MemorySpan host_region(const LayoutRegion&);

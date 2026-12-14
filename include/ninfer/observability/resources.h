@@ -45,6 +45,8 @@ struct MoeMemorySummary {
     std::size_t cpu_workspace_bytes = 0;
     std::uint64_t uploaded_bytes    = 0;
     std::uint64_t prefetched_bytes  = 0;
+    bool elastic_vram               = false;
+    std::size_t mapped_bytes        = 0;
 };
 
 struct GraphMemorySummary {

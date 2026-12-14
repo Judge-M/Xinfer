@@ -21,22 +21,24 @@ void require(bool condition, const char* message) {
 
 void profile(const SwiGLUProfile& p) {
     require(!p.softcap, "swiglu: softcap is not registered");
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
     const bool nvfp4 =
-        p.hidden == 4096 && p.intermediate == 6144 && p.gate_up_type == QType::NVFP4 &&
-        p.down_type == QType::NVFP4 && p.gate_up_layout == QuantLayout::BlockScaleK16M128x4 &&
+        p.hidden == 4096 && (p.intermediate == 6144 || p.intermediate == 12288) &&
+        p.gate_up_type == QType::NVFP4 && p.down_type == QType::NVFP4 &&
+        p.gate_up_layout == QuantLayout::BlockScaleK16M128x4 &&
         p.down_layout == QuantLayout::BlockScaleK16M128x4 &&
         p.gate_up_policy == LinearPolicy::AllowA4 && p.down_policy == LinearPolicy::AllowA4;
-    const bool bf16 = p.hidden == 4096 && p.intermediate == 1024 && p.gate_up_type == QType::BF16 &&
-                      p.down_type == QType::BF16 && p.gate_up_layout == QuantLayout::Contiguous &&
+    const bool bf16 = p.hidden == 4096 && (p.intermediate == 1024 || p.intermediate == 2048) &&
+                      p.gate_up_type == QType::BF16 && p.down_type == QType::BF16 &&
+                      p.gate_up_layout == QuantLayout::Contiguous &&
                       p.down_layout == QuantLayout::Contiguous &&
                       p.gate_up_policy == LinearPolicy::A16Only &&
                       p.down_policy == LinearPolicy::A16Only;
     const bool q8 =
-        p.hidden == 4096 && p.intermediate == 1024 && p.gate_up_type == QType::Q8_G32_FP16 &&
-        p.down_type == QType::Q8_G32_FP16 && p.gate_up_layout == QuantLayout::RowSplit &&
-        p.down_layout == QuantLayout::RowSplit && p.gate_up_policy == LinearPolicy::A16Only &&
-        p.down_policy == LinearPolicy::A16Only;
+        p.hidden == 4096 && (p.intermediate == 1024 || p.intermediate == 2048) &&
+        p.gate_up_type == QType::Q8_G32_FP16 && p.down_type == QType::Q8_G32_FP16 &&
+        p.gate_up_layout == QuantLayout::RowSplit && p.down_layout == QuantLayout::RowSplit &&
+        p.gate_up_policy == LinearPolicy::A16Only && p.down_policy == LinearPolicy::A16Only;
     const bool mxfp8 = p.hidden == 4096 && (p.intermediate == 1024 || p.intermediate == 6144) &&
                        p.gate_up_type == QType::MXFP8 && p.down_type == QType::MXFP8 &&
                        p.gate_up_layout == QuantLayout::RowGroupScale &&
@@ -61,7 +63,8 @@ std::size_t capacity(const SwiGLUProfile& p, int tokens) {
     WorkspaceLayoutBuilder layout;
     if (detail::swiglu_ffn::scaled_fp8_format(p.gate_up_type))
         return detail::swiglu_ffn::scaled_fp8_workspace_bytes(p, tokens);
-    if (p.gate_up_type == QType::Q8_G32_FP16) return detail::swiglu_ffn::q8_workspace_bytes(tokens);
+    if (p.gate_up_type == QType::Q8_G32_FP16)
+        return detail::swiglu_ffn::q8_workspace_bytes(tokens, p.intermediate);
     if (p.gate_up_type == QType::BF16) {
         (void)layout.alloc_bytes(std::size_t(p.intermediate) * tokens * sizeof(float));
         return layout.peak_bytes(1);
@@ -83,7 +86,7 @@ std::size_t swiglu_workspace_capacity_bytes(const SwiGLUProfile& p, int first, i
     if (detail::swiglu_ffn::scaled_fp8_format(p.gate_up_type))
         return detail::swiglu_ffn::scaled_fp8_workspace_capacity_bytes(p, first, last);
     if (p.gate_up_type == QType::Q8_G32_FP16)
-        return detail::swiglu_ffn::q8_workspace_capacity_bytes(first, last);
+        return detail::swiglu_ffn::q8_workspace_capacity_bytes(first, last, p.intermediate);
     auto result = std::max(capacity(p, first), capacity(p, last));
     // Switching from the FP32 small-call product to a direct A4 product reduces live storage.
     if (p.gate_up_type == QType::NVFP4 && first <= 128 && last >= 128)
@@ -133,7 +136,7 @@ void swiglu(const Tensor& x, const SwiGLUProfile& p, const SwiGLUWeights& weight
             read(w->scales, std::size_t(w->n) * w->k / 16);
         }
     }
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
     if (detail::swiglu_ffn::scaled_fp8_format(p.gate_up_type)) {
         detail::swiglu_ffn::launch_scaled_fp8_ffn(x, weights, out, *p.clamp_limit, work,
                                                   execution.stream());
@@ -164,7 +167,7 @@ void swiglu(const Tensor& x, const SwiGLUProfile& p, const SwiGLUWeights& weight
 #endif
 }
 
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
 namespace detail::swiglu_ffn {
 void launch_ffn_join(const Tensor& x, const SwiGLUWeights& weights, Tensor& output,
                      RoutedSwiGLUContribution routed, float limit, MemoryArena& workspace,

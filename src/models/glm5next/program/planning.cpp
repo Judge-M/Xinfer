@@ -1,10 +1,12 @@
 #include "models/glm5next/program/planning.h"
 
 #include "core/platform.h"
+#include "models/common/moe/offload/plan.h"
 #include "models/glm5next/work.h"
 #include "models/glm5next/session/planning.h"
 
 #include <algorithm>
+#include <numeric>
 
 namespace ninfer::models::glm5next {
 namespace {
@@ -81,7 +83,8 @@ context::ContextDirectorySpec schema(const ExecutionPlan& p, std::size_t capacit
 std::size_t ExecutionPlan::pinned_bytes() const {
     return (workspace.vision ? workspace.vision->encoder.host_staging_bytes : 0) +
            frame.host_ingress.bytes + frame.sampling_ingress.bytes + pinned_output_bytes +
-           2 * mapping_elements * sizeof(std::int64_t) + pinned_context_counts_bytes();
+           2 * mapping_elements * sizeof(std::int64_t) + pinned_context_counts_bytes() +
+           (moe ? moe->description().bridge_pinned_bytes : 0);
 }
 
 std::size_t ExecutionPlan::pinned_context_counts_bytes() const {
@@ -90,6 +93,7 @@ std::size_t ExecutionPlan::pinned_context_counts_bytes() const {
 
 std::size_t ExecutionPlan::device_bytes() const {
     return capacity.device_bytes + fixed_bytes + workspace.bytes +
+           (moe ? moe->description().device_bytes : 0) +
            (workspace.vision ? workspace.vision->output_bytes : 0);
 }
 
@@ -97,9 +101,59 @@ std::size_t ExecutionPlan::reservation_bytes() const {
     return device_bytes() + (NINFER_SHARED_PHYSICAL_MEMORY ? pinned_bytes() : 0);
 }
 
+std::shared_ptr<const moe::Plan>
+describe_moe_plan(const execution::ModelProfile& profile, const MoeOptions& o,
+                  std::span<const moe::BankDescription> banks) {
+    std::vector<ExpertBankCacheSpec> specs;
+    specs.reserve(banks.size());
+    for (const auto& bank : banks)
+        specs.push_back({bank.gate_up.layout, bank.down.layout, false});
+    std::vector<moe::LayerSpec> layers;
+    std::vector<ExpertBankId> traversal;
+    const auto& priority_rows = o.expert_priority;
+    if (priority_rows && priority_rows->size() != profile.text.layers.size())
+        throw std::invalid_argument("GLM5Next MoE priority row count differs from text layers");
+    for (std::size_t i = 0; i < profile.text.layers.size(); ++i) {
+        const auto* m = std::get_if<execution::MoeProfile>(&profile.text.layers[i].ffn);
+        if (!m) {
+            if (priority_rows && !(*priority_rows)[i].empty())
+                throw std::invalid_argument("GLM5Next dense layer cannot carry MoE priority");
+            continue;
+        }
+        specs.at(m->bank.index).resident = false;
+        const auto experts               = m->math.routed.experts;
+        std::vector<std::uint32_t> priority(experts);
+        if (priority_rows) {
+            if ((*priority_rows)[i].size() != std::size_t(experts))
+                throw std::invalid_argument("GLM5Next MoE priority row size differs from experts");
+            priority = (*priority_rows)[i];
+        } else {
+            std::iota(priority.begin(), priority.end(), 0U);
+        }
+        const moe::HybridPolicy hybrid{32, 16};
+        layers.push_back(
+            {m->bank,
+             {m->math.routed, m->math.shared},
+             ops::MoeEpilogue::Write,
+             std::move(priority),
+             hybrid,
+             m->math.routing});
+        traversal.push_back(m->bank);
+    }
+    if (layers.empty()) return {};
+    for (std::size_t b = 0; b < specs.size(); ++b) {
+        const bool in_text =
+            std::any_of(traversal.begin(), traversal.end(), [&](ExpertBankId id) {
+                return id.index == b;
+            });
+        if (!in_text) specs[b].resident = true;
+    }
+    return moe::offload::describe_schedule(specs, layers, traversal);
+}
+
 ExecutionPlan plan_execution(std::shared_ptr<const execution::ModelProfile> profile,
                              const EngineOptions& o, KvCacheVectorFormat index_format, int sm_count,
-                             BatchExecutionSpec batches) {
+                             BatchExecutionSpec batches, std::shared_ptr<const moe::Plan> moe) {
     if (!profile)
         throw std::invalid_argument("GLM5Next execution planning requires its weight profile");
     ExecutionPlan out;
@@ -109,11 +163,12 @@ ExecutionPlan plan_execution(std::shared_ptr<const execution::ModelProfile> prof
     if (out.batches->resident_capacity() != out.shape.max_concurrency ||
         out.batches->attention_owners() != out.profile->local.size)
         throw std::invalid_argument("GLM batch plan differs from its execution resources");
-    out.decode_routes             = make_decode_routes(out.shape, *out.batches);
+    out.decode_routes  = make_decode_routes(out.shape, *out.batches);
     out.use_cuda_graph = !out.batches->graph_rows().empty();
     out.state          = plan_state(*out.profile, out.shape.linear_state_dtype);
-    out.workspace =
-        execution::plan_workspace(*out.profile, out.shape, sm_count, o.vision_memory_budget_bytes);
+    out.moe            = std::move(moe);
+    out.workspace      = execution::plan_workspace(*out.profile, out.shape, sm_count,
+                                                   o.vision_memory_budget_bytes, out.moe.get());
     const auto& c = out.profile->config.text;
     LayoutBuilder b;
     const auto storage = latent_storage(o.kv_cache);
@@ -180,6 +235,7 @@ runtime::ContextCapacityPlan describe_execution_capacity(const ExecutionPlan& p)
                     count(std::uint64_t(concurrent) * (pages(short_tokens) + 1)),
                     count(std::uint64_t(concurrent) * (pages(short_tokens - 1) + suffix_pages))));
     out.fixed_device_bytes = p.fixed_bytes + p.workspace.bytes +
+                             (p.moe ? p.moe->description().device_bytes : 0) +
                              (p.workspace.vision ? p.workspace.vision->output_bytes : 0) +
                              (NINFER_SHARED_PHYSICAL_MEMORY ? p.pinned_bytes() : 0);
     out.fixed_host_bytes = p.pinned_bytes();

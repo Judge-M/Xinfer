@@ -10,6 +10,7 @@
 #include "regex_converter.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <map>
 #include <mutex>
@@ -436,6 +437,78 @@ std::uint32_t GrammarSession::masks(std::span<const std::int32_t> drafts,
     if (advanced) { impl_->matcher.Rollback(advanced); }
     if (impl_->state) impl_->state->discard();
     return dead;
+}
+
+GrammarDraftRefinement GrammarSession::refine_drafts(std::span<const std::int32_t> drafts,
+                                                     std::vector<std::int32_t>& out,
+                                                     std::uint32_t max_k, bool allow_append) {
+    if (impl_->tentative) {
+        throw std::logic_error("cannot refine speculative drafts on tentative grammar state");
+    }
+    GrammarDraftRefinement result;
+    out.clear();
+    if (max_k == 0 || impl_->matcher.IsTerminated()) {
+        result.pruned = !drafts.empty();
+        return result;
+    }
+    std::vector<std::uint32_t> scratch(impl_->words, 0);
+    int advanced = 0;
+    const auto limit = std::min<std::size_t>(drafts.size(), max_k);
+    try {
+        for (std::size_t i = 0; i < limit; ++i) {
+            if (impl_->matcher.IsTerminated()) {
+                result.pruned = true;
+                break;
+            }
+            impl_->fill(scratch);
+            const auto token = drafts[i];
+            if (token < 0 || token >= impl_->vocabulary ||
+                (scratch[token / 32] & (1u << (token % 32))) == 0 ||
+                !impl_->matcher.AcceptToken(token)) {
+                result.pruned = true;
+                break;
+            }
+            ++advanced;
+            if (impl_->state && !impl_->state->accept(impl_->token_bytes->pieces()[token])) {
+                result.pruned = true;
+                break;
+            }
+            out.push_back(token);
+            ++result.kept;
+        }
+        if (limit < drafts.size()) { result.pruned = true; }
+        while (allow_append && out.size() < max_k && !impl_->matcher.IsTerminated()) {
+            impl_->fill(scratch);
+            std::uint64_t total_allowed = 0;
+            std::int32_t forced_token   = -1;
+            for (std::size_t w = 0; w < scratch.size(); ++w) {
+                const std::uint32_t bits = scratch[w];
+                if (bits == 0) { continue; }
+                const int cnt = std::popcount(bits);
+                total_allowed += static_cast<std::uint64_t>(cnt);
+                if (total_allowed > 1) { break; }
+                forced_token = static_cast<std::int32_t>(w * 32 + std::countr_zero(bits));
+            }
+            if (total_allowed != 1 || forced_token < 0 || forced_token >= impl_->vocabulary ||
+                !impl_->matcher.AcceptToken(forced_token)) {
+                break;
+            }
+            ++advanced;
+            if (impl_->state &&
+                !impl_->state->accept(impl_->token_bytes->pieces()[forced_token])) {
+                break;
+            }
+            out.push_back(forced_token);
+            ++result.forced;
+        }
+    } catch (...) {
+        if (advanced) { impl_->matcher.Rollback(advanced); }
+        if (impl_->state) { impl_->state->discard(); }
+        throw;
+    }
+    if (advanced) { impl_->matcher.Rollback(advanced); }
+    if (impl_->state) { impl_->state->discard(); }
+    return result;
 }
 
 void GrammarSession::accept(std::int32_t token) { accept(std::span(&token, 1)); }

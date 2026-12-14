@@ -105,7 +105,8 @@ __global__ void router_token_tile(const __nv_bfloat16* x, const __nv_bfloat16* w
 
 template <class Shape, bool Partial, bool FixedIndices = false>
 __global__ void select_routes(const float* scores, int* ids, float* alpha, float* beta,
-                              bool programmatic, TokenValidity validity) {
+                              bool programmatic, TokenValidity validity,
+                              const std::int32_t* resident_mask, float route_prior) {
     __shared__ float reduced[Shape::control_rows], selected[Shape::top_k];
     const int token = blockIdx.x, tid = threadIdx.x;
     if (!tid && programmatic) { pdl::trigger_dependents(); }
@@ -130,14 +131,16 @@ __global__ void select_routes(const float* scores, int* ids, float* alpha, float
     if (tid < 32) {
         select_experts<Shape, FixedIndices>(
             Partial ? reduced : scores + std::int64_t(token) * Shape::score_rows,
-            ids + token * Shape::top_k, alpha + token * Shape::top_k, beta + token, selected, true);
+            ids + token * Shape::top_k, alpha + token * Shape::top_k, beta + token, selected, true,
+            resident_mask, route_prior);
     }
 }
 
 template <class Shape>
 __global__ void select_count_routes(const float* scores, int* ids, float* alpha, float* beta,
                                     int* local, int* tile_counts, int tokens,
-                                    TokenValidity validity) {
+                                    TokenValidity validity, const std::int32_t* resident_mask,
+                                    float route_prior) {
     constexpr int TileTokens = 8;
     __shared__ int counts[Shape::experts];
     __shared__ float selected[TileTokens][Shape::top_k];
@@ -148,7 +151,8 @@ __global__ void select_count_routes(const float* scores, int* ids, float* alpha,
     if (token < tokens) {
         select_experts<Shape>(scores + std::int64_t(token) * Shape::score_rows,
                               ids + token * Shape::top_k, alpha + token * Shape::top_k,
-                              beta + token, selected[warp], validity.contains(token));
+                              beta + token, selected[warp], validity.contains(token),
+                              resident_mask, route_prior);
         __syncwarp();
         if (!lane) {
 #pragma unroll
@@ -223,25 +227,29 @@ void launch_route_shape(const Tensor& x, const Weight& control, const ExpertRout
     if (plan.count_assignments) {
         select_count_routes<S><<<(tokens + 7) / 8, 256, 0, stream>>>(
             storage.scores, ids, alpha, beta, storage.local_ranks, storage.tile_counts, tokens,
-            validity);
+            validity, hints.route_resident_mask, hints.route_prior);
         CUDA_CHECK(cudaGetLastError());
     } else if (plan.algorithm == RouterAlgorithm::TokenTile) {
         if (plan.programmatic) {
             CUDA_CHECK(pdl::launch_dependent({dim3(tokens), dim3(128), 0, stream},
                                              select_routes<S, true>, storage.scores, ids, alpha,
-                                             beta, true, validity));
+                                             beta, true, validity, hints.route_resident_mask,
+                                             hints.route_prior));
         } else {
-            select_routes<S, true>
-                <<<tokens, 128, 0, stream>>>(storage.scores, ids, alpha, beta, false, validity);
+            select_routes<S, true><<<tokens, 128, 0, stream>>>(
+                storage.scores, ids, alpha, beta, false, validity, hints.route_resident_mask,
+                hints.route_prior);
             CUDA_CHECK(cudaGetLastError());
         }
     } else {
         if (plan.network_topk) {
             select_routes<S, false, true><<<tokens, 32, 0, stream>>>(
-                storage.scores, ids, alpha, beta, plan.programmatic, validity);
+                storage.scores, ids, alpha, beta, plan.programmatic, validity,
+                hints.route_resident_mask, hints.route_prior);
         } else {
-            select_routes<S, false><<<tokens, 32, 0, stream>>>(storage.scores, ids, alpha, beta,
-                                                               plan.programmatic, validity);
+            select_routes<S, false><<<tokens, 32, 0, stream>>>(
+                storage.scores, ids, alpha, beta, plan.programmatic, validity,
+                hints.route_resident_mask, hints.route_prior);
         }
         CUDA_CHECK(cudaGetLastError());
     }

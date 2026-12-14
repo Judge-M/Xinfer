@@ -83,8 +83,9 @@ public:
 
     bool start(ExpertBankId bank, const Tensor& hidden, Tensor& output,
                ops::MoeTokenValidity validity, MemoryArena& workspace,
-               const ops::MoeExecutionHints& hints) override {
-        return resources_.start(bank, hidden, output, validity, workspace, hints);
+               const ops::MoeExecutionHints& hints,
+               const Parameters* call_parameters) override {
+        return resources_.start(bank, hidden, output, validity, workspace, hints, call_parameters);
     }
 
     bool poll() override { return resources_.poll(); }
@@ -94,7 +95,8 @@ public:
     std::shared_ptr<const moe::LayerGraphDefinition>
     capture_layer(ExpertBankId bank, CudaExecutionView cuda, TokenGeometry geometry,
                   const MixerBody& mixer, const GpuBody& body,
-                  const std::function<void()>& feature) override {
+                  const std::function<void()>& feature,
+                  const Parameters* call_parameters) override {
         auto out = std::make_shared<Definition>(resources_, bank);
         offload::capture_layer(
             out->definition, resources_, bank, cuda, geometry, mixer,
@@ -106,7 +108,7 @@ public:
                                 hints);
                 });
             },
-            feature);
+            feature, call_parameters);
         return out;
     }
 
@@ -122,6 +124,10 @@ public:
 
     const ScheduleDescription& description() const noexcept override { return description_; }
 
+    std::size_t adjust_vram_budget(std::size_t target_bytes) override {
+        return resources_.adjust_vram_budget(target_bytes);
+    }
+
 private:
     void begin_activity(std::int32_t physical_tokens, std::int32_t active_tokens) override {
         if (active_) throw std::logic_error("MoE traversal is already active");
@@ -133,6 +139,9 @@ private:
     void end_activity() noexcept override {
         activity_.reset();
         active_ = false;
+        try {
+            resources_.end_step();
+        } catch (...) {}
     }
 
     void begin_preparation() override { preparation_.emplace(resources_); }
@@ -154,12 +163,13 @@ public:
 
     const ScheduleDescription& description() const noexcept override { return description_; }
 
-    std::shared_ptr<const moe::Plan> resolve(std::size_t available, std::int32_t max_tokens,
-                                             std::span<const TokenGeometry> geometries,
-                                             std::uint32_t workers) const override {
+    std::shared_ptr<const moe::Plan> resolve(
+        std::size_t available, std::int32_t max_tokens, std::span<const TokenGeometry> geometries,
+        std::uint32_t workers, std::span<const std::uint32_t> cores = {},
+        const ScheduleRuntimeOptions& runtime = {}) const override {
         CpuTopology topology;
-        auto resolved =
-            resolve_plan(*plan_, banks_, available, max_tokens, geometries, topology, workers);
+        auto resolved = resolve_plan(*plan_, banks_, available, max_tokens, geometries, topology,
+                                     workers, cores, runtime);
         return resolved ? std::make_shared<Planned>(std::move(*resolved), banks_) : nullptr;
     }
 
@@ -171,8 +181,9 @@ public:
                           : layer.hybrid_max_tokens;
         const auto end = std::min(last, limit);
         if (first > end) return 0;
-        return describe_execution(layer.spec.profile, ops::ExpertSubsetKind::MaskOnes,
-                                  layer.spec.epilogue, first, end)
+        return describe_execution(
+                   layer.spec.profile, ops::ExpertSubsetKind::MaskOnes, layer.spec.epilogue, first,
+                   end, layer.spec.sigmoid_routing ? &*layer.spec.sigmoid_routing : nullptr)
             .gpu_workspace_bytes;
     }
 
@@ -195,8 +206,9 @@ private:
 } // namespace
 
 std::shared_ptr<const moe::Plan> describe_schedule(std::span<const ExpertBankCacheSpec> banks,
-                                                   std::span<const LayerSpec> layers) {
-    return std::make_shared<Planned>(offload::describe_plan(banks, layers),
+                                                   std::span<const LayerSpec> layers,
+                                                   std::span<const ExpertBankId> traversal) {
+    return std::make_shared<Planned>(offload::describe_plan(banks, layers, traversal),
                                      std::vector<ExpertBankCacheSpec>(banks.begin(), banks.end()));
 }
 

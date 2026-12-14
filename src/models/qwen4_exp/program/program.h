@@ -44,6 +44,7 @@ public:
     [[nodiscard]] std::optional<GraphMemorySummary> graph_memory_observation() const;
     [[nodiscard]] RankMemoryBudget resource_budget() const;
     void reset_measurement_peaks() noexcept;
+    std::size_t adjust_vram_budget(std::size_t target_bytes);
     [[nodiscard]] MemorySpan input_storage();
 
 private:

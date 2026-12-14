@@ -7,4 +7,6 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n5120_k2304.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n2048_k2304.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n3072_k1024_bias.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/../dgx_spark/shapes/n20480_k1536.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/../dgx_spark/shapes/n320_k4096.cu"
 )

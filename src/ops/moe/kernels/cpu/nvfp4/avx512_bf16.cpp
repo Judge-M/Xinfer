@@ -11,7 +11,7 @@ struct Simd : common::cpu::avx512::F32 {
         return common::cpu::avx512::decode_nvfp4(codes, scale);
     }
 
-    static bool safe(const std::uint16_t* input) noexcept {
+    static bool safe(const std::uint16_t* input, int hidden) noexcept {
         for (int k = 0; k < hidden; k += 32) {
             const auto words    = _mm512_loadu_si512(input + k);
             const auto absolute = _mm512_and_si512(words, _mm512_set1_epi16(0x7fff));
@@ -25,7 +25,7 @@ struct Simd : common::cpu::avx512::F32 {
         return true;
     }
 
-    template <int Rows, int Columns>
+    template <int Hidden, int Rows, int Columns>
     static void gate_dot(const Matrix& matrix, const int (&rows)[Rows],
                          const std::uint16_t* const (&x)[Columns],
                          float (&out)[Rows][Columns]) noexcept {
@@ -33,11 +33,11 @@ struct Simd : common::cpu::avx512::F32 {
         const std::uint8_t* codes[Rows];
         const std::uint8_t* scales[Rows];
         for (int r = 0; r < Rows; ++r) {
-            codes[r]  = matrix.codes + rows[r] * (hidden / 2);
-            scales[r] = matrix.scales + common::nvfp4_scale_byte_offset(rows[r], 0, hidden);
+            codes[r]  = matrix.codes + rows[r] * (Hidden / 2);
+            scales[r] = matrix.scales + common::nvfp4_scale_byte_offset(rows[r], 0, Hidden);
             for (int c = 0; c < Columns; ++c) { sums[r][c] = zero(); }
         }
-        for (int k = 0; k < hidden; k += 32) {
+        for (int k = 0; k < Hidden; k += 32) {
             __m512bh input[Columns];
             for (int c = 0; c < Columns; ++c) { input[c] = (__m512bh)_mm512_loadu_si512(x[c] + k); }
             const int s = (k / 64) * 512 + ((k / 16) & 3);
@@ -57,6 +57,10 @@ struct Simd : common::cpu::avx512::F32 {
 } // namespace
 
 void run_avx512_bf16(void* argument, const CpuWorkerContext& worker) noexcept {
-    compute<Simd>(argument, worker);
+    compute<Simd, kQwenShape>(argument, worker);
+}
+
+void run_clamped_avx512_bf16(void* argument, const CpuWorkerContext& worker) noexcept {
+    compute<Simd, kGlmClampedShape>(argument, worker);
 }
 } // namespace ninfer::ops::detail::moe_cpu::nvfp4

@@ -286,6 +286,8 @@ private:
 [[nodiscard]] PreparedSession prepare_session(std::shared_ptr<const ModelDefinition>,
                                               PreparedContext, std::uint32_t checkpoint_interval,
                                               std::uint32_t vision_max_features);
+[[nodiscard]] PreparedSession prepare_session(std::shared_ptr<const ModelDefinition>,
+                                              LocalSessionPlan);
 
 class Session {
 public:

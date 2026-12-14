@@ -32,17 +32,14 @@ struct RouterLogitsOutput {
         data[std::int64_t(token) * 288 + row] = value;
     }
 };
-} // namespace
-
-const RouteProfile moe_sigmoid::registered_route{4096, 288, 8};
-
-std::size_t moe_sigmoid::workspace_capacity_bytes(int, int last) {
-    return std::size_t(registered_route.experts) * last * sizeof(float);
+std::size_t h4096_workspace(int, int last) {
+    return std::size_t(288) * last * sizeof(float);
 }
 
-void moe_sigmoid::launch(const Tensor& x, const Weight& w, const Tensor& bias, ExpertRoutes& routes,
-                         const SigmoidRouteProfile& profile, float* scores,
-                         moe_cuda::TokenValidity validity, cudaStream_t stream) {
+void h4096_launch(const Tensor& x, const Weight& w, const Tensor& bias, ExpertRoutes& routes,
+                  const SigmoidRouteProfile& profile, float* scores,
+                  moe_cuda::TokenValidity validity, const MoeExecutionHints& hints,
+                  cudaStream_t stream) {
     const auto p = bf16_a16_operands(x, w);
     const RouterLogitsOutput out{scores};
     const LinearIdentityEpilogue epi{};
@@ -67,12 +64,19 @@ void moe_sigmoid::launch(const Tensor& x, const Weight& w, const Tensor& bias, E
             <<<(p.tokens + Warps - 1) / Warps, Warps * 32, 0, stream>>>(
                 scores, static_cast<const float*>(bias.data), static_cast<int*>(routes.ids.data),
                 static_cast<float*>(routes.coefficients.data), p.tokens, profile.scaling_factor,
-                profile.normalization_epsilon, validity);
+                profile.normalization_epsilon, validity, hints.route_resident_mask,
+                hints.route_prior);
     };
     if (p.tokens < 512)
         select.template operator()<4>();
     else
         select.template operator()<8>();
     CUDA_CHECK(cudaGetLastError());
+}
+} // namespace
+
+const moe_sigmoid::Shape& moe_sigmoid::h4096_e288_k8() {
+    static const Shape shape{{4096, 288, 8}, h4096_workspace, h4096_launch};
+    return shape;
 }
 } // namespace ninfer::ops::detail

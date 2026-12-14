@@ -18,7 +18,7 @@ target_link_libraries(xinfer-serve PRIVATE ninfer_serve ninfer_product_logging)
 
 add_executable(xinfer-swap swap/main.cpp)
 ninfer_internal_includes(xinfer-swap)
-target_link_libraries(xinfer-swap PRIVATE xinfer_swap ninfer_product_logging)
+target_link_libraries(xinfer-swap PRIVATE xinfer_swap ninfer_cpu ninfer_product_logging)
 
 add_executable(xinfer-perplexity
   perplexity/main.cpp

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/common/context/directory.h"
+#include "models/common/moe/schedule.h"
 #include "models/common/speculative/round_plan.h"
 #include "models/glm5next/execution/workspace.h"
 #include "models/glm5next/program/frame.h"
@@ -19,6 +20,7 @@ struct ExecutionPlan {
     std::optional<CacheLayout> mtp;
     FrameLayout frame;
     execution::WorkspacePlan workspace;
+    std::shared_ptr<const moe::Plan> moe;
     std::array<LayoutRegion, 2> peer_staging;
     std::size_t fixed_bytes         = 0;
     std::size_t mapping_elements    = 0;
@@ -32,10 +34,15 @@ struct ExecutionPlan {
     [[nodiscard]] std::size_t reservation_bytes() const;
 };
 
+[[nodiscard]] std::shared_ptr<const moe::Plan>
+describe_moe_plan(const execution::ModelProfile&, const MoeOptions&,
+                  std::span<const moe::BankDescription>);
+
 // Plans eager execution resources. The Program's graph preparation accounts its own storage.
 [[nodiscard]] ExecutionPlan plan_execution(std::shared_ptr<const execution::ModelProfile>,
                                            const EngineOptions&, KvCacheVectorFormat index_format,
-                                           std::int32_t sm_count, BatchExecutionSpec);
+                                           std::int32_t sm_count, BatchExecutionSpec,
+                                           std::shared_ptr<const moe::Plan> = {});
 [[nodiscard]] runtime::ContextCapacityPlan describe_execution_capacity(const ExecutionPlan&);
 // Local parts only; the group preparation assembles the complete directory before construction.
 [[nodiscard]] context::ContextDirectorySpec describe_context(const ExecutionPlan&);

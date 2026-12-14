@@ -143,6 +143,9 @@ bool RankProgramImpl::can_discard(runtime::ExecutionTicket ticket) const {
 
 void RankProgramImpl::discard(runtime::ExecutionTicket ticket, runtime::CommandSequence command) {
     if (!can_discard(ticket)) throw std::logic_error("Inkling2 discard has no active execution");
+    if (compute->phase == ComputePhase::AwaitTargetGraph && graphs && compute->graph_route)
+        graphs->target(*compute->graph_route).cancel();
+    compute->text_run.reset();
     std::erase_if(events, [&](const auto& e) {
         return std::visit([&](const auto& v) { return v.ticket == ticket; }, e);
     });
@@ -156,6 +159,9 @@ void RankProgramImpl::discard(runtime::ExecutionTicket ticket, runtime::CommandS
 
 void RankProgramImpl::drain() {
     if (drained) return;
+    if (compute && compute->phase == ComputePhase::AwaitTargetGraph && graphs && compute->graph_route)
+        graphs->target(*compute->graph_route).cancel();
+    if (compute) compute->text_run.reset();
     std::exception_ptr error;
     try {
         resources.synchronize();
@@ -319,5 +325,9 @@ GraphPreparationSample RankProgram::prepare_execution(GraphPreparationMode mode)
 void RankProgram::release_execution() { impl_->release_graphs(); }
 
 void RankProgram::reset_measurement_peaks() noexcept { impl_->reset_peaks(); }
+
+std::size_t RankProgram::adjust_vram_budget(std::size_t target_bytes) {
+    return impl_->resources.experts ? impl_->resources.experts->adjust_vram_budget(target_bytes) : 0;
+}
 
 } // namespace ninfer::models::inkling2

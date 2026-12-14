@@ -33,6 +33,7 @@ public:
     [[nodiscard]] RankMemoryUsage observe_resources() const;
     [[nodiscard]] std::optional<GraphMemorySummary> graph_memory_observation() const;
     void reset_measurement_peaks() noexcept;
+    std::size_t adjust_vram_budget(std::size_t target_bytes);
 
 private:
     explicit RankProgram(std::unique_ptr<detail::RankProgramImpl>);

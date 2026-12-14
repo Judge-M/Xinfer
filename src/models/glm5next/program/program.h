@@ -37,6 +37,7 @@ public:
     [[nodiscard]] RankMemoryUsage observe_resources() const;
     [[nodiscard]] RankMemoryBudget resource_budget() const;
     void reset_measurement_peaks() noexcept;
+    std::size_t adjust_vram_budget(std::size_t target_bytes);
 private:
     std::unique_ptr<detail::RankProgramImpl> impl_;
 };

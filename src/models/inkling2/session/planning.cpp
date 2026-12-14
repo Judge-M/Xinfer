@@ -3,6 +3,7 @@
 #include "models/inkling2/definition.h"
 #include "models/inkling2/frontend/resources.h"
 #include "models/inkling2/parallel/preparation.h"
+#include "models/inkling2/program/planning.h"
 
 #include <algorithm>
 
@@ -79,6 +80,31 @@ session_metadata_plan(const context::ContextDirectorySpec& schema,
                                 (sizeof(models::frontend::TokenSpan) + sizeof(double));
     }
     return metadata;
+}
+
+LocalSessionPlan plan_session(const ExecutionPlan& p) {
+    auto spec = describe_context(p);
+    std::vector<KVPageGeometry> caches{p.main.page.geometry};
+    if (p.dspark) caches.push_back(p.dspark->page.geometry);
+    PreparedContext prepared{
+        .shape     = p.shape,
+        .batches   = p.batches,
+        .states    = {describe_state(p.state)},
+        .directory = std::make_unique<context::ContextDirectory>(spec),
+        .spec      = std::move(spec),
+        .caches    = std::move(caches),
+    };
+    return {
+        .prepared            = std::move(prepared),
+        .checkpoint_interval = p.checkpoint_interval,
+        .vision_max_features = p.workspace.vision ? p.workspace.vision->max_features : 0,
+    };
+}
+
+PreparedSession prepare_session(std::shared_ptr<const ModelDefinition> definition,
+                                LocalSessionPlan plan) {
+    return prepare_session(std::move(definition), std::move(plan.prepared),
+                           plan.checkpoint_interval, plan.vision_max_features);
 }
 
 PreparedSession prepare_session(std::shared_ptr<const ModelDefinition> definition,

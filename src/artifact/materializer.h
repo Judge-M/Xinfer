@@ -1,6 +1,7 @@
 #pragma once
 
 #include "artifact/placement.h"
+#include "core/io/file.h"
 #include "core/buffer.h"
 #include "core/device.h"
 #include "core/weight_view.h"
@@ -19,7 +20,9 @@ struct MaterializationStats {
     std::uint64_t read_bytes = 0; // Actual payload reads, including direct-I/O alignment.
     std::uint64_t h2d_bytes  = 0;
     std::uint64_t device_capacity_bytes = 0;
-    std::uint64_t host_capacity_bytes   = 0; // Tensor backing, including alignment gaps.
+    std::uint64_t host_capacity_bytes          = 0; // Logical tensor backing, including alignment gaps.
+    std::uint64_t resident_host_capacity_bytes = 0; // Allocated RAM Host backing.
+    std::uint64_t mapped_host_bytes            = 0; // Zero-copy file-mapped Host weights.
     std::uint64_t retained_host_bytes   = 0; // Tensor payloads and retained resources.
     std::uint64_t owned_value_bytes     = 0;
     std::uint64_t peak_staging_bytes    = 0;
@@ -46,6 +49,7 @@ public:
     [[nodiscard]] bool has_device(ObjectHandle handle) const noexcept;
     // Empty for an ordinary Host parent. Registration uses materialize's execution device.
     [[nodiscard]] CudaHostView host_transfer_view(ObjectHandle handle) const;
+    [[nodiscard]] CudaHostView host_transfer_view(StorageId id) const;
     [[nodiscard]] const WeightParent& parent(StorageId, Device) const;
 
     [[nodiscard]] const MaterializationStats& stats() const noexcept { return stats_; }
@@ -59,8 +63,10 @@ private:
         std::vector<float> matrix_scales;
         std::optional<WeightParent> device;
         std::optional<WeightParent> host;
+        bool mapped_host_transfer = false;
     };
 
+    std::vector<io::MappedFile> mapped_files_;
     HostBuffer host_storage_;
     CudaHostRegistration host_registration_;
     std::optional<Device> transfer_device_;

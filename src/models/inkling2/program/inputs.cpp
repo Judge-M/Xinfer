@@ -79,7 +79,8 @@ void RankProgramImpl::set_sampling_config(const WorkRow& r, std::int32_t slot) {
 }
 
 execution::BatchView RankProgramImpl::decode_batch(std::int32_t t, std::int32_t b,
-                                                   std::uint32_t visible) {
+                                                   std::uint32_t visible,
+                                                   std::uint32_t active_tokens) {
     const auto& g = frame.rows;
     return {
         .tokens              = t,
@@ -93,6 +94,7 @@ execution::BatchView RankProgramImpl::decode_batch(std::int32_t t, std::int32_t 
         .main_tables         = row(g.main_tables, b),
         .dspark_tables       = frame.dspark ? row(g.dspark_tables, b) : Tensor{},
         .max_visible_tokens  = visible,
+        .active_tokens       = active_tokens,
     };
 }
 
@@ -160,6 +162,7 @@ void RankProgramImpl::prepare_inputs(std::span<const WorkRow> rows, const BatchP
             .main_tables         = row(frame.packed.tables, 1),
             .dspark_tables       = frame.dspark ? row(frame.packed.dspark_tables, 1) : Tensor{},
             .max_visible_tokens  = visible,
+            .active_tokens       = static_cast<std::uint32_t>(len),
         };
         return;
     }
@@ -191,7 +194,8 @@ void RankProgramImpl::prepare_inputs(std::span<const WorkRow> rows, const BatchP
         for (int i = 0; i < b; ++i) i32(g.snapshot_slots)[i] = i * t;
     }
 
-    std::uint32_t visible = 0;
+    std::uint32_t visible       = 0;
+    std::uint32_t active_tokens = 0;
     for (std::size_t idx = 0; idx < plan.members.size(); ++idx) {
         const auto logical              = plan.members[idx];
         const auto& r                   = rows[logical];
@@ -221,6 +225,7 @@ void RankProgramImpl::prepare_inputs(std::span<const WorkRow> rows, const BatchP
                 r.main_frontier + std::min<std::uint32_t>(k, count ? count - 1U : 0U);
         }
         if (count) visible = std::max(visible, r.main_frontier + count);
+        active_tokens += std::min<std::uint32_t>(count, t);
     }
 
     if (frame.sampling) {
@@ -240,7 +245,7 @@ void RankProgramImpl::prepare_inputs(std::span<const WorkRow> rows, const BatchP
                 rows[logical].ids.size() + (drafts.empty() ? 0U : drafts[logical]);
     }
 
-    f.batch = decode_batch(t, b, visible);
+    f.batch = decode_batch(t, b, visible, active_tokens);
 }
 
 void RankProgramImpl::prepare_packed_inputs(const ForwardWork& work) {
@@ -330,6 +335,7 @@ void RankProgramImpl::prepare_packed_inputs(const ForwardWork& work) {
         .main_tables         = row(layout.tables, segments),
         .dspark_tables       = frame.dspark ? row(layout.dspark_tables, segments) : Tensor{},
         .max_visible_tokens  = visible,
+        .active_tokens       = static_cast<std::uint32_t>(tokens),
     };
 }
 

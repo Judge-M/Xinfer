@@ -14,10 +14,11 @@ constexpr int H = 2304, E = 128, K = 8;
 
 struct RouteOutput {
     const float* bias;
+    const std::int32_t* resident_mask;
     int* ids;
     float* coefficients;
     int tokens;
-    float scale, epsilon;
+    float scale, epsilon, route_prior;
     moe_cuda::TokenValidity validity;
 };
 
@@ -34,6 +35,7 @@ __device__ __forceinline__ void finish_route(RouteOutput out, int token, LoadLog
         return;
     }
 
+    const bool apply_prior = out.resident_mask != nullptr && out.route_prior > 0.0f;
     unsigned keys[E / 32];
     float probabilities[E / 32];
 #pragma unroll
@@ -42,7 +44,9 @@ __device__ __forceinline__ void finish_route(RouteOutput out, int token, LoadLog
         const float logit   = load_logit(expert);
         const float exp_abs = expf(-fabsf(logit));
         probabilities[j]    = (logit < 0.0f ? exp_abs : 1.0f) / (1.0f + exp_abs);
-        keys[j]             = common::ordered_score_bits(probabilities[j] + out.bias[expert]);
+        const float boost =
+            apply_prior && out.resident_mask[expert] > 0 ? out.route_prior : 0.0f;
+        keys[j] = common::ordered_score_bits(probabilities[j] + out.bias[expert] + boost);
     }
 
     float numerator = 0.0f, denominator = out.epsilon;
@@ -281,11 +285,7 @@ constexpr Plan kPlans[]{
     {4256, 0, launch_fused_tma<Fused56>},
     staged_plan<WideLogits64, 4>(INT_MAX),
 };
-} // namespace
-
-const RouteProfile moe_sigmoid::registered_route{H, E, K};
-
-std::size_t moe_sigmoid::workspace_capacity_bytes(int first, int last) {
+std::size_t h2304_workspace(int first, int last) {
     std::size_t peak = 0;
     for (const auto& plan : kPlans) {
         if (first <= plan.last_token_count) {
@@ -297,18 +297,27 @@ std::size_t moe_sigmoid::workspace_capacity_bytes(int first, int last) {
     return peak;
 }
 
-void moe_sigmoid::launch(const Tensor& x, const Weight& w, const Tensor& bias, ExpertRoutes& routes,
-                         const SigmoidRouteProfile& profile, float* logits,
-                         moe_cuda::TokenValidity validity, cudaStream_t stream) {
+void h2304_launch(const Tensor& x, const Weight& w, const Tensor& bias, ExpertRoutes& routes,
+                  const SigmoidRouteProfile& profile, float* logits,
+                  moe_cuda::TokenValidity validity, const MoeExecutionHints& hints,
+                  cudaStream_t stream) {
     const auto p = bf16_a16_operands(x, w);
     const RouteOutput out{static_cast<const float*>(bias.data),
+                          hints.route_resident_mask,
                           static_cast<int*>(routes.ids.data),
                           static_cast<float*>(routes.coefficients.data),
                           p.tokens,
                           profile.scaling_factor,
                           profile.normalization_epsilon,
+                          hints.route_prior,
                           validity};
     const auto plan = std::ranges::lower_bound(kPlans, p.tokens, {}, &Plan::last_token_count);
     plan->launch(p, logits, out, stream);
+}
+} // namespace
+
+const moe_sigmoid::Shape& moe_sigmoid::h2304_e128_k8() {
+    static const Shape shape{{H, E, K}, h2304_workspace, h2304_launch};
+    return shape;
 }
 } // namespace ninfer::ops::detail

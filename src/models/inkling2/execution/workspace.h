@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/paged_kv_storage.h"
+#include "models/common/moe/schedule.h"
 #include "models/common/vision/resources.h"
 #include "models/inkling2/execution/profile.h"
 #include "models/inkling2/execution_shape.h"
@@ -22,7 +23,8 @@ struct WorkspacePlan {
 };
 
 [[nodiscard]] WorkspacePlan plan_workspace(const ModelProfile&, const ExecutionShape&,
-                                           std::int32_t sm_count, std::size_t vision_memory_budget);
+                                           std::int32_t sm_count, std::size_t vision_memory_budget,
+                                           const moe::Plan* offload = nullptr);
 
 namespace workspace {
 
@@ -36,6 +38,7 @@ struct MainRoots {
     Tensor attn_in_fp32;    // FP32 [H, T, 3] (loop only)
     Tensor attn_out;        // BF16 [H, T]
     Tensor attn_proj;       // BF16 [H, T]
+    Tensor moe_out;         // BF16 [H, T]
 };
 
 struct AttentionBuffers {
@@ -76,6 +79,7 @@ MainRoots main_roots(Allocator& a, const ModelProfile& p, std::int32_t columns) 
     out.attn_in_bf16 = a.alloc(DType::BF16, {h, columns, 3});
     out.attn_out     = a.alloc(DType::BF16, {h, columns});
     out.attn_proj    = a.alloc(DType::BF16, {h, columns});
+    out.moe_out      = a.alloc(DType::BF16, {h, columns});
     return out;
 }
 

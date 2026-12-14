@@ -1,7 +1,9 @@
 #include "models/glm5next/startup.h"
 
 #include "core/platform.h"
+#include "models/common/moe/schedule.h"
 #include "models/glm5next/program/graph_inputs.h"
+#include "runtime/engine/startup_memory.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -27,16 +29,24 @@ bool can_narrow_dflash_targets(const EngineOptions& options) noexcept {
 RankPreparation::RankPreparation(const artifact::Reader& reader, RankLoadRequest request,
                                  DeviceContext& device, ContextCommunication peer)
     : device_(device), options_(std::move(request.options)), peer_(peer),
-      control_owner_(request.control_owner) {
+      control_owner_(request.control_owner), main_experts_(request.main_experts),
+      initial_snapshot_(
+          device_memory_snapshot(device.device(), request.options.vram_past_budget)),
+      artifact_id_(request.artifact) {
     if (request.artifact != reader.artifact_id())
         throw artifact::ArtifactError("GLM5Next worker artifact differs from coordinator");
     auto definition = read_definition(reader, load_options(options_));
-    load_.emplace(
-        resolve_rank_load(reader, std::move(definition), std::move(request.rank), device.device()));
+    load_.emplace(resolve_rank_load(reader, std::move(definition), std::move(request.rank),
+                                    device.device(), main_experts_, options_.embedding_host));
     memory_      = {load_->materialization().device_capacity_bytes,
-                    load_->materialization().host_capacity_bytes, request.host_reservation_bytes};
+                    load_->materialization().resident_host_capacity_bytes,
+                    request.host_reservation_bytes};
     auto profile = execution::describe_model(load_->definition(), load_->weight_data(),
                                              load_->expert_data(), load_->rank_plan());
+    if (main_experts_ && main_experts_->type() != DeviceType::CUDA &&
+        !load_->definition().expert_banks().empty())
+        moe_prototype_ =
+            describe_moe_plan(*profile, options_.moe, load_->definition().expert_banks());
     plan_        = plan_execution(std::move(profile), options_, request.index_format,
                                   device.multiprocessor_count(), std::move(request.batches));
     if (request.narrow_dflash_targets) select_narrow_targets(true);
@@ -52,6 +62,57 @@ void RankPreparation::materialize() {
     instance_ = std::make_unique<Instance>(
         materialize_model(std::move(*load_), device_, &options_.startup_observer), plan_.profile);
     load_.reset();
+    device_.synchronize();
+    if (moe_prototype_) {
+        const auto after_weights =
+            device_memory_snapshot(device_.device(), options_.vram_past_budget);
+        const auto limit         = runtime::device_budget(initial_snapshot_.available_bytes());
+        const runtime::StartupMemoryBudget budget(initial_snapshot_, limit,
+                                                  options_.memory_headroom_bytes,
+                                                  memory_.host_reservation_bytes);
+        const auto available   = budget.planning_available(after_weights);
+        const auto min_context = capacity_.minimum_capacity().device_bytes;
+        const auto fixed = plan_.fixed_bytes + plan_.workspace.bytes +
+                           (plan_.workspace.vision ? plan_.workspace.vision->output_bytes : 0) +
+                           (NINFER_SHARED_PHYSICAL_MEMORY ? plan_.pinned_bytes() : 0);
+        const auto page_tokens = std::max<std::uint64_t>(1, plan_.main.cache.page.geometry.page_tokens);
+        const auto max_pages   = (std::uint64_t(plan_.shape.max_context) + page_tokens - 1) / page_tokens;
+        const auto single_kv   = max_pages * plan_.main.cache.page.page_bytes +
+                                 plan_.state.owner.image_bytes;
+        const auto min_reserve = fixed + min_context + (32ULL << 20);
+        const auto desired_ctx = std::max<std::size_t>(
+            min_context, single_kv + (plan_.use_cuda_graph ? (512ULL << 20) : (64ULL << 20)));
+        const auto desired_reserve = fixed + desired_ctx;
+        const auto geometries =
+            moe::decode_geometries(*plan_.batches, plan_.shape.draft_tokens + 1);
+        const auto max_tokens = static_cast<std::int32_t>(std::max(1U, plan_.shape.prefill_chunk));
+        const auto runtime = moe::make_schedule_runtime_options(options_, artifact_id_);
+        std::shared_ptr<const moe::Plan> resolved;
+        if (available > desired_reserve)
+            resolved = moe_prototype_->resolve(available - desired_reserve, max_tokens, geometries,
+                                               options_.moe.cpu_workers, options_.moe.cpu_cores,
+                                               runtime);
+        if (!resolved && available > min_reserve)
+            resolved = moe_prototype_->resolve(available - min_reserve, max_tokens, geometries,
+                                               options_.moe.cpu_workers, options_.moe.cpu_cores,
+                                               runtime);
+        if (!resolved && available > fixed + min_context)
+            resolved = moe_prototype_->resolve(available - (fixed + min_context), max_tokens,
+                                               geometries, options_.moe.cpu_workers,
+                                               options_.moe.cpu_cores, runtime);
+        if (!resolved)
+            throw DeviceAllocationError(
+                "GLM5Next offloaded MoE cache does not fit in available device memory", available);
+        plan_.moe = std::move(resolved);
+        plan_.workspace = execution::plan_workspace(
+            *plan_.profile, plan_.shape, device_.multiprocessor_count(),
+            options_.vision_memory_budget_bytes, plan_.moe.get());
+        capacity_ = describe_execution_capacity(plan_);
+        if (capacity_.reservation_bytes(capacity_.minimum_capacity()) > available)
+            throw DeviceAllocationError(
+                "GLM5Next offloaded MoE allocation exceeds available device memory",
+                capacity_.reservation_bytes(capacity_.minimum_capacity()));
+    }
 }
 
 runtime::RankPreparationReport RankPreparation::report(std::size_t available) const {
@@ -61,7 +122,7 @@ runtime::RankPreparationReport RankPreparation::report(std::size_t available) co
     const auto reserve = graph_memory_.rebuild_estimate_bytes;
     return {.capacity             = {capacity_, available > reserve ? available - reserve : 0},
             .weight_bytes         = s.device_capacity_bytes + model.metadata_bytes(),
-            .host_weight_bytes    = s.host_capacity_bytes,
+            .host_weight_bytes    = s.resident_host_capacity_bytes,
             .staging_bytes        = s.peak_staging_bytes,
             .read_bytes           = s.read_bytes,
             .upload_bytes         = s.h2d_bytes,
@@ -87,7 +148,9 @@ void RankPreparation::create_probe(std::size_t context_bytes) {
     plan.capacity                           = {};
     plan.capacity.device_bytes              = context_bytes;
     plan.capacity.runtime_reservation_bytes = plan.reservation_bytes();
-    auto resources                          = std::make_unique<Resources>(std::move(plan), device_);
+    auto resources = std::make_unique<Resources>(
+        instance_->parameters, std::move(plan), device_, ContextCommunication{},
+        moe::ResourcePurpose::GraphCalibration);
     probe_ = std::make_unique<RankProgram>(instance_->parameters, std::move(resources), device_,
                                            binding_);
 }
@@ -136,7 +199,8 @@ void RankPreparation::prepare(runtime::ContextCapacity capacity, std::size_t ava
     plan.capacity = runtime::resolve_context_capacity(
         ContextCapacityPolicy::explicit_capacity(capacity.device_bytes), capacity_, available,
         available_host, NINFER_SHARED_PHYSICAL_MEMORY != 0, control_owner_);
-    auto resources     = std::make_unique<Resources>(std::move(plan), device_, peer_);
+    auto resources     = std::make_unique<Resources>(instance_->parameters, std::move(plan),
+                                                     device_, peer_);
     instance_->program = std::make_unique<RankProgram>(instance_->parameters, std::move(resources),
                                                        device_, binding_);
 }
@@ -230,18 +294,56 @@ bool Startup::narrow_targets(const EngineOptions& options) const noexcept {
 std::unique_ptr<RankPreparation> Startup::preparation(const artifact::Reader& reader,
                                                       const EngineOptions& options,
                                                       DeviceContext& device) const {
+    auto batches = make_batch_execution_spec(
+        options.max_concurrency, 1,
+        options.use_cuda_graph && options.purpose == EnginePurpose::Generation);
+    const auto host_res = options.enable_vision ? options.media_live_bytes : 0;
+    std::optional<Device> main_experts;
+    if (!definition_->expert_banks().empty()) {
+        if (const auto* env = std::getenv("NINFER_HOST_EXPERTS")) {
+            if (std::string_view(env) == "1")
+                main_experts = Device::cpu();
+            else if (std::string_view(env) != "0")
+                throw std::invalid_argument("NINFER_HOST_EXPERTS must be 0 or 1");
+        } else {
+            const auto initial = device_memory_snapshot(device.device(), options.vram_past_budget);
+            const auto limit   = runtime::device_budget(initial.available_bytes());
+            if (limit > options.memory_headroom_bytes &&
+                (!initial.shared_physical_memory ||
+                 host_res < limit - options.memory_headroom_bytes) &&
+                host_res <= initial.system_available_bytes) {
+                const runtime::StartupMemoryBudget budget(
+                    initial, limit, options.memory_headroom_bytes, host_res);
+                const auto available = budget.planning_available(initial);
+                auto resident = resolve_rank_load(reader, definition_, rank_, device.device(),
+                                                  std::nullopt, options.embedding_host);
+                auto profile  = execution::describe_model(resident.definition(),
+                                                          resident.weight_data(),
+                                                          resident.expert_data(),
+                                                          resident.rank_plan());
+                auto plan = plan_execution(std::move(profile), options, index_format_,
+                                           device.multiprocessor_count(), batches);
+                const auto capacity = describe_execution_capacity(plan);
+                const auto required =
+                    resident.materialization().device_capacity_bytes +
+                    capacity.reservation_bytes(capacity.minimum_capacity()) +
+                    (initial.shared_physical_memory
+                         ? resident.materialization().resident_host_capacity_bytes
+                         : 0);
+                if (required > available) main_experts = Device::cpu();
+            }
+        }
+    }
     return std::make_unique<RankPreparation>(
         reader,
         RankLoadRequest{.artifact = definition_->artifact_id(),
                         .rank     = rank_,
                         .options  = options,
-                        .batches  = make_batch_execution_spec(
-                            options.max_concurrency, 1,
-                            options.use_cuda_graph && options.purpose == EnginePurpose::Generation),
-                        .index_format = index_format_,
-                        .host_reservation_bytes =
-                            options.enable_vision ? options.media_live_bytes : 0,
-                        .control_owner = true},
+                        .batches  = std::move(batches),
+                        .index_format           = index_format_,
+                        .host_reservation_bytes = host_res,
+                        .control_owner          = true,
+                        .main_experts           = main_experts},
         device);
 }
 

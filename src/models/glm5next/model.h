@@ -22,8 +22,14 @@ public:
 
     [[nodiscard]] ops::WeightInput input(WeightId id) const { return weight_input(weights_, id); }
 
+    [[nodiscard]] std::span<const ExpertBankSource> expert_banks() const { return banks_; }
+
+    [[nodiscard]] const moe::ResidentExpertBank* resident_experts(ExpertBankId id) const {
+        return id.index < experts_.size() && experts_[id.index] ? &*experts_[id.index] : nullptr;
+    }
+
     [[nodiscard]] const moe::ResidentExpertBank& experts(ExpertBankId id) const {
-        return experts_.at(id.index);
+        return *experts_.at(id.index);
     }
 
     [[nodiscard]] std::span<const moe::ExpertDescription> expert_data() const {
@@ -47,7 +53,8 @@ private:
     artifact::MaterializedArtifact backing_;
     std::vector<WeightParent> parents_;
     std::vector<BoundWeight> weights_;
-    std::vector<moe::ResidentExpertBank> experts_;
+    std::vector<std::optional<moe::ResidentExpertBank>> experts_;
+    std::vector<ExpertBankSource> banks_;
 };
 
 } // namespace ninfer::models::glm5next

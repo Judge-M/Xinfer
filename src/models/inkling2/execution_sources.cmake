@@ -21,4 +21,5 @@ target_sources(ninfer_model_execution PRIVATE
   inkling2/program/output.cpp
   inkling2/program/graphs.cpp
   inkling2/program/graph_inputs.cpp
+  inkling2/program/graph_preparation.cpp
   inkling2/startup.cpp)

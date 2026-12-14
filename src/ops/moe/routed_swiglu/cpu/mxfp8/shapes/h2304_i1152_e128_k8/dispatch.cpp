@@ -1,0 +1,53 @@
+#include "ops/moe/routed_swiglu/cpu/dispatch.h"
+#include "ops/moe/kernels/cpu/softcap/work.h"
+
+namespace ninfer::ops::detail::moe_routed_cpu {
+namespace {
+
+namespace kernel          = moe_cpu::softcap;
+constexpr int token_block = 256;
+
+kernel::Plan select_plan(CpuFeatures features) {
+    switch (select_isa(features)) {
+    case Isa::Avx512Bf16:
+        return {.run         = kernel::run_mxfp8_avx512_bf16,
+                .format      = kernel::Format::Mxfp8,
+                .token_block = token_block,
+                .max_columns = 8};
+    case Isa::Avx512:
+        return {.run         = kernel::run_mxfp8_avx512,
+                .format      = kernel::Format::Mxfp8,
+                .token_block = token_block,
+                .max_columns = 8};
+    case Isa::AvxVnni:
+        return {.run         = kernel::run_mxfp8_avx_vnni,
+                .format      = kernel::Format::Mxfp8,
+                .token_block = token_block,
+                .max_columns = 8};
+    case Isa::Avx2:
+        return {.run         = kernel::run_mxfp8_avx2,
+                .format      = kernel::Format::Mxfp8,
+                .token_block = token_block,
+                .max_columns = 2};
+    }
+#if defined(_MSC_VER)
+    __assume(false);
+#else
+    __builtin_unreachable();
+#endif
+}
+
+std::size_t capacity(int tokens) { return kernel::capacity(tokens, token_block); }
+
+void launch(const moe_cpu::Invocation& args, MemoryArena& arena, CpuExecutionView execution) {
+    kernel::launch(args, select_plan(execution.features()), arena, execution);
+}
+
+} // namespace
+
+const ShapePolicy& mxfp8_h2304_i1152_e128_k8() {
+    static const ShapePolicy policy{.capacity = capacity, .launch = launch};
+    return policy;
+}
+
+} // namespace ninfer::ops::detail::moe_routed_cpu

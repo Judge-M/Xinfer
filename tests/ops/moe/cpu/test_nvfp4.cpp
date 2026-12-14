@@ -358,6 +358,100 @@ void validation(Fixture& f, CpuExecutor& executor) {
         {ops::ExpertSubsetKind::MaskZeros, Tensor(zeros.data(), Device::cpu(), DType::I32, {E})},
         out, arena, executor.execution_view());
 }
+
+void clamped_h4096(CpuExecutor& executor) {
+    constexpr int CH = 4096, CI = 2048, CE = 288, CK = 8, T = 3;
+    constexpr float kLimit = 10.0F;
+    const Matrix gu_mat(2 * CI, CH, 91237, false), dn_mat(CH, CI, 64519, false);
+    const std::array<int, CK> used{0, 17, 63, 128, 191, 200, 255, 287};
+    struct ClampedBank {
+        HostBuffer buf;
+        std::vector<float> divs;
+        WeightParent parent;
+        WeightBankView view;
+
+        ClampedBank(int rows, int cols, const Matrix& m, float div,
+                    const std::array<int, CK>& active)
+            : divs(CE, div) {
+            const std::array<std::uint64_t, 3> dims{CE, unsigned(rows), unsigned(cols)};
+            parent.geometry =
+                weight_geometry(QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4, dims);
+            buf           = HostBuffer(parent.geometry.bytes);
+            parent.device = Device::cpu();
+            parent.data   = static_cast<const std::byte*>(buf.data());
+            parent.matrix_scales = divs;
+            std::memcpy(static_cast<std::byte*>(buf.data()) + parent.geometry.matrix_scale_offset,
+                        divs.data(), divs.size() * sizeof(float));
+            view = bind_weight_bank(
+                parent, describe_weight_bank(parent.geometry,
+                                             {0, CE, unsigned(rows), unsigned(rows)}));
+            for (int e : active) {
+                std::memcpy(const_cast<void*>(view.plane(view.layout.codes, e).data),
+                            m.codes.data(), m.codes.size());
+                std::memcpy(const_cast<void*>(view.plane(view.layout.scales, e).data),
+                            m.scales.data(), m.scales.size());
+            }
+        }
+    };
+    ClampedBank gu_bank(2 * CI, CH, gu_mat, 1024.0F, used);
+    ClampedBank dn_bank(CH, CI, dn_mat, 512.0F, used);
+    const auto& gu_view = gu_bank.view;
+    const auto& dn_view = dn_bank.view;
+    ops::RoutedSwiGLUProfile profile{
+        {CH, CI, QType::NVFP4, QType::NVFP4, QuantLayout::BlockScaleK16M128x4,
+         QuantLayout::BlockScaleK16M128x4, ops::LinearPolicy::AllowA4, ops::LinearPolicy::AllowA4,
+         kLimit},
+        CE,
+        CK};
+    std::vector<std::uint16_t> input(std::size_t(CH) * T);
+    unsigned seed = 31337;
+    for (auto& v : input) v = 0x3c80 + (random(seed) & 511) + ((random(seed) & 1) << 15);
+    std::vector<int> ids(CK * T);
+    std::vector<float> coeffs(CK * T);
+    for (int t = 0; t < T; ++t) {
+        for (int k = 0; k < CK; ++k) {
+            ids[t * CK + k]    = used[k];
+            coeffs[t * CK + k] = 0.25F * (k + 1) / (t + 1);
+        }
+    }
+    std::vector<double> expected(std::size_t(CH) * T);
+    for (int t = 0; t < T; ++t) {
+        std::vector<double> proj(2 * CI), act(CI);
+        for (int r = 0; r < 2 * CI; ++r) {
+            double s = 0;
+            for (int k = 0; k < CH; ++k)
+                s += (gu_mat.represented[r * CH + k] / 1024.0) * bf16(input[t * CH + k]);
+            proj[r] = s;
+        }
+        for (int r = 0; r < CI; ++r) {
+            const double g = std::min<double>(proj[r], kLimit);
+            const double u = std::clamp<double>(proj[CI + r], -kLimit, kLimit);
+            act[r]         = (g / (1.0 + std::exp(-g))) * u;
+        }
+        std::vector<double> contrib(CH);
+        for (int r = 0; r < CH; ++r) {
+            double s = 0;
+            for (int k = 0; k < CI; ++k) s += (dn_mat.represented[r * CI + k] / 512.0) * act[k];
+            contrib[r] = s;
+        }
+        double total_coeff = 0;
+        for (int k = 0; k < CK; ++k) total_coeff += double(coeffs[t * CK + k]);
+        for (int r = 0; r < CH; ++r) expected[t * CH + r] = contrib[r] * total_coeff;
+    }
+    const auto cap =
+        ops::routed_swiglu_workspace_capacity_bytes(profile, ops::ExpertSubsetKind::All, 1, T);
+    HostBuffer scratch(cap), output(std::size_t(CH) * T * sizeof(float));
+    MemoryArena arena(scratch.span());
+    Tensor x(input.data(), Device::cpu(), DType::BF16, {CH, T}),
+        out(output.span(), DType::FP32, {CH, T});
+    const ops::ExpertRoutes routes{Tensor(ids.data(), Device::cpu(), DType::I32, {CK, T}),
+                                   Tensor(coeffs.data(), Device::cpu(), DType::FP32, {CK, T})};
+    const ops::CpuSwiGLUExperts weights{gu_view, dn_view};
+    ops::routed_swiglu(x, profile, weights, routes, {ops::ExpertSubsetKind::All}, out, arena,
+                       executor.execution_view());
+    std::cout << "clamped H=4096 I=2048 E=288 K=8 T=" << T;
+    compare(static_cast<const float*>(out.data), expected);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -398,13 +492,22 @@ int main(int argc, char** argv) {
         }
         return 0;
     });
-    enum class Recipe { InactiveDivisors, Policies, InactivePrefix, AbsentRoutes, Contract, Tiny };
+    enum class Recipe {
+        InactiveDivisors,
+        Policies,
+        InactivePrefix,
+        AbsentRoutes,
+        Contract,
+        Tiny,
+        ClampedH4096
+    };
     for (auto [recipe, name] : {std::pair{Recipe::InactiveDivisors, "inactive_divisors"},
                                 {Recipe::Policies, "policies"},
                                 {Recipe::InactivePrefix, "inactive_prefix"},
                                 {Recipe::AbsentRoutes, "absent_routes"},
                                 {Recipe::Contract, "contract"},
-                                {Recipe::Tiny, "tiny"}}) {
+                                {Recipe::Tiny, "tiny"},
+                                {Recipe::ClampedH4096, "clamped_h4096"}}) {
         std::vector<std::pair<std::string, std::string>> tags{{"format", "nvfp4"}};
         if (recipe == Recipe::AbsentRoutes || recipe == Recipe::Contract)
             tags.emplace_back("suite", "concurrency");
@@ -432,6 +535,8 @@ int main(int argc, char** argv) {
                     qualify(f, executor, 9, K, false, ExpertSubsetKind::MaskOnes, 0, true);
                 } else if (recipe == Recipe::Contract)
                     validation(f, executor);
+                else if (recipe == Recipe::ClampedH4096)
+                    clamped_h4096(executor);
                 else
                     tiny_inputs(f, executor);
                 return 0;

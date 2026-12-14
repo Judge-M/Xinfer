@@ -30,6 +30,14 @@ public:
         return experts_.at(id.index);
     }
 
+    [[nodiscard]] const moe::ResidentExpertBank* resident_experts(ExpertBankId id) const {
+        return experts_.empty() ? nullptr : &experts_.at(id.index);
+    }
+
+    [[nodiscard]] std::span<const ExpertBankSource> expert_banks() const {
+        return expert_banks_;
+    }
+
     [[nodiscard]] std::span<const moe::ExpertDescription> expert_data() const {
         return expert_descriptions_;
     }
@@ -52,6 +60,7 @@ private:
     std::vector<WeightParent> parents_;
     std::vector<BoundWeight> weights_;
     std::vector<moe::ResidentExpertBank> experts_;
+    std::vector<ExpertBankSource> expert_banks_;
 };
 
 } // namespace ninfer::models::inkling2

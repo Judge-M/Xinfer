@@ -18,7 +18,7 @@ ExecutionPlan checked(ExecutionPlan p) {
 
 } // namespace
 
-Resources::Resources(ExecutionPlan input, DeviceContext& device)
+Resources::Resources(ExecutionPlan input, DeviceContext& device, const execution::Parameters* p)
     : plan(checked(std::move(input))), device_(device),
       context_(device.device(), plan.capacity.device_bytes),
       fixed_(device.device(), plan.fixed_bytes), workspace_(device.device(), plan.workspace.bytes),
@@ -27,6 +27,16 @@ Resources::Resources(ExecutionPlan input, DeviceContext& device)
       workspace(workspace_.span().subspan(0, plan.workspace.general_bytes)),
       states(context_.span(), plan.state), main(context_.span(), fixed_.span(), plan.main) {
     if (plan.workspace.vision) vision.emplace(device, *plan.workspace.vision);
+    if (plan.moe) {
+        if (!p) throw std::invalid_argument("Inkling2 offloaded experts require model parameters");
+        std::vector<const moe::Parameters*> layers;
+        layers.reserve(plan.profile->config.text.physical_layers.size());
+        for (const auto& layer : p->text.layers)
+            layers.push_back(&layer.moe_passes.at(0).offload.value());
+        experts = plan.moe->create(layers, p->expert_banks, device,
+                                   plan.graph_probe ? moe::ResourcePurpose::GraphCalibration
+                                                    : moe::ResourcePurpose::Execution);
+    }
     std::vector<context::ContextTableStorage> tables{{0, &main.tables()}};
     if (plan.dspark) {
         dspark.emplace(context_.span(), fixed_.span(), *plan.dspark);
@@ -95,6 +105,7 @@ void Resources::synchronize() const {
     };
     if (compute_actions) attempt([&] { compute_actions->drain(); });
     if (context_actions) attempt([&] { context_actions->drain(); });
+    if (experts) attempt([&] { experts->synchronize(); });
     attempt([&] { device_.synchronize(); });
     if (error) std::rethrow_exception(error);
 }
@@ -120,6 +131,12 @@ RankMemoryUsage Resources::observe() const {
         out.vision = vision->observe();
         out.allocations.persistent_device_bytes += vision->capacity().output_bytes;
         out.allocations.io_pinned_bytes += vision->capacity().encoder.host_staging_bytes;
+    }
+    if (experts) {
+        const auto& desc = experts->description();
+        out.allocations.persistent_device_bytes += desc.device_bytes;
+        out.allocations.io_pinned_bytes += desc.bridge_pinned_bytes;
+        out.experts = moe::observe_moe_summary(*experts);
     }
     const auto peak = std::max(workspace.peak_used(), vision ? vision->workspace_peak_bytes() : 0);
     out.workspace   = {workspace.used(), peak, peak};

@@ -80,6 +80,8 @@ RankMemoryUsage RankProgramImpl::observe_resources() const {
     summary.cpu_workspace_bytes   = description.cpu_workspace_bytes;
     summary.uploaded_bytes        = cache.data_bytes;
     summary.prefetched_bytes      = cache.prefetched_bytes;
+    summary.elastic_vram          = cache.elastic;
+    summary.mapped_bytes          = cache.elastic ? cache.mapped_bytes : summary.cache_bytes;
     for (const auto& layer : description.layers) {
         summary.fixed_experts_per_layer.push_back(layer.fixed_experts);
         summary.target_experts_per_layer.push_back(layer.cache_experts);

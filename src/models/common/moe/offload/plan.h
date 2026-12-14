@@ -32,27 +32,33 @@ struct Plan {
     std::array<LayoutRegion, 2> windows;
     std::uint32_t window_count = 0;
     std::size_t device_bytes = 0, target_bytes = 0;
+    std::vector<std::size_t> traversal;
+    ScheduleRuntimeOptions runtime;
 
     [[nodiscard]] std::size_t layer_index(ExpertBankId bank) const;
     [[nodiscard]] const LayerPlan& layer(ExpertBankId bank) const;
 
 private:
-    friend Plan describe_plan(std::span<const ExpertBankCacheSpec>, std::span<const LayerSpec>);
+    friend Plan describe_plan(std::span<const ExpertBankCacheSpec>, std::span<const LayerSpec>,
+                              std::span<const ExpertBankId>);
     std::vector<std::size_t> layer_indices_;
 };
 
 [[nodiscard]] Plan describe_plan(std::span<const ExpertBankCacheSpec> banks,
-                                 std::span<const LayerSpec> layers);
+                                 std::span<const LayerSpec> layers,
+                                 std::span<const ExpertBankId> traversal = {});
 
 // Resolve fixed per-layer shares and streaming capacity together, then fill the reusable
 // span with small-T experts. False means even one streaming window cannot fit.
 [[nodiscard]] bool plan_cache(Plan&);
-[[nodiscard]] std::optional<Plan> resolve_plan(Plan, std::span<const ExpertBankCacheSpec> banks,
-                                               std::size_t available_bytes, std::int32_t max_tokens,
-                                               std::span<const TokenGeometry>, const CpuTopology&,
-                                               std::uint32_t workers);
+[[nodiscard]] std::optional<Plan>
+resolve_plan(Plan, std::span<const ExpertBankCacheSpec> banks, std::size_t available_bytes,
+             std::int32_t max_tokens, std::span<const TokenGeometry>, const CpuTopology&,
+             std::uint32_t workers, std::span<const std::uint32_t> cores = {},
+             const ScheduleRuntimeOptions& runtime = {});
 
 [[nodiscard]] std::shared_ptr<const moe::Plan>
-    describe_schedule(std::span<const ExpertBankCacheSpec>, std::span<const LayerSpec>);
+    describe_schedule(std::span<const ExpertBankCacheSpec>, std::span<const LayerSpec>,
+                      std::span<const ExpertBankId> traversal = {});
 
 } // namespace ninfer::models::moe::offload

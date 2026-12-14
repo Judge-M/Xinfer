@@ -130,6 +130,58 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
         case Field::MemoryHeadroom:
             value = std::uint64_t{e.memory_headroom_bytes};
             break;
+        case Field::MinFreeVramMib:
+            value = e.min_free_vram_bytes
+                        ? ConfigurationValue(std::uint64_t{*e.min_free_vram_bytes >> 20})
+                        : ConfigurationValue(std::string("default (memory_headroom)"));
+            break;
+        case Field::VramPastBudget:
+            value = e.vram_past_budget;
+            break;
+        case Field::VramElastic:
+            value = e.vram_elastic;
+            break;
+        case Field::PoolWorkers:
+            value = e.moe.cpu_workers == 0 ? ConfigurationValue(std::string("auto"))
+                                           : ConfigurationValue(std::uint64_t{e.moe.cpu_workers});
+            break;
+        case Field::PoolCores:
+            if (e.moe.cpu_cores.empty()) {
+                value = std::string("auto");
+            } else {
+                std::string list;
+                for (std::size_t idx = 0; idx < e.moe.cpu_cores.size(); ++idx) {
+                    if (idx != 0) list.push_back(',');
+                    list += std::to_string(e.moe.cpu_cores[idx]);
+                }
+                value = std::move(list);
+            }
+            break;
+        case Field::ExpertProfile:
+            value = e.moe.expert_profile_path.empty() ? std::string("auto")
+                                                      : e.moe.expert_profile_path.string();
+            break;
+        case Field::ExpertProfileCache:
+            value = e.moe.expert_profile_enabled;
+            break;
+        case Field::RouteTailSkip:
+            value = std::uint64_t{static_cast<std::uint32_t>(std::max<std::int32_t>(0, e.moe.route_tail_skip))};
+            break;
+        case Field::RoutePrior:
+            value = static_cast<double>(e.moe.route_prior);
+            break;
+        case Field::ExpertStripe:
+            if (e.expert_stripe_dirs.empty()) {
+                value = std::string();
+            } else {
+                std::string joined;
+                for (std::size_t idx = 0; idx < e.expert_stripe_dirs.size(); ++idx) {
+                    if (idx) joined += ',';
+                    joined += e.expert_stripe_dirs[idx].string();
+                }
+                value = std::move(joined);
+            }
+            break;
         case Field::PrefillChunk:
             if (e.prefill_chunk == 0)
                 value = std::string("default (model/placement)");
@@ -184,14 +236,33 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
             value = e.context_cost.preset_path.string();
             break;
         case Field::SpecBackend:
-            value = std::string(speculative_backend_name(e.speculative.backend));
+            value = e.speculative.backend_auto
+                        ? std::string("auto")
+                        : std::string(speculative_backend_name(e.speculative.backend));
             break;
         case Field::DraftTokens:
-            if (e.speculative.backend == SpeculativeBackend::None) continue;
+            if (e.speculative.draft_tokens_auto) {
+                value = std::string("auto");
+                break;
+            }
+            if (e.speculative.backend == SpeculativeBackend::None &&
+                !e.speculative.backend_auto)
+                continue;
             value = std::uint64_t{e.speculative.draft_tokens};
             break;
+        case Field::NgramDraftTokens:
+            if (e.speculative.ngram_draft_tokens_auto)
+                value = std::string("auto");
+            else
+                value = std::uint64_t{e.speculative.ngram_draft_tokens};
+            break;
+        case Field::NgramMinMatch:
+            value = std::uint64_t{e.speculative.ngram_min_match};
+            break;
         case Field::ProposalHead:
-            if (e.speculative.backend == SpeculativeBackend::None) continue;
+            if (e.speculative.backend == SpeculativeBackend::None &&
+                !e.speculative.backend_auto)
+                continue;
             value = std::string(e.speculative.proposal_head == ProposalHead::Full ? "full"
                                                                                   : "optimized");
             break;

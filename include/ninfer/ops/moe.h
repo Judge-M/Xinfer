@@ -133,10 +133,12 @@ struct MoeWeights {
     SwiGLUWeights shared;
 };
 
-// Pure L2 read-ahead; the referenced CUDA storage outlives the submitted device work.
+// Pure L2 read-ahead + optional decode routing bias toward cached experts.
 struct MoeExecutionHints {
-    const void* read_ahead       = nullptr;
-    std::size_t read_ahead_bytes = 0;
+    const void* read_ahead                  = nullptr;
+    std::size_t read_ahead_bytes            = 0;
+    const std::int32_t* route_resident_mask = nullptr; // [experts] on device; > 0 marks resident.
+    float route_prior                       = 0.0F;
 };
 
 [[nodiscard]] SwiGLUProfile swiglu_profile(const SwiGLUWeights& weights);
@@ -161,7 +163,7 @@ routed_swiglu_profile(const WeightBankView& gate_up, const WeightBankView& down,
 void topk_softmax_route(const Tensor& x, const RouteProfile& profile, const Weight& control,
                         ExpertRoutes& routes, Tensor& shared_coefficients,
                         MoeTokenValidity validity, MemoryArena& workspace,
-                        CudaExecutionView execution);
+                        CudaExecutionView execution, const MoeExecutionHints& hints = {});
 
 // Corrected sigmoid routing over all global experts; no shared logit.
 struct SigmoidRouteProfile {
@@ -182,7 +184,13 @@ struct SigmoidRouteProfile {
                                                                       std::int32_t max_tokens);
 void topk_sigmoid_route(const Tensor& x, const SigmoidRouteProfile&, const Weight& control,
                         const Tensor& correction_bias, ExpertRoutes& routes, MoeTokenValidity,
-                        MemoryArena&, CudaExecutionView);
+                        MemoryArena&, CudaExecutionView, const MoeExecutionHints& hints = {});
+
+// Lossy decode tail skip: an entry whose expert misses residency (`resident_mask[e] <= 0`) and
+// whose weight rank within its token is >= rank (0-based descending) across every appearance in
+// the window gets id = -1 and weight = 0.0F. Enqueues without host sync; Graph-safe.
+void route_tail_skip(ExpertRoutes& routes, const std::int32_t* resident_mask,
+                     std::int32_t n_experts, std::int32_t rank, CudaExecutionView execution);
 
 struct SigmoidMoeProfile {
     SigmoidRouteProfile routing;

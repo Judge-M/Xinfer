@@ -166,7 +166,7 @@ void execute(const Tensor& x, const RoutedSwiGLUProfile& profile, const CudaSwiG
             continue;
         }
 #endif
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
         if (plan.implementation == impl::Implementation::ClampedBlockScaled) {
             clamped::launch(input, experts, selection, subset, mode, output, plan.clamped,
                             buffers.clamped, execution);

@@ -29,7 +29,7 @@ StartupMemoryBudget::StartupMemoryBudget(DeviceMemorySnapshot initial, std::size
     if (limit_ <= headroom_ ||
         (initial_.shared_physical_memory && host_reservation_ >= limit_ - headroom_))
         throw std::invalid_argument("Device budget is smaller than runtime headroom");
-    if (host_reservation_ > initial_.system_available_bytes)
+    if (host_reservation_ > initial_.host_available_bytes())
         throw std::invalid_argument("Host reservation exceeds available RAM");
 }
 
@@ -56,23 +56,22 @@ std::size_t StartupMemoryBudget::shortfall(DeviceMemorySnapshot current) const n
     const auto device_reserve = initial_.shared_physical_memory ? host_reservation_ : 0;
     const auto device_shortfall =
         std::max<std::int64_t>(0, consumed - static_cast<std::int64_t>(limit_ - device_reserve));
-    const auto host_shortfall = current.system_available_bytes < host_reservation_
-                                    ? host_reservation_ - current.system_available_bytes
-                                    : 0;
+    const auto host_avail     = current.host_available_bytes();
+    const auto host_shortfall = host_avail < host_reservation_ ? host_reservation_ - host_avail : 0;
     return std::max(static_cast<std::size_t>(device_shortfall), host_shortfall);
 }
 
 std::size_t StartupMemoryBudget::available_host(DeviceMemorySnapshot current) const noexcept {
-    return current.system_available_bytes > host_reservation_
-               ? current.system_available_bytes - host_reservation_
-               : 0;
+    const auto host_avail = current.host_available_bytes();
+    return host_avail > host_reservation_ ? host_avail - host_reservation_ : 0;
 }
 
 std::size_t StartupMemoryBudget::corrected_runtime_limit(DeviceMemorySnapshot current,
                                                          std::size_t previous_runtime_bytes) const {
-    if (!initial_.shared_physical_memory && current.system_available_bytes < host_reservation_)
+    const auto host_avail = current.host_available_bytes();
+    if (!initial_.shared_physical_memory && host_avail < host_reservation_)
         throw std::runtime_error("runtime preparation leaves " +
-                                 std::to_string(current.system_available_bytes) +
+                                 std::to_string(host_avail) +
                                  " bytes of Host RAM, below the reserved " +
                                  std::to_string(host_reservation_) + " bytes");
     const auto deficit = shortfall(current);

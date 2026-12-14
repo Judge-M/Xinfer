@@ -6,10 +6,15 @@
 namespace ninfer::ops::detail::kda_input {
 constexpr int channels = kProjectionFeatures, hidden = kInputFeatures;
 
+__device__ inline int output_width(const Arguments& a) {
+    return a.projection_features == 24576 ? 8192 : 4096;
+}
+
 __device__ inline void store_output_column(const Arguments& a, int c, std::int64_t column,
                                            float value) {
-    auto* out                         = c < hidden ? a.q : c < 2 * hidden ? a.k : a.v;
-    out[column * hidden + c % hidden] = __float2bfloat16_rn(value);
+    const int width                   = output_width(a);
+    auto* out                         = c < width ? a.q : c < 2 * width ? a.k : a.v;
+    out[column * width + c % width]   = __float2bfloat16_rn(value);
 }
 
 __device__ inline void store_output(const Arguments& a, int c, int t, int b, float value) {
@@ -17,12 +22,13 @@ __device__ inline void store_output(const Arguments& a, int c, int t, int b, flo
 }
 
 template <class ConvWeight, bool FastSilu = false>
-__device__ float convolution(const void* data, int c, float s0, float s1, float s2, float p) {
+__device__ float convolution(const void* data, int proj_channels, int c, float s0, float s1,
+                             float s2, float p) {
     const auto* w = static_cast<const ConvWeight*>(data);
     float value   = static_cast<float>(w[c]) * s0;
-    value         = fmaf(static_cast<float>(w[channels + c]), s1, value);
-    value         = fmaf(static_cast<float>(w[2 * channels + c]), s2, value);
-    value         = fmaf(static_cast<float>(w[3 * channels + c]), p, value);
+    value         = fmaf(static_cast<float>(w[proj_channels + c]), s1, value);
+    value         = fmaf(static_cast<float>(w[2 * proj_channels + c]), s2, value);
+    value         = fmaf(static_cast<float>(w[3 * proj_channels + c]), p, value);
     if constexpr (FastSilu) return __fdividef(value, 1.F + __expf(-value));
     return common::silu(value);
 }
@@ -50,18 +56,19 @@ struct WindowEpilogue {
                     if (Width > 0 || t < a.width) store_output(a, c, t, b, 0.0F);
                 continue;
             }
+            const int proj    = a.projection_features;
             const auto source = a.source_offsets[b] / 2 + c;
             float h0          = __bfloat162float(a.source[source]);
-            float h1          = __bfloat162float(a.source[source + channels]);
-            float h2          = __bfloat162float(a.source[source + 2 * channels]);
+            float h1          = __bfloat162float(a.source[source + proj]);
+            float h2          = __bfloat162float(a.source[source + 2 * proj]);
 #pragma unroll
             for (int t = 0; t < window; ++t) {
                 if (t < n) {
                     const float value = p[begin + t];
                     store_output(a, c, t, b,
-                                 convolution<ConvWeight>(a.weights, c, h0, h1, h2, value));
+                                 convolution<ConvWeight>(a.weights, proj, c, h0, h1, h2, value));
                     if (a.records)
-                        a.records[(static_cast<std::int64_t>(b) * stride + t) * channels + c] =
+                        a.records[(static_cast<std::int64_t>(b) * stride + t) * proj + c] =
                             __float2bfloat16_rn(value);
                     h0 = h1;
                     h1 = h2;
@@ -70,10 +77,10 @@ struct WindowEpilogue {
                     store_output(a, c, t, b, 0.0F);
             }
             if (a.destination) {
-                const auto dest                    = a.destination_offsets[b] / 2 + c;
-                a.destination[dest]                = __float2bfloat16_rn(h0);
-                a.destination[dest + channels]     = __float2bfloat16_rn(h1);
-                a.destination[dest + 2 * channels] = __float2bfloat16_rn(h2);
+                const auto dest                = a.destination_offsets[b] / 2 + c;
+                a.destination[dest]            = __float2bfloat16_rn(h0);
+                a.destination[dest + proj]     = __float2bfloat16_rn(h1);
+                a.destination[dest + 2 * proj] = __float2bfloat16_rn(h2);
             }
         }
     }
@@ -100,6 +107,7 @@ struct ParallelWindowEpilogue : WindowEpilogue<Width, __nv_bfloat16, true> {
                 continue;
             }
             const float current = tile.at(r, local);
+            const int proj = a.projection_features;
             float h[3];
 #pragma unroll
             for (int j = 0; j < 3; ++j) {
@@ -107,17 +115,18 @@ struct ParallelWindowEpilogue : WindowEpilogue<Width, __nv_bfloat16, true> {
                 h[j] =
                     previous < 0
                         ? __bfloat162float(
-                              a.source[a.source_offsets[b] / 2 + (previous + 3LL) * channels + c])
+                              a.source[a.source_offsets[b] / 2 + (previous + 3LL) * proj + c])
                         : tile.at(r, local - 3 + j);
             }
             store_output(a, c, t, b,
-                         convolution<__nv_bfloat16>(a.weights, c, h[0], h[1], h[2], current));
+                         convolution<__nv_bfloat16>(a.weights, proj, c, h[0], h[1], h[2], current));
             if (a.records)
-                a.records[std::int64_t(column) * channels + c] = __float2bfloat16_rn(current);
+                a.records[std::int64_t(column) * proj + c] = __float2bfloat16_rn(current);
         }
         // An in-place history publication cannot overtake any old-history reader.
         if (a.destination) {
             __syncthreads();
+            const int proj          = a.projection_features;
             const int first_request = column_begin / stride;
             const int requests      = live / stride;
             for (int i = threadIdx.x; i < BR * requests; i += S::kThreads) {
@@ -130,12 +139,12 @@ struct ParallelWindowEpilogue : WindowEpilogue<Width, __nv_bfloat16, true> {
                 for (int j = 0; j < 3; ++j) {
                     const int t = valid - 3 + j;
                     history[j] =
-                        t < 0 ? a.source[a.source_offsets[b] / 2 + (t + 3LL) * channels + c]
+                        t < 0 ? a.source[a.source_offsets[b] / 2 + (t + 3LL) * proj + c]
                               : __float2bfloat16_rn(tile.at(r, b * stride + t - column_begin));
                 }
 #pragma unroll
                 for (int j = 0; j < 3; ++j)
-                    a.destination[a.destination_offsets[b] / 2 + std::int64_t(j) * channels + c] =
+                    a.destination[a.destination_offsets[b] / 2 + std::int64_t(j) * proj + c] =
                         history[j];
             }
         }
@@ -144,15 +153,17 @@ struct ParallelWindowEpilogue : WindowEpilogue<Width, __nv_bfloat16, true> {
 
 struct FloatOutput {
     float* data;
+    int projection_features = channels;
 
     __device__ void store(int row, int column, float value) const {
-        data[static_cast<std::int64_t>(column) * channels + row] = value;
+        data[static_cast<std::int64_t>(column) * projection_features + row] = value;
     }
 };
 
 template <class ConvWeight = float, bool Ragged = false>
 __global__ void conv_kernel(Arguments a, const float* projected) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int c    = blockIdx.x * blockDim.x + threadIdx.x;
+    const int proj = a.projection_features;
     if constexpr (Ragged) {
         for (std::int64_t first = 4LL * blockIdx.y; first < a.width; first += 4LL * gridDim.y) {
             float h0, h1, h2;
@@ -163,17 +174,17 @@ __global__ void conv_kernel(Arguments a, const float* projected) {
                 const int s = a.token_to_seq[col], t = col - a.cu_seqlens[s];
                 if (i == 0 || t == 0) {
                     const auto load = [&](int lag) {
-                        if (t >= lag) return projected[(col - lag) * channels + c];
+                        if (t >= lag) return projected[(col - lag) * proj + c];
                         return __bfloat162float(
-                            a.source[a.source_offsets[s] / 2 + (t + 3LL - lag) * channels + c]);
+                            a.source[a.source_offsets[s] / 2 + (t + 3LL - lag) * proj + c]);
                     };
                     h0 = load(3);
                     h1 = load(2);
                     h2 = load(1);
                 }
-                const float p = projected[col * channels + c];
+                const float p = projected[col * proj + c];
                 store_output_column(a, c, col,
-                                    convolution<ConvWeight>(a.weights, c, h0, h1, h2, p));
+                                    convolution<ConvWeight>(a.weights, proj, c, h0, h1, h2, p));
                 h0 = h1;
                 h1 = h2;
                 h2 = p;
@@ -186,8 +197,8 @@ __global__ void conv_kernel(Arguments a, const float* projected) {
                 const auto load = [&](std::int64_t t) {
                     if (t < 0)
                         return __bfloat162float(
-                            a.source[a.source_offsets[b] / 2 + (t + 3LL) * channels + c]);
-                    return projected[(static_cast<std::int64_t>(b) * a.width + t) * channels + c];
+                            a.source[a.source_offsets[b] / 2 + (t + 3LL) * proj + c]);
+                    return projected[(static_cast<std::int64_t>(b) * a.width + t) * proj + c];
                 };
                 if (t0 < n) {
                     float h0 = load(t0 - 3), h1 = load(t0 - 2), h2 = load(t0 - 1);
@@ -197,9 +208,9 @@ __global__ void conv_kernel(Arguments a, const float* projected) {
                         if (t < n) {
                             const float p = load(t);
                             store_output(a, c, t, b,
-                                         convolution<ConvWeight>(a.weights, c, h0, h1, h2, p));
+                                         convolution<ConvWeight>(a.weights, proj, c, h0, h1, h2, p));
                             if (a.records)
-                                a.records[(static_cast<std::int64_t>(b) * a.width + t) * channels + c] =
+                                a.records[(static_cast<std::int64_t>(b) * a.width + t) * proj + c] =
                                     __float2bfloat16_rn(p);
                             h0 = h1;
                             h1 = h2;
@@ -218,7 +229,8 @@ __global__ void conv_kernel(Arguments a, const float* projected) {
 
 template <bool Ragged>
 __global__ void history_kernel(Arguments a, const float* projected) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int c    = blockIdx.x * blockDim.x + threadIdx.x;
+    const int proj = a.projection_features;
     for (std::int64_t b = blockIdx.y; b < a.batch; b += gridDim.y) {
         const int n = Ragged ? a.seq_lengths[b] : a.valid ? a.valid[b] : a.width;
         if (!n) continue;
@@ -227,13 +239,13 @@ __global__ void history_kernel(Arguments a, const float* projected) {
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
             const int t = n - 3 + j;
-            tail[j]     = t < 0 ? a.source[a.source_offsets[b] / 2 + (t + 3LL) * channels + c]
-                                : __float2bfloat16_rn(projected[(begin + t) * channels + c]);
+            tail[j]     = t < 0 ? a.source[a.source_offsets[b] / 2 + (t + 3LL) * proj + c]
+                                : __float2bfloat16_rn(projected[(begin + t) * proj + c]);
         }
 #pragma unroll
         for (int j = 0; j < 3; ++j)
-            a.destination[a.destination_offsets[b] / 2 + static_cast<std::int64_t>(j) * channels +
-                          c] = tail[j];
+            a.destination[a.destination_offsets[b] / 2 + static_cast<std::int64_t>(j) * proj + c] =
+                tail[j];
     }
 }
 
@@ -242,17 +254,18 @@ inline void launch_staged_convolution(const Arguments& a, const float* projected
     constexpr int block = 128, limit = common::kCudaGridYLimit;
     const auto tiles = std::min<std::int64_t>((a.width + 3LL) / 4, limit);
     const int rows   = std::min(a.batch, limit);
+    const int blocks = a.projection_features / block;
     if (a.token_to_seq)
-        conv_kernel<float, true><<<dim3(channels / block, tiles), block, 0, stream>>>(a, projected);
+        conv_kernel<float, true><<<dim3(blocks, tiles), block, 0, stream>>>(a, projected);
     else
-        conv_kernel<float><<<dim3(channels / block, tiles, rows), block, 0, stream>>>(a, projected);
+        conv_kernel<float><<<dim3(blocks, tiles, rows), block, 0, stream>>>(a, projected);
     CUDA_CHECK(cudaGetLastError());
 
     if (a.destination) {
         if (a.token_to_seq)
-            history_kernel<true><<<dim3(channels / block, rows), block, 0, stream>>>(a, projected);
+            history_kernel<true><<<dim3(blocks, rows), block, 0, stream>>>(a, projected);
         else
-            history_kernel<false><<<dim3(channels / block, rows), block, 0, stream>>>(a, projected);
+            history_kernel<false><<<dim3(blocks, rows), block, 0, stream>>>(a, projected);
         CUDA_CHECK(cudaGetLastError());
     }
 }

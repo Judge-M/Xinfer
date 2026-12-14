@@ -1,6 +1,7 @@
 #include "models/glm5next/program/internal.h"
 
 #include "models/glm5next/program/graph_inputs.h"
+#include "ninfer/ops/indexing.h"
 
 namespace ninfer::models::glm5next::detail {
 namespace {
@@ -132,6 +133,82 @@ ResidentTargetCapture bind_target(RankProgramImpl& p, ops::ContextBucketRange bu
     return capture;
 }
 
+OffloadedTargetCapture bind_offloaded_target(RankProgramImpl& p, ops::ContextBucketRange buckets,
+                                             const execution::BatchView& main, int head_columns) {
+    const auto hidden = p.target_hidden(main);
+    std::vector<execution::MlaReadout> expected;
+    auto run =
+        std::make_shared<execution::TextRun>(p.text_run(main, p.target_update(main.tokens), false));
+    const moe::TokenGeometry geometry{
+        .physical_tokens       = static_cast<std::int32_t>(main.tokens * main.rows),
+        .minimum_active_tokens = 1};
+    OffloadedTargetCapture capture{.output          = run->block_output(),
+                                   .physical_tokens = geometry.physical_tokens};
+    capture.prefix = [&p, main, head_columns, run] {
+        p.begin_target(main, true);
+        if (main.tokens > 1) {
+            const auto steps  = p.parameters.mtp ? dimension(p.shape.draft_tokens) : head_columns;
+            const auto drafts = p.draft_proposals(main.rows, steps);
+            p.prepare_verify_inputs(main, drafts);
+        }
+        run->stem({});
+    };
+    for (std::uint32_t i = 0; i < p.parameters.text.layers.size(); ++i) {
+        const auto& layer = p.parameters.text.layers[i];
+        ReadoutCapture mixer;
+        if (std::holds_alternative<execution::MlaParameters>(layer.mixer)) {
+            auto local      = run->local_mla(i);
+            const auto call = local.readout(buckets);
+            bind_mla(mixer.readouts, p.device, buckets, call);
+            mixer.body = [run, i, call](const ReadoutRecorder& record) {
+                run->local_mixer(i, [&](const execution::MlaReadout& actual) {
+                    record_mla(record, call, actual);
+                });
+                run->finish_mixer(i);
+            };
+        } else {
+            mixer.body = [run, i](const ReadoutRecorder&) {
+                run->local_mixer(i);
+                run->finish_mixer(i);
+            };
+        }
+        if (const auto* m = std::get_if<execution::MoeParameters>(&layer.ffn)) {
+            capture.layers.emplace_back(OffloadedLayerCapture{
+                m->offload.bank,
+                geometry,
+                std::move(mixer),
+                [run, i](const moe::GpuCall& call) { run->gpu_moe(i, call); },
+                [run, i] { run->finish_layer(i); },
+                &m->offload});
+        } else {
+            auto mixer_body = std::move(mixer.body);
+            mixer.body      = [run, i, mixer_body = std::move(mixer_body)](
+                             const ReadoutRecorder& record) {
+                mixer_body(record);
+                run->ffn(i);
+                run->finish_layer(i);
+            };
+            capture.layers.emplace_back(std::move(mixer));
+        }
+    }
+    capture.suffix = [&p, run, hidden, main] {
+        auto out = hidden.view({hidden.ne[0], main.tokens * main.rows});
+        run->finish(out);
+        if (main.tokens == 1 && !p.frame.speculative) {
+            if (p.parameters.mtp) p.align_history(main, hidden, 1);
+            if (p.parameters.draft) p.append_dflash_context(main, main.valid_columns, {0, 1});
+            ops::scatter(hidden.view({hidden.ne[0], main.rows}),
+                         p.resources.states.hidden(main.destination_offsets), main.live_rows,
+                         p.cuda);
+        }
+    };
+    capture.head = [&p, hidden, main] {
+        p.project_head(hidden.view({hidden.ne[0], main.tokens * main.rows}));
+    };
+    capture.after_head = [&p] { p.timer.end_target(true); };
+    return capture;
+}
+
 } // namespace
 
 GraphPreparationSample RankProgramImpl::prepare_graphs(GraphPreparationMode mode) {
@@ -146,7 +223,8 @@ GraphPreparationSample RankProgramImpl::prepare_graphs(GraphPreparationMode mode
     graph_inputs->prepare();
     graphs =
         std::make_unique<models::DecodeGraphSuite>(device, resources.workspace, shape.speculative,
-                                                   false, parallel ? &*parallel : nullptr, nullptr);
+                                                   false, parallel ? &*parallel : nullptr,
+                                                   resources.experts.get());
 
     const auto buckets = ops::ContextBucketRange::through(shape.max_context);
     execution::BatchView main;
@@ -161,7 +239,9 @@ GraphPreparationSample RankProgramImpl::prepare_graphs(GraphPreparationMode mode
         const auto steps =
             route.mtp_steps ? route.mtp_steps : std::uint32_t(route.head_columns != 0);
         draft_buckets.assign(steps, buckets.last);
-        return TargetReplay{.bucket = buckets.last, .proposal = {.buckets = draft_buckets}};
+        return TargetReplay{.bucket        = buckets.last,
+                            .active_tokens = width * rows,
+                            .proposal      = {.buckets = draft_buckets}};
     };
     bindings.warmup_proposal = [&](const speculative::RoundRoute& route) {
         const std::vector<std::uint32_t> bounds(draft_buckets.size(), shape.max_context);
@@ -172,6 +252,8 @@ GraphPreparationSample RankProgramImpl::prepare_graphs(GraphPreparationMode mode
         return bind_proposal(*this, buckets, route, main);
     };
     bindings.target = [&](const speculative::RoundRoute& route) -> TargetCapture {
+        if (resources.experts)
+            return bind_offloaded_target(*this, buckets, main, static_cast<int>(route.head_columns));
         return bind_target(*this, buckets, main, static_cast<int>(route.head_columns));
     };
     bindings.decision = [&](const speculative::RoundRoute& route) {

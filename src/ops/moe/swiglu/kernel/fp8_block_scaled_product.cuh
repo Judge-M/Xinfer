@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/tma_descriptor_staging.cuh"
 #include "ops/linear/kernels/fp8_block/a16_tma.cuh"
 #include "ops/linear/swiglu/product_epilogue.cuh"
 
@@ -168,6 +169,7 @@ __device__ __forceinline__ void scaled_f16_block_tma_body(const Fp8TmaDescriptor
     __syncthreads();
     float accum[S::kMmaRows][S::kMmaTokens][4]{};
     if (producer) {
+        if (lane == 0) { ninfer::acquire_staged_maps(&maps.activation, &maps.weight); }
 #pragma unroll 1
         for (int kt = 0; kt < tiles; ++kt) {
             int slot = kt % ST;
@@ -273,8 +275,9 @@ __device__ __forceinline__ void scaled_f16_block_tma_body(const Fp8TmaDescriptor
 
 template <class S, class O, class E>
 __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void scaled_f16_block_tma_kernel(
-    const __grid_constant__ Fp8TmaDescriptors maps, ScaledF16BlockOperands p, O output,
+    NINFER_TMA_PARAM(Fp8TmaDescriptors) maps_param, ScaledF16BlockOperands p, O output,
     E epilogue) {
-    scaled_f16_block_tma_body<S>(maps, p, output, epilogue, int(blockIdx.x));
+    scaled_f16_block_tma_body<S>(ninfer::deref_tma(maps_param), p, output, epilogue,
+                                 int(blockIdx.x));
 }
 } // namespace ninfer::ops::detail::swiglu_ffn

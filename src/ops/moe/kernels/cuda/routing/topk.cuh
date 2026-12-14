@@ -46,7 +46,9 @@ __device__ __forceinline__ void merge_ranked(RankedExpert (&run)[Count]) {
 
 template <class Shape, bool FixedIndices = false>
 __device__ __forceinline__ void select_experts(const float* scores, int* ids, float* coefficients,
-                                               float* shared, float* logits, bool live) {
+                                               float* shared, float* logits, bool live,
+                                               const std::int32_t* resident_mask = nullptr,
+                                               float route_prior                 = 0.0F) {
     constexpr int K = Shape::top_k, E = Shape::experts;
     if (!live) {
         const int lane = threadIdx.x & 31;
@@ -57,6 +59,11 @@ __device__ __forceinline__ void select_experts(const float* scores, int* ids, fl
         if (!lane) *shared = 0;
         return;
     }
+    const bool biased_selection = resident_mask != nullptr && route_prior > 0.0F;
+    const auto biased_score     = [&](int id) {
+        const float raw = scores[id];
+        return biased_selection && resident_mask[id] > 0 ? raw + route_prior : raw;
+    };
     constexpr int Count = [] {
         int n = 1;
         while (n < K) { n *= 2; }
@@ -70,7 +77,7 @@ __device__ __forceinline__ void select_experts(const float* scores, int* ids, fl
 #pragma unroll
         for (int item = 0; item < Count; ++item) {
             const int id = lane + item * 32;
-            run[item]    = {id < E ? scores[id] : -INFINITY, id < E ? id : INT_MAX};
+            run[item]    = {id < E ? biased_score(id) : -INFINITY, id < E ? id : INT_MAX};
         }
         if constexpr (FixedIndices) {
             bool ordered = true;
@@ -117,7 +124,7 @@ __device__ __forceinline__ void select_experts(const float* scores, int* ids, fl
 #pragma unroll
         for (int item = 0; item < Local; ++item) {
             const int id = lane + item * 32;
-            RankedExpert value{id < E ? scores[id] : -INFINITY, id};
+            RankedExpert value{id < E ? biased_score(id) : -INFINITY, id};
 #pragma unroll
             for (int rank = 0; rank < Count; ++rank) {
                 if (better(value, run[rank])) {
@@ -132,12 +139,18 @@ __device__ __forceinline__ void select_experts(const float* scores, int* ids, fl
     if (lane == 0) {
 #pragma unroll
         for (int rank = 0; rank < K; ++rank) {
-            ids[rank]    = run[rank].id;
-            logits[rank] = run[rank].score;
+            const int chosen = run[rank].id;
+            ids[rank]        = chosen;
+            logits[rank]     = biased_selection && chosen >= 0 && chosen < E ? scores[chosen]
+                                                                             : run[rank].score;
         }
     }
     __syncwarp();
-    const float numerator = lane < K ? expf(logits[lane] - logits[0]) : 0;
+    float max_logit = logits[0];
+    if (biased_selection) {
+        max_logit = common::warp_max(lane < K ? logits[lane] : -INFINITY);
+    }
+    const float numerator = lane < K ? expf(logits[lane] - max_logit) : 0;
     float denominator     = common::warp_reduce_sum(numerator);
     denominator           = __shfl_sync(0xffffffff, denominator, 0);
     if (lane < K) { coefficients[lane] = numerator / denominator; }

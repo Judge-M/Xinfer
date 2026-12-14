@@ -4,6 +4,16 @@
 #include "core/nf4.h"
 
 namespace ninfer::models::qwen4_exp {
+namespace {
+
+bool shares_object(const artifact::ParameterReference& a, const artifact::ParameterReference& b) {
+    for (const auto& pa : a.binding.parts)
+        for (const auto& pb : b.binding.parts)
+            if (pa.object == pb.object) return true;
+    return false;
+}
+
+} // namespace
 
 ResolvedLoadPlan::ResolvedLoadPlan(const artifact::Reader& reader,
                                    std::shared_ptr<const ModelDefinition> definition,
@@ -18,7 +28,7 @@ ResolvedLoadPlan::ResolvedLoadPlan(const artifact::Reader& reader,
 ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
                               std::shared_ptr<const ModelDefinition> definition, Device cuda,
                               std::optional<Device> main_experts,
-                              std::shared_ptr<const ple::disk::Table> table) {
+                              std::shared_ptr<const ple::disk::Table> table, bool embedding_host) {
     if (!definition || definition->artifact_id() != reader.artifact_id())
         throw artifact::ArtifactError("model definition belongs to another artifact");
     const auto expert_device = main_experts.value_or(cuda);
@@ -27,9 +37,30 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
         throw artifact::ArtifactError("weight placement requires the selected GPU or CPU");
     std::vector<Device> devices(definition->weight_data().size(), cuda);
     std::vector<Device> banks(definition->expert_banks().size(), cuda);
+    std::vector<bool> file_mapping(devices.size(), false);
+    if (embedding_host) {
+        const auto& weights = definition->weights();
+        const auto is_linear_shared = [&](WeightId id) {
+            const auto& emb = definition->parameter(id);
+            if (shares_object(emb, definition->parameter(weights.text.head))) return true;
+            if (weights.mtp &&
+                (shares_object(emb, definition->parameter(weights.mtp->head)) ||
+                 shares_object(emb, definition->parameter(weights.mtp->fc_embedding)) ||
+                 shares_object(emb, definition->parameter(weights.mtp->fc_hidden))))
+                return true;
+            return false;
+        };
+        if (!is_linear_shared(weights.text.embedding))
+            devices[weights.text.embedding.index] = Device::cpu();
+        if (weights.mtp && !is_linear_shared(weights.mtp->embedding))
+            devices[weights.mtp->embedding.index] = Device::cpu();
+    }
     for (const auto& layer : definition->weights().text.layers) {
         const auto& w = layer.moe;
-        for (const auto id : {w.gate, w.up, w.down}) devices[id.index] = expert_device;
+        for (const auto id : {w.gate, w.up, w.down}) {
+            devices[id.index]      = expert_device;
+            file_mapping[id.index] = (expert_device == Device::cpu());
+        }
         banks[w.bank.index] = expert_device;
     }
     std::vector<artifact::PlacementRequest> requests;
@@ -37,7 +68,8 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
         for (const auto& part : definition->parameter({i}).binding.parts)
             requests.push_back({part.object, devices[i],
                                 devices[i] == Device::cpu() ? artifact::HostAccess::CudaTransfer
-                                                            : artifact::HostAccess::CpuOnly});
+                                                            : artifact::HostAccess::CpuOnly,
+                                file_mapping[i]});
     auto storage = artifact::plan_materialization(reader, requests);
     if (!table)
         table = std::make_shared<const ple::disk::Table>(reader, definition->ple_parameters());

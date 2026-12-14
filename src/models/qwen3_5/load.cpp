@@ -23,6 +23,7 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
         throw artifact::ArtifactError("weight placement requires the selected GPU or CPU");
     std::vector<Device> devices(definition->weight_data().size(), cuda);
     std::vector<Device> banks(definition->expert_banks().size(), cuda);
+    std::vector<bool> file_mapping(devices.size(), false);
     if (embedding_host) {
         const auto emb_id           = definition->weights().text.token_embedding;
         bool emb_shared_with_linear = (definition->weights().text.output_head_use.parameter == emb_id);
@@ -40,8 +41,10 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
         if (const auto* moe = std::get_if<MoeWeights>(&layer.ffn)) {
             banks[moe->bank.index] = expert_device;
             for (const auto& expert : moe->experts)
-                for (const auto id : {expert.gate, expert.up, expert.down})
-                    devices[id.index] = expert_device;
+                for (const auto id : {expert.gate, expert.up, expert.down}) {
+                    devices[id.index]      = expert_device;
+                    file_mapping[id.index] = (expert_device == Device::cpu());
+                }
         }
     }
     std::vector<artifact::PlacementRequest> requests;
@@ -49,7 +52,8 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
         for (const auto& part : definition->parameter({i}).binding.parts)
             requests.push_back({part.object, devices[i],
                                 devices[i] == Device::cpu() ? artifact::HostAccess::CudaTransfer
-                                                            : artifact::HostAccess::CpuOnly});
+                                                            : artifact::HostAccess::CpuOnly,
+                                file_mapping[i]});
     auto storage = artifact::plan_materialization(reader, requests);
     return {reader, std::move(definition), std::move(storage), std::move(devices),
             std::move(banks)};

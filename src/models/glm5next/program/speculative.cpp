@@ -70,14 +70,31 @@ void RankProgramImpl::prepare_speculative() {
         const auto main_bucket =
             ops::select_context_bucket(std::max(1U, f.batch.attention.max_visible_tokens));
         const ProposalReplay proposal{.buckets = draft_buckets, .readback = read_drafts};
+        const auto replay_active = active_tokens(f.batch);
+        models::TargetProgress progress = models::TargetProgress::Complete;
         if (graph_route.width > 1 &&
             graphs->topology() == models::ProposalTopology::SplitProposal) {
             graphs->launch_proposal(graph_route, proposal);
-            (void)graphs->start_target(graph_route, {.bucket = main_bucket, .head = true});
+            progress = graphs->start_target(
+                graph_route,
+                {.bucket = main_bucket, .head = true, .active_tokens = replay_active});
         } else {
-            (void)graphs->start_target(graph_route,
-                                       {.bucket = main_bucket, .head = true, .proposal = proposal});
+            progress = graphs->start_target(graph_route,
+                                            {.bucket        = main_bucket,
+                                             .head          = true,
+                                             .active_tokens = replay_active,
+                                             .proposal      = proposal});
         }
+        if (progress == models::TargetProgress::WaitingLayer) {
+            f.phase = ComputePhase::AwaitTargetGraph;
+            return;
+        }
+    } else if (resources.experts) {
+        execute_proposal(f.batch, f.draft_visible, route.head_columns, read_drafts);
+        begin_target(f.batch, false);
+        start_main_layers(f.batch, target_update(f.batch.tokens), f.hidden, std::nullopt, false,
+                          true, true, false);
+        return;
     } else {
         execute_proposal(f.batch, f.draft_visible, route.head_columns, read_drafts);
         execute_target(f.batch, true);

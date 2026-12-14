@@ -22,12 +22,14 @@ struct ExpertBankCacheLayout {
 };
 
 struct ExpertCacheConfig {
-    std::size_t capacity_bytes       = 0;
-    std::size_t fixed_bytes          = 0;
-    std::size_t max_batch_bytes      = 96 * 1024 * 1024;
-    std::size_t max_batch_copies     = 4096;
-    std::uint32_t upload_slots       = 3;
-    std::uint32_t max_in_flight_uses = 8;
+    std::size_t capacity_bytes        = 0;
+    std::size_t fixed_bytes           = 0;
+    std::size_t max_batch_bytes       = 96 * 1024 * 1024;
+    std::size_t max_batch_copies      = 4096;
+    std::uint32_t upload_slots        = 3;
+    std::uint32_t max_in_flight_uses  = 8;
+    bool elastic_vram                 = false;
+    std::size_t elastic_segment_bytes = 0;
 
     friend bool operator==(const ExpertCacheConfig&, const ExpertCacheConfig&) = default;
 };
@@ -89,6 +91,10 @@ struct ExpertCacheUsage {
     std::uint64_t planning_nanoseconds = 0, submit_nanoseconds = 0;
     std::uint64_t prefetched_bytes = 0;
     std::size_t ready_cache_bytes  = 0;
+    bool elastic                   = false;
+    std::size_t capacity_bytes     = 0;
+    std::size_t mapped_bytes       = 0;
+    std::size_t fixed_bytes        = 0;
     std::vector<std::uint32_t> ready_experts_per_bank;
 };
 
@@ -115,6 +121,8 @@ public:
     ExpertCache& operator=(const ExpertCache&) = delete;
 
     void replace(LayoutRegion region, std::span<const ExpertPlacement> entries);
+    void mark_ready_for_calibration(LayoutRegion region,
+                                    std::span<const ExpertPlacement> entries);
     void prepare(const ExpertCacheRequest& request);
     ExpertCacheProgress progress(ExpertUploadBudget budget = {});
     void ready_keys(ExpertBankId bank, std::vector<ExpertKey>& keys);
@@ -127,6 +135,12 @@ public:
     [[nodiscard]] const ExpertBankDeviceView& view(ExpertBankId bank) const;
     [[nodiscard]] ExpertCacheUsage usage() const;
     [[nodiscard]] std::uint64_t uploaded_bytes() const noexcept;
+    [[nodiscard]] bool elastic() const noexcept;
+    [[nodiscard]] std::size_t capacity_bytes() const noexcept;
+    [[nodiscard]] std::size_t mapped_bytes() const noexcept;
+    // Shrinks/grows physical VMM segments past fixed_bytes without moving fixed addresses.
+    std::size_t shrink_elastic(std::size_t keep_bytes);
+    std::size_t grow_elastic(std::size_t target_bytes);
 
 private:
     struct Impl;

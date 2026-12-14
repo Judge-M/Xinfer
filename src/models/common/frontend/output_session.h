@@ -16,6 +16,7 @@
 
 namespace ninfer::text {
 class GrammarSession;
+struct GrammarDraftRefinement;
 class Tokenizer;
 } // namespace ninfer::text
 
@@ -127,6 +128,9 @@ public:
     [[nodiscard]] std::optional<ConstraintObservation> constraint_observation() const;
     [[nodiscard]] std::uint32_t grammar_masks(std::span<const TokenId> drafts,
                                               std::span<std::uint32_t> words);
+    [[nodiscard]] text::GrammarDraftRefinement
+    refine_drafts(std::span<const TokenId> drafts, std::vector<TokenId>& out,
+                  std::uint32_t max_k, bool allow_append = true);
     [[nodiscard]] std::vector<GeneratedToolCall> take_tool_calls() noexcept;
     [[nodiscard]] std::optional<ToolOutputError> output_error() const;
     [[nodiscard]] ToolCallParseDiagnostics tool_call_parse_diagnostics() const noexcept;

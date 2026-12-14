@@ -8,12 +8,14 @@
 #include "artifact/reader.h"
 #include "artifact/formats.h"
 #include "models/registry.h"
+#include "core/buffer.h"
 #include "core/startup.h"
 #include "core/platform.h"
 
 #include <algorithm>
 #include <chrono>
 #include <charconv>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <cerrno>
@@ -81,9 +83,50 @@ auto replan(const Setup& setup, DeviceContext& device, const EngineOptions& opti
         return setup.plan(device, options, candidate.placement, offered, available_host);
 }
 
+inline void log_windows_startup_hints(const DeviceMemorySnapshot& snapshot,
+                                      bool allow_vram_past_budget) noexcept {
+#if defined(_WIN32)
+    static bool reported_wddm = false;
+    if (!reported_wddm && !snapshot.shared_physical_memory && snapshot.dxgi_budget_bytes > 0) {
+        reported_wddm = true;
+        const auto budget_mib = static_cast<unsigned long long>(snapshot.dxgi_budget_bytes >> 20);
+        const auto total_mib  = static_cast<unsigned long long>(snapshot.total_bytes >> 20);
+        if (snapshot.wddm_budget_enforced) {
+            std::fprintf(stderr,
+                         "[info] xinfer: WDDM local VRAM budget %llu / %llu MiB enforced "
+                         "(--vram-past-budget to unlock full physical VRAM)\n",
+                         budget_mib, total_mib);
+        } else if (allow_vram_past_budget) {
+            std::fprintf(stderr,
+                         "[info] xinfer: --vram-past-budget active (WDDM budget %llu / %llu MiB "
+                         "bypassed)\n",
+                         budget_mib, total_mib);
+        }
+    }
+    static bool reported_lp = false;
+    const auto lp           = host_large_page_status();
+    if (!reported_lp && lp.attempted) {
+        reported_lp = true;
+        if (lp.granted) {
+            std::fprintf(stderr,
+                         "[info] xinfer: 2 MiB Windows large pages active for HostBuffer\n");
+        } else {
+            std::fprintf(stderr,
+                         "[info] xinfer: Windows large pages unavailable (err=%lu; run "
+                         "tools\\windows\\enable_large_pages.ps1 and re-login to enable)\n",
+                         lp.error);
+        }
+    }
+#else
+    (void)snapshot;
+    (void)allow_vram_past_budget;
+#endif
+}
+
 inline DeviceMemorySnapshot snapshot_after_weights(Device device, std::size_t weight_device_bytes,
-                                                 std::size_t budget_limit_bytes) {
-    auto snapshot = device_memory_snapshot(device);
+                                                 std::size_t budget_limit_bytes,
+                                                 bool allow_vram_past_budget = false) {
+    auto snapshot = device_memory_snapshot(device, allow_vram_past_budget);
 #if defined(_WIN32)
     // On Windows WDDM, multi-GiB transfers can temporarily clamp cudaMemGetInfo()/DXGI
     // free budget to 0 even while dedicated VRAM remains unallocated.
@@ -120,9 +163,10 @@ calibrate_plan(const Setup& setup, RankModelInstance<typename Setup::Types>& ins
         }
         const auto graph       = found->memory;
         const auto graph_bytes = graph.rebuild_estimate_bytes;
-        const auto snapshot    = snapshot_after_weights(
-            device.device(), instance.model->storage_stats().device_capacity_bytes,
-            budget.limit());
+        const auto snapshot =
+            snapshot_after_weights(device.device(),
+                                   instance.model->storage_stats().device_capacity_bytes,
+                                   budget.limit(), options.vram_past_budget);
         auto available            = budget.planning_available(snapshot);
         const auto available_host = budget.available_host(snapshot);
         if (graph_bytes > available) return std::nullopt;
@@ -168,7 +212,7 @@ prepare_program(const Setup& setup, RankModelInstance<typename Setup::Types>& in
         const auto explicit_bytes = startup.sequence.device_reservation_bytes();
         const auto host_bytes     = startup.sequence.host_capacity_bytes();
         const auto retained =
-            budget.retained(device_memory_snapshot(device.device()),
+            budget.retained(device_memory_snapshot(device.device(), options.vram_past_budget),
                             instance.model->storage_stats().device_capacity_bytes);
         if (explicit_bytes != startup.capacity.runtime_reservation_bytes)
             throw std::logic_error("resolved capacity differs from the finalized Program plan");
@@ -180,7 +224,7 @@ prepare_program(const Setup& setup, RankModelInstance<typename Setup::Types>& in
                                                    models::GraphPreparationMode::Capture);
             prepared_session.emplace(prepare_session(setup.definition(), std::move(control_plan)));
             device.synchronize();
-            ready = device_memory_snapshot(device.device());
+            ready = device_memory_snapshot(device.device(), options.vram_past_budget);
             if (budget.fits(*ready)) {
                 options.prefill_chunk                                      = startup.chunk;
                 options.context_cache.host_capacity_bytes                  = host_bytes;
@@ -219,9 +263,10 @@ prepare_program(const Setup& setup, RankModelInstance<typename Setup::Types>& in
         instance.program.reset();
         device.synchronize();
         if (attempts == 1) return std::nullopt;
-        const auto after_cleanup = snapshot_after_weights(
-            device.device(), instance.model->storage_stats().device_capacity_bytes,
-            budget.limit());
+        const auto after_cleanup =
+            snapshot_after_weights(device.device(),
+                                   instance.model->storage_stats().device_capacity_bytes,
+                                   budget.limit(), options.vram_past_budget);
         const auto available     = budget.planning_available(after_cleanup);
         if (reserve > available) return std::nullopt;
         auto candidate = replan(setup, device, options, startup,
@@ -339,7 +384,8 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
 #endif
                 throw std::system_error(errno, std::generic_category(),
                                         "set local rank environment");
-        rank_reader = std::make_unique<artifact::Reader>(node.artifact);
+        rank_reader =
+            std::make_unique<artifact::Reader>(node.artifact, options.expert_stripe_dirs);
     }
     Setup setup(reader, rank_reader ? *rank_reader : reader, options, Device::cuda(options.device));
     std::unique_ptr<DeviceContext> device_owner;
@@ -349,33 +395,69 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
         phase.complete();
     }
     auto& device       = *device_owner;
-    const auto initial = device_memory_snapshot(device.device());
+    const auto initial = device_memory_snapshot(device.device(), options.vram_past_budget);
+    log_windows_startup_hints(initial, options.vram_past_budget);
     const auto limit            = device_budget(initial.available_bytes());
     const auto host_reservation = options.enable_vision ? options.media_live_bytes : 0;
     StartupMemoryBudget budget(initial, limit, options.memory_headroom_bytes, host_reservation);
     const auto choices   = setup.placements();
     std::size_t selected = 0;
+    std::string rejection_detail;
+    const auto format_mib = [](std::size_t bytes) {
+        return std::to_string(bytes >> 20) + " MiB";
+    };
+    const auto placement_name = [](auto p) -> const char* {
+        return p == decltype(p)::HostExperts ? "HostExperts" : "Resident";
+    };
     const auto choose    = [&](DeviceMemorySnapshot snapshot) {
         const auto available      = budget.planning_available(snapshot);
         const auto host_available = budget.available_host(snapshot);
+        rejection_detail.clear();
         for (; selected < choices.size(); ++selected) {
             const auto& choice = choices[selected];
-            if (choice.device_bytes > available || choice.host_bytes > host_available) continue;
+            const auto append_reason = [&](std::string_view reason) {
+                if (!rejection_detail.empty()) rejection_detail += "; ";
+                rejection_detail += placement_name(choice.placement);
+                rejection_detail += ": need dev=";
+                rejection_detail += format_mib(choice.device_bytes);
+                rejection_detail += " (avail=";
+                rejection_detail += format_mib(available);
+                rejection_detail += "), host=";
+                rejection_detail += format_mib(choice.host_bytes);
+                rejection_detail += " (host_avail=";
+                rejection_detail += format_mib(host_available);
+                rejection_detail += ") -> ";
+                rejection_detail += reason;
+            };
+            if (choice.device_bytes > available) {
+                append_reason("device exceeds budget");
+                continue;
+            }
+            if (choice.host_bytes > host_available) {
+                append_reason("host exceeds available RAM");
+                continue;
+            }
             auto remaining = available - choice.device_bytes;
             if (snapshot.shared_physical_memory) {
-                if (choice.host_bytes > remaining) continue;
+                if (choice.host_bytes > remaining) {
+                    append_reason("shared host+device exceeds budget");
+                    continue;
+                }
                 remaining -= choice.host_bytes;
             }
             auto plan = setup.plan(device, options, choice.placement, remaining,
-                                      host_available - choice.host_bytes);
+                                   host_available - choice.host_bytes);
             if (plan) return plan;
+            append_reason("execution plan/context/cache does not fit in remaining " +
+                          format_mib(remaining));
         }
         return std::optional<typename Setup::ExecutionPlan>{};
     };
-    auto candidate = choose(device_memory_snapshot(device.device()));
+    auto candidate = choose(device_memory_snapshot(device.device(), options.vram_past_budget));
     if (!candidate)
         throw std::invalid_argument(
-            "Device budget cannot hold model weights and required execution resources");
+            "Device budget cannot hold model weights and required execution resources (" +
+            rejection_detail + ")");
     binding.complete();
     using Types = typename Setup::Types;
     std::unique_ptr<RankModelInstance<Types>> instance;
@@ -397,7 +479,9 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
             auto model =
                 setup.materialize(device, choices[selected].placement, options.startup_observer);
             device.synchronize();
-            available_after_weights = device_memory_snapshot(device.device()).available_bytes();
+            available_after_weights =
+                device_memory_snapshot(device.device(), options.vram_past_budget)
+                    .available_bytes();
             const auto& stats       = model->storage_stats();
             summary.upload_seconds += stats.upload_seconds;
             summary.artifact_bytes_read += stats.read_bytes;
@@ -417,13 +501,14 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
         if (++selected == choices.size())
             throw std::invalid_argument(
                 "Device budget cannot hold the calibrated runtime and requested Context capacity");
-        candidate = choose(device_memory_snapshot(device.device()));
+        candidate = choose(device_memory_snapshot(device.device(), options.vram_past_budget));
         if (!candidate)
             throw std::invalid_argument("Device budget cannot hold model execution resources");
     }
     memory.context_capacities.front().available_after_weights_bytes = available_after_weights;
     memory.context_capacities.front().available_after_startup_bytes =
-        device_memory_snapshot(device.device()).available_bytes();
+        device_memory_snapshot(device.device(), options.vram_past_budget).available_bytes();
+    log_windows_startup_hints(initial, options.vram_past_budget);
     const auto signature =
         setup.prefill_signature(calibrated->startup.preparation, options.prefill_chunk);
     auto context_cost = resolve_context_machine_cost(

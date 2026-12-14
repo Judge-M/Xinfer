@@ -42,7 +42,7 @@ private:
     friend ResolvedLoadPlan resolve_load(const artifact::Reader&,
                                          std::shared_ptr<const ModelDefinition>, Device,
                                          std::optional<Device>,
-                                         std::shared_ptr<const ple::disk::Table>);
+                                         std::shared_ptr<const ple::disk::Table>, bool);
     friend ResolvedLoadPlan resolve_rank_load(const artifact::Reader&,
                                               std::shared_ptr<const ModelDefinition>, RankPlan,
                                               Device);
@@ -65,7 +65,8 @@ private:
 [[nodiscard]] ResolvedLoadPlan resolve_load(const artifact::Reader&,
                                             std::shared_ptr<const ModelDefinition>, Device,
                                             std::optional<Device> main_experts            = {},
-                                            std::shared_ptr<const ple::disk::Table> table = {});
+                                            std::shared_ptr<const ple::disk::Table> table = {},
+                                            bool embedding_host                           = false);
 [[nodiscard]] std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
                                                             const StartupObserver* = nullptr);
 [[nodiscard]] ResolvedLoadPlan resolve_rank_load(const artifact::Reader&,

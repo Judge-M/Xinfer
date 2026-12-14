@@ -55,7 +55,7 @@ void validate_expert_profile(const RoutedSwiGLUProfile& p) {
 #endif
     require(!f.softcap, "routed SwiGLU: softcap is not registered for this profile");
     if (p.ffn.hidden == 4096) {
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
         const bool nvfp4 = f.gate_up_type == QType::NVFP4 &&
                            f.gate_up_layout == QuantLayout::BlockScaleK16M128x4 &&
                            f.gate_up_policy == LinearPolicy::AllowA4;

@@ -1,13 +1,19 @@
 #include "artifact/binder.h"
+#include "artifact/framing.h"
+#include "artifact/placement.h"
 #include "artifact/reader.h"
 #include "artifact/fixture.h"
 #include "core/weight_view.h"
 #include "core/nf4.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <fstream>
 #include <iostream>
+#include <random>
 
 namespace {
 
@@ -228,13 +234,114 @@ void invalid_directories() {
         file.seekp(16);
         file.put(0);
     }
-    Reader wrong_part(fixture.entry);
-    rejects([&] { (void)wrong_part.read_object(wrong_part.find("q5")); },
-            "foreign continuation accepted");
+    {
+        Reader wrong_part(fixture.entry);
+        rejects([&] { (void)wrong_part.read_object(wrong_part.find("q5")); },
+                "foreign continuation accepted");
+    }
     fixture.write();
+#ifdef _WIN32
+    std::filesystem::resize_file(fixture.entry, std::filesystem::file_size(fixture.entry) - 1);
+    rejects([&] { Reader shortened(fixture.entry); }, "truncated entry accepted");
+#else
     Reader shortened(fixture.entry);
     std::filesystem::resize_file(fixture.entry, std::filesystem::file_size(fixture.entry) - 1);
     rejects([&] { (void)shortened.read_range(499, 1); }, "premature EOF accepted");
+#endif
+}
+
+void stripe_directories() {
+    Fixture fixture;
+    fixture.write();
+    const auto stripe0 = fixture.directory / "stripe0";
+    const auto stripe1 = fixture.directory / "stripe1";
+    std::filesystem::create_directories(stripe0);
+    std::filesystem::create_directories(stripe1);
+    const auto src_part = fixture.directory / "weights-second.bin";
+    const auto dst_part = stripe1 / "weights-second.bin";
+    std::filesystem::rename(src_part, dst_part);
+
+    const std::vector<std::filesystem::path> stripes{stripe0, stripe1};
+    Reader striped(fixture.entry, stripes);
+    require(striped.open_file(1, io::ReadMode::Buffered).path() == dst_part,
+            "striped reader did not locate continuation file in stripe directory");
+    require(!striped.read_object(striped.find("q5")).empty(),
+            "striped reader failed to read object from continuation stripe directory");
+}
+
+void xinfer_mapped_host() {
+    constexpr std::uint64_t kTensorBytes = 16ULL * 1024 * 1024;
+    constexpr std::uint64_t kChunkBytes  = 4ULL * 1024 * 1024;
+    constexpr std::uint64_t kHeaderReserve = kPayloadAlignment;
+
+    const auto temp_dir =
+        std::filesystem::temp_directory_path() /
+        ("ninfer_xinfer_mmap_" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(temp_dir);
+    const auto xinfer_path = temp_dir / "mapped_host_test.xinfer";
+
+    nlohmann::json chunks = nlohmann::json::array();
+    for (std::uint64_t off = 0; off < kTensorBytes; off += kChunkBytes) {
+        chunks.push_back(nlohmann::json::array(
+            {off, kChunkBytes, 0, kHeaderReserve + off, kChunkBytes, 0}));
+    }
+    nlohmann::json dir_json{
+        {"components", {{"text", {{"config", nlohmann::json::object()}}}}},
+        {"objects",
+         nlohmann::json::array({{{"id", "big"},
+                                 {"kind", "tensor"},
+                                 {"shape", {8192, 1024}},
+                                 {"format", "bf16"},
+                                 {"layout", "contiguous_le_v1"},
+                                 {"offset", 0},
+                                 {"bytes", kTensorBytes}}})},
+        {"bindings", nlohmann::json::object()},
+        {"uses", nlohmann::json::array()},
+        {"files", nlohmann::json::array({{{"path", nullptr},
+                                          {"payload_bytes", kTensorBytes},
+                                          {"physical_bytes", kTensorBytes}}})},
+        {"metadata",
+         {{"xinfer", {{"format", "xinfer-v1"}, {"chunks", std::move(chunks)}}}}},
+    };
+    std::string encoded = dir_json.dump();
+    encoded.resize(static_cast<std::size_t>(kHeaderReserve - kHeaderBytes), ' ');
+    std::array<std::byte, kHeaderBytes> hdr{};
+    std::copy_n(kXinferEntryMagic.begin(), 8, hdr.begin());
+    const auto encoded_len = static_cast<std::uint64_t>(encoded.size());
+    for (int b = 0; b < 8; ++b) {
+        hdr[8 + b] = static_cast<std::byte>((encoded_len >> (b * 8)) & 0xffU);
+    }
+    std::fill_n(hdr.data() + 16, 16, std::byte{0x42});
+
+    {
+        std::ofstream out(xinfer_path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(hdr.data()), hdr.size());
+        out.write(encoded.data(), static_cast<std::streamsize>(encoded.size()));
+        std::vector<char> zeros(1024 * 1024, '\0');
+        for (std::uint64_t written = 0; written < kTensorBytes; written += zeros.size()) {
+            out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+        }
+        require(static_cast<bool>(out), "failed writing synthetic .xinfer mapped-host artifact");
+    }
+
+    {
+        Reader reader(xinfer_path);
+        require(reader.is_xinfer() && reader.has_xinfer_chunks(),
+                "synthetic .xinfer artifact was not recognized as chunked xinfer");
+        const PlacementRequest req{
+            reader.find("big"), Device::cpu(), HostAccess::CudaTransfer, true};
+        const auto plan =
+            plan_materialization(reader, std::span<const PlacementRequest>(&req, 1));
+        require(plan.mapped_host_objects.size() == 1 &&
+                    plan.mapped_host_bytes == kTensorBytes &&
+                    plan.resident_host_capacity_bytes == 0 &&
+                    plan.mapped_host_objects.front().file_index == 0 &&
+                    plan.mapped_host_objects.front().file_offset == kHeaderReserve,
+                "contiguous uncompressed .xinfer chunks were not coalesced into MappedHost");
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
 }
 
 } // namespace
@@ -245,6 +352,8 @@ int main(int argc, char** argv) {
         geometry_and_views();
         bank_geometry_and_views();
         invalid_directories();
+        stripe_directories();
+        xinfer_mapped_host();
         // Optional production-writer fixture or explicitly selected real artifact.
         if (argc == 2) {
             Reader reader(argv[1]);

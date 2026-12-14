@@ -24,7 +24,7 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
     auto resident = resolve_load(reader_, definition_, device, {}, embedding_host_);
     placements_.push_back({WeightPlacement::Resident,
                            resident.materialization().device_capacity_bytes,
-                           resident.materialization().host_capacity_bytes});
+                           resident.materialization().resident_host_capacity_bytes});
     if (architecture_ == Architecture::Qwen3_5Moe) {
         offload_ = detail::describe_moe_plan(*definition_, *profile, options.moe);
         if (offload_) {
@@ -32,7 +32,7 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
                 resolve_load(reader_, definition_, device, Device::cpu(), embedding_host_);
             placements_.push_back({WeightPlacement::HostExperts,
                                    host.materialization().device_capacity_bytes,
-                                   host.materialization().host_capacity_bytes});
+                                   host.materialization().resident_host_capacity_bytes});
         }
     }
 }
@@ -80,8 +80,10 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
          target_widths.first(target_widths.empty() ? 0 : target_widths.size() - 1))
         for (const auto rows : batches.graph_rows())
             geometries.push_back(moe::decode_geometry(batches, rows, width));
-    auto moe = offload_->resolve(available - required_bytes, max_tokens, geometries,
-                                 options.moe.cpu_workers);
+    auto moe = offload_->resolve(
+        available - required_bytes, max_tokens, geometries, options.moe.cpu_workers,
+        options.moe.cpu_cores,
+        moe::make_schedule_runtime_options(options, definition_->artifact_id()));
     if (!moe) return std::nullopt;
     auto final                 = make_sequence_planner(profile, device, trial, moe, target_widths,
                                                        available_host_bytes);

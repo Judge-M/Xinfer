@@ -12,8 +12,9 @@ struct ShapeEntry {
 };
 
 constexpr std::array kShapes{
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
     ShapeEntry{77440, 4096, select_q4_n77440_k4096},
+    ShapeEntry{154880, 4096, select_q4_n77440_k4096},
 #endif
     ShapeEntry{1024, 5120, select_q4_n1024_k5120},
     ShapeEntry{4096, 5120, select_q4_n4096_k5120},

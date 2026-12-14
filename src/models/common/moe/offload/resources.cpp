@@ -1,3 +1,4 @@
+#include "models/common/moe/hot_expert_profile.h"
 #include "models/common/moe/offload/resources.h"
 
 #include "core/transfer.h"
@@ -166,7 +167,13 @@ struct Resources::Impl {
         ops::MoeTokenValidity validity;
         MemoryArena& workspace;
         ops::MoeExecutionHints hints;
+        const Parameters* call_parameters = nullptr;
         std::optional<PreparedExecution> call;
+    };
+
+    struct NeededStep {
+        std::size_t visit;
+        std::size_t layer;
     };
 
     std::shared_ptr<const Plan> plan;
@@ -182,10 +189,12 @@ struct Resources::Impl {
     ExpertCacheRequirements storage;
     ExpertCache cache;
     ExpertBankId calibration_bank;
+    HotExpertProfile hot_profile;
     Bridge bridge;
     std::vector<Layer> layers;
     std::vector<ExpertKey> extra_keys;
-    std::vector<std::size_t> needed;
+    std::vector<NeededStep> needed;
+    std::size_t visit_cursor = 0;
     std::array<std::size_t, 2> window_layers{SIZE_MAX, SIZE_MAX};
     std::optional<std::thread::id> caller;
     std::int32_t tokens = 0, active_tokens = 0;
@@ -232,6 +241,17 @@ struct Resources::Impl {
             for (std::uint32_t n = 0; n < layer.cache_experts; ++n)
                 targets.push_back({layer.spec.bank, layer.spec.priority[n]});
         }
+        if (purpose == ResourcePurpose::Execution && this->plan->runtime.expert_profile_enabled &&
+            !this->plan->runtime.expert_profile_path.empty()) {
+            hot_profile.configure(this->plan->runtime.expert_profile_path,
+                                  this->plan->runtime.artifact_id);
+            for (const auto& layer : this->plan->layers) {
+                if (layer.spec.profile.routed.experts > 0) {
+                    hot_profile.register_layer(layer.spec.bank, layer.spec.profile.routed.experts);
+                }
+            }
+            (void)hot_profile.load();
+        }
         if (purpose == ResourcePurpose::GraphCalibration) return;
         sort_keys(targets);
         for (const auto& placement : this->plan->extra_layout) extra_keys.push_back(placement.key);
@@ -243,6 +263,7 @@ struct Resources::Impl {
 
     ~Impl() {
         try {
+            (void)hot_profile.save();
             release_snapshots();
             synchronize();
         } catch (const std::exception& error) {
@@ -301,13 +322,15 @@ struct Resources::Impl {
     }
 
     bool prepare_step(std::size_t first) {
-        const auto it = std::lower_bound(needed.begin(), needed.end(), first);
+        const auto it = std::lower_bound(
+            needed.begin(), needed.end(), first,
+            [](const NeededStep& step, std::size_t visit) { return step.visit < visit; });
         if (it == needed.end()) return true;
         const auto n = static_cast<std::size_t>(it - needed.begin());
         if (active_step != n) {
-            const auto current = *it;
+            const auto current = it->layer;
             const auto next =
-                plan->window_count == 2 && n + 1 < needed.size() ? needed[n + 1] : SIZE_MAX;
+                plan->window_count == 2 && n + 1 < needed.size() ? needed[n + 1].layer : SIZE_MAX;
             if (pending_step != n) {
                 auto window = window_for(current);
                 if (window == SIZE_MAX) {
@@ -368,25 +391,29 @@ std::optional<CpuExecutionView::ActiveScope> Resources::begin(std::int32_t token
         state.tokens = tokens;
         return std::nullopt;
     }
+    const auto total_visits =
+        state.plan->traversal.empty() ? state.layers.size() : state.plan->traversal.size();
     // Keep a frequent CPU contributor awake across GPU layers. Sparse CPU use should not
     // keep the entire team polling; the two thresholds avoid toggling on every token.
     if (state.tokens != tokens || previous_active != active_tokens ||
-        state.observed_layers != state.layers.size()) {
+        state.observed_layers != total_visits) {
         state.keep_cpu_active = false;
-    } else if (state.cpu_layers * 4 >= state.layers.size()) {
+    } else if (state.cpu_layers * 4 >= total_visits) {
         state.keep_cpu_active = true;
-    } else if (state.cpu_layers * 8 <= state.layers.size()) {
+    } else if (state.cpu_layers * 8 <= total_visits) {
         state.keep_cpu_active = false;
     }
     state.observed_layers = state.cpu_layers = 0;
     state.tokens                             = tokens;
+    state.visit_cursor                       = 0;
     state.needed.clear();
     bool hybrid = false;
-    for (std::size_t i = 0; i < state.plan->layers.size(); ++i) {
-        const auto& layer = state.plan->layers[i];
+    for (std::size_t v = 0; v < total_visits; ++v) {
+        const auto idx = state.plan->traversal.empty() ? v : state.plan->traversal[v];
+        const auto& layer = state.plan->layers[idx];
         hybrid |= !layer.requires_full_bank(active_tokens);
         if (layer.requires_full_bank(active_tokens) && !layer.stream_layout.empty())
-            state.needed.push_back(i);
+            state.needed.push_back({v, idx});
     }
     const bool streaming = !state.needed.empty();
     state.active_step = state.pending_step = state.pending_window = SIZE_MAX;
@@ -410,7 +437,7 @@ std::optional<CpuExecutionView::ActiveScope> Resources::begin(std::int32_t token
 bool Resources::try_before_layer(ExpertBankId bank) {
     if (calibrating()) return true;
     const auto index     = impl_->plan->layer_index(bank);
-    const bool published = impl_->prepare_step(index);
+    const bool published = impl_->prepare_step(impl_->visit_cursor);
     impl_->progress_cache();
     // Uploading a later full bank does not delay a current hybrid layer.
     return published || !impl_->plan->layers[index].requires_full_bank(impl_->active_tokens) ||
@@ -433,17 +460,25 @@ Resources::Preparation::~Preparation() {
 bool Resources::settled() const noexcept { return impl_->cache_settled; }
 
 PreparedExecution Resources::describe_layer(ExpertBankId bank, std::int32_t tokens,
-                                            ops::ExpertSubsetKind kind) {
+                                            ops::ExpertSubsetKind kind,
+                                            const Parameters* call_parameters) {
     auto& state        = *impl_;
     const auto index   = state.plan->layer_index(bank);
     auto partition     = state.layers[index].partition->view();
     partition.gpu_kind = kind;
-    return prepare_execution(*state.parameters[index], partition, state.sources[bank.index],
-                             state.cache.view(bank), state.plan->layers[index].spec.epilogue,
-                             tokens, state.bridge.execution_view());
+    const auto& params = call_parameters ? *call_parameters : *state.parameters[index];
+    auto out = prepare_execution(params, partition, state.sources[bank.index],
+                                 state.cache.view(bank), state.plan->layers[index].spec.epilogue,
+                                 tokens, state.bridge.execution_view());
+    if (tokens <= state.plan->layers[index].hybrid_max_tokens) {
+        out.route_tail_skip = state.plan->runtime.route_tail_skip;
+        out.route_prior     = state.plan->runtime.route_prior;
+    }
+    return out;
 }
 
-std::optional<PreparedExecution> Resources::try_prepare_layer(ExpertBankId bank) {
+std::optional<PreparedExecution>
+Resources::try_prepare_layer(ExpertBankId bank, const Parameters* call_parameters) {
     auto& state      = *impl_;
     const auto index = state.plan->layer_index(bank);
     auto& layer      = state.layers[index];
@@ -456,7 +491,7 @@ std::optional<PreparedExecution> Resources::try_prepare_layer(ExpertBankId bank)
                                    ? ops::ExpertSubsetKind::All
                                : count ? ops::ExpertSubsetKind::MaskOnes
                                        : ops::ExpertSubsetKind::None;
-        return prepare_calibration_layer(bank, kind);
+        return prepare_calibration_layer(bank, kind, call_parameters);
     }
     auto kind = ops::ExpertSubsetKind::All;
     if (state.plan->layers[index].requires_full_bank(state.active_tokens)) {
@@ -469,7 +504,7 @@ std::optional<PreparedExecution> Resources::try_prepare_layer(ExpertBankId bank)
         if (!state.snapshot(index)) return std::nullopt;
         kind = layer.partition->gpu_kind();
     }
-    return describe_layer(bank, state.tokens, kind);
+    return describe_layer(bank, state.tokens, kind, call_parameters);
 }
 
 bool Resources::calibrating() const noexcept {
@@ -477,7 +512,8 @@ bool Resources::calibrating() const noexcept {
 }
 
 PreparedExecution Resources::prepare_calibration_layer(ExpertBankId bank,
-                                                       ops::ExpertSubsetKind kind) {
+                                                       ops::ExpertSubsetKind kind,
+                                                       const Parameters* call_parameters) {
     auto& state = *impl_;
     if (!calibrating() || !state.preparing || state.tokens <= 0)
         throw std::logic_error("MoE calibration has not begun");
@@ -491,10 +527,15 @@ PreparedExecution Resources::prepare_calibration_layer(ExpertBankId bank,
         entries.reserve(layout.count);
         for (std::uint32_t i = 0; i < layout.count; ++i)
             entries.push_back({{bank, i}, i * layout.entry_bytes});
-        state.cache.replace({0, state.storage.config.capacity_bytes, 256}, entries);
-        state.cache.prepare({layer.keys});
-        while (!state.cache.progress({SIZE_MAX, SIZE_MAX}).required_published)
-            state.cache.wait_for_progress();
+        const LayoutRegion region{0, state.storage.config.capacity_bytes, 256};
+        if (state.plan->runtime.fast_calibration) {
+            state.cache.mark_ready_for_calibration(region, entries);
+        } else {
+            state.cache.replace(region, entries);
+            state.cache.prepare({layer.keys});
+            while (!state.cache.progress({SIZE_MAX, SIZE_MAX}).required_published)
+                state.cache.wait_for_progress();
+        }
         state.calibration_bank = bank;
     }
     const auto count =
@@ -510,7 +551,7 @@ PreparedExecution Resources::prepare_calibration_layer(ExpertBankId bank,
         layer.use = state.cache.acquire(keys, state.cuda);
         if (!layer.use) throw std::logic_error("calibration bank is not ready");
     }
-    return describe_layer(bank, state.tokens, kind);
+    return describe_layer(bank, state.tokens, kind, call_parameters);
 }
 
 void Resources::gpu_submitted(ExpertBankId bank) {
@@ -520,16 +561,62 @@ void Resources::gpu_submitted(ExpertBankId bank) {
         state.release(state.layers[index]);
         return;
     }
+    const auto visit = state.visit_cursor++;
     if (!state.cache_settled) state.release(state.layers[index]);
-    (void)state.prepare_step(index + 1);
+    (void)state.prepare_step(visit + 1);
     state.progress_cache();
 }
 
 void Resources::progress() {
     if (calibrating()) return;
     auto& state = *impl_;
-    if (state.pending_step != SIZE_MAX) (void)state.prepare_step(state.needed[state.pending_step]);
+    if (state.pending_step != SIZE_MAX)
+        (void)state.prepare_step(state.needed[state.pending_step].visit);
     state.progress_cache();
+}
+
+void Resources::record_routes(const PreparedExecution& call) {
+    if (calibrating() || !impl_->hot_profile.enabled()) return;
+    if (call.partition.gpu_kind == ops::ExpertSubsetKind::All) return;
+    const auto* ids = static_cast<const std::int32_t*>(call.frame.host_routes.ids.data);
+    if (!ids) return;
+    const auto count =
+        static_cast<std::size_t>(call.tokens) * call.parameters.profile.routed.top_k;
+    impl_->hot_profile.record_hits(call.partition.bank, std::span<const std::int32_t>(ids, count));
+}
+
+void Resources::end_step() {
+    if (!calibrating() && impl_->hot_profile.enabled()) { impl_->hot_profile.on_step_complete(64); }
+}
+
+std::size_t Resources::adjust_vram_budget(std::size_t target_bytes) {
+    auto& state = *impl_;
+    if (calibrating()) return state.cache.mapped_bytes();
+    if (!state.cache.elastic()) return state.cache.capacity_bytes();
+    state.release_snapshots();
+    state.synchronize();
+    const auto old_mapped = state.cache.mapped_bytes();
+    const auto new_mapped = target_bytes < old_mapped ? state.cache.shrink_elastic(target_bytes)
+                                                      : state.cache.grow_elastic(target_bytes);
+    const auto fixed      = state.plan->cache.config.fixed_bytes;
+    state.extra_keys.clear();
+    for (const auto& placement : state.plan->extra_layout) {
+        const auto bank_bytes = state.storage.banks[placement.key.bank.index].entry_bytes;
+        if (fixed + placement.offset + bank_bytes <= new_mapped) {
+            state.extra_keys.push_back(placement.key);
+        }
+    }
+    if (!state.streaming && new_mapped > old_mapped) {
+        state.cache.replace(state.extra_region(), state.plan->extra_layout);
+        state.cache.prepare({{}, state.extra_keys});
+        state.cache_settled = false;
+        while (!state.cache_settled) {
+            state.progress_cache();
+            if (!state.cache_settled) state.cache.wait_for_progress();
+        }
+        state.synchronize();
+    }
+    return new_mapped;
 }
 
 void Resources::finish_layer(bool cpu_work) noexcept {
@@ -560,11 +647,12 @@ void Resources::restore_cache_after_preparation() {
 
 bool Resources::start(ExpertBankId bank, const Tensor& hidden, Tensor& output,
                       ops::MoeTokenValidity validity, MemoryArena& workspace,
-                      const ops::MoeExecutionHints& hints) {
+                      const ops::MoeExecutionHints& hints, const Parameters* call_parameters) {
     if (impl_->pending) throw std::logic_error("MoE layer is already active");
     if (hidden.ne[1] != impl_->tokens) throw std::logic_error("MoE traversal token count changed");
     begin_call();
-    impl_->pending.emplace(Impl::Pending{bank, hidden, output, validity, workspace, hints, {}});
+    impl_->pending.emplace(
+        Impl::Pending{bank, hidden, output, validity, workspace, hints, call_parameters, {}});
     return poll();
 }
 
@@ -597,7 +685,7 @@ bool Resources::poll() {
         auto& pending = *impl_->pending;
         if (!pending.call) {
             if (!try_before_layer(pending.bank)) return false;
-            auto call = try_prepare_layer(pending.bank);
+            auto call = try_prepare_layer(pending.bank, pending.call_parameters);
             if (!call) return false;
             pending.call.emplace(std::move(*call));
             enqueue_gpu(pending.hidden, *pending.call, pending.output, pending.validity,
@@ -606,6 +694,7 @@ bool Resources::poll() {
         }
         const auto complete = try_complete(*pending.call, pending.output, pending.validity);
         if (!complete) return false;
+        record_routes(*pending.call);
         finish_layer(*complete);
         impl_->pending.reset();
         end_call();

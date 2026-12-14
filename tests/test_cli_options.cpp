@@ -40,7 +40,7 @@ std::string rejection(Function&& function) {
 }
 
 struct Files {
-    fs::path root = fs::path(NINFER_SOURCE_DIR) / ".agent-tmp" /
+    fs::path root = fs::path(NINFER_SOURCE_DIR).lexically_normal() / ".agent-tmp" /
                     ("config-test-" +
                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
 
@@ -390,7 +390,8 @@ void test_file_errors_and_example(const Files& files) {
 }
 
 void test_deployment(const Files& files) {
-    const std::string source = R"(
+    const std::string abs_root = fs::path(NINFER_SOURCE_DIR).root_name().string();
+    const std::string source   = std::string(R"(
 model.path = 'model.ninfer'
 cli.prompt = 'hello'
 [distributed]
@@ -403,13 +404,13 @@ tp = 2
 ep = 2
 [[distributed.nodes]]
 id = 10
-worker = '/home/neroued/ninfer/build/apps/ninfer-worker'
-artifact = '/home/neroued/ninfer/out/model.ninfer'
+worker = ')") + abs_root + R"(/home/neroued/ninfer/build/apps/ninfer-worker'
+artifact = ')" + abs_root + R"(/home/neroued/ninfer/out/model.ninfer'
 [[distributed.nodes]]
 id = 20
 ssh = 'neroued@192.168.100.50'
-worker = '/home/neroued/ninfer/build/apps/ninfer-worker'
-artifact = '/home/neroued/ninfer/out/model.ninfer'
+worker = ')" + abs_root + R"(/home/neroued/ninfer/build/apps/ninfer-worker'
+artifact = ')" + abs_root + R"(/home/neroued/ninfer/out/model.ninfer'
 [distributed.nodes.environment]
 NCCL_SOCKET_IFNAME = '=enp1s0f0np0'
 [[distributed.ranks]]
@@ -459,7 +460,7 @@ device = 0
                                                           {"node = 20", "node = 99"},
                                                           {"tp = 2", "tp = 0"},
                                                           {"connect_timeout", "connect_timout"},
-                                                          {"worker = '/", "worker = '"}}) {
+                                                          {"worker = '" + abs_root + "/", "worker = '"}}) {
         auto invalid = source;
         invalid.replace(invalid.find(before), before.size(), after);
         const auto file  = files.write(invalid);
@@ -484,6 +485,60 @@ void test_context_display() {
                 text.find("~4.0 x 262144-token contexts") != std::string::npos &&
                 text.find('\n') == std::string::npos,
             "Context display lost the shared estimate or expanded beyond one line");
+}
+
+void test_phase1_2_3_options(const Files& files) {
+    const auto auto_spec =
+        parse({"ninfer", "m.ninfer", "--prompt", "hi", "--spec", "auto", "--draft-tokens", "auto",
+               "--ngram-draft-tokens", "auto", "--ngram-min-match", "6"});
+    require(auto_spec.launch.engine.speculative.backend_auto &&
+                auto_spec.launch.engine.speculative.draft_tokens_auto &&
+                auto_spec.launch.engine.speculative.ngram_draft_tokens_auto &&
+                auto_spec.launch.engine.speculative.ngram_min_match == 6,
+            "speculative auto options failed");
+
+    const auto ngram_num =
+        parse({"ninfer", "m.ninfer", "--prompt", "hi", "--ngram-draft-tokens", "12"});
+    require(!ngram_num.launch.engine.speculative.ngram_draft_tokens_auto &&
+                ngram_num.launch.engine.speculative.ngram_draft_tokens == 12,
+            "numeric ngram-draft-tokens failed");
+    require(rejection([&] {
+                parse({"ninfer", "m.ninfer", "--prompt", "hi", "--ngram-min-match", "3"});
+            }).find("4") != std::string::npos,
+            "invalid ngram-min-match should be rejected");
+
+    const auto xprof_path = (files.root / "route.xprof").lexically_normal();
+    const auto p12        = parse({"ninfer",
+                            "m.ninfer",
+                            "--prompt",
+                            "hi",
+                            "--vram-elastic",
+                            "--vram-past-budget",
+                            "--min-free-vram-mib",
+                            "1024",
+                            "--pool-workers",
+                            "6",
+                            "--pool-cores",
+                            "2,4,6-8",
+                            "--expert-profile",
+                            xprof_path.string(),
+                            "--route-tail-skip",
+                            "2",
+                            "--route-prior",
+                            "1.25",
+                            "--expert-stripe",
+                            (files.root / "nvme0").string() + "," +
+                                (files.root / "nvme1").string()});
+    const auto& eng       = p12.launch.engine;
+    require(eng.vram_elastic && eng.vram_past_budget && eng.min_free_vram_bytes &&
+                *eng.min_free_vram_bytes == (1024ULL << 20) && eng.moe.cpu_workers == 6 &&
+                eng.moe.cpu_cores == std::vector<std::uint32_t>({2, 4, 6, 7, 8}) &&
+                eng.moe.expert_profile_enabled && eng.moe.expert_profile_path == xprof_path &&
+                eng.moe.route_tail_skip == 2 && eng.moe.route_prior == 1.25F &&
+                eng.expert_stripe_dirs.size() == 2 &&
+                eng.expert_stripe_dirs[0] == (files.root / "nvme0").lexically_normal() &&
+                eng.expert_stripe_dirs[1] == (files.root / "nvme1").lexically_normal(),
+            "phase 1/2/4 engine CLI flags failed");
 }
 
 void test_swa_and_dspark_options(const Files& files) {
@@ -531,6 +586,7 @@ int main() {
         test_file_errors_and_example(files);
         test_deployment(files);
         test_context_display();
+        test_phase1_2_3_options(files);
         test_swa_and_dspark_options(files);
         std::cout << "ok\n";
         return 0;

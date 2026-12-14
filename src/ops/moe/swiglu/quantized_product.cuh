@@ -10,24 +10,37 @@ struct QuantizedProductOutput {
     Nvfp4ScaleLayout layout;
     int tokens;
     int scale_tokens;
+    int intermediate = 6144;
+};
+
+template <int Intermediate>
+struct QuantizedProductWriter {
+    std::uint8_t* codes;
+    std::uint8_t* scales;
+    float divisor;
+    Nvfp4ScaleLayout layout;
+    int tokens;
+    int scale_tokens;
+
+    explicit __host__ __device__ QuantizedProductWriter(const QuantizedProductOutput& base)
+        : codes(base.codes), scales(base.scales), divisor(base.divisor), layout(base.layout),
+          tokens(base.tokens), scale_tokens(base.scale_tokens) {}
 
     __device__ void store_group(int row, int token, uint2 value, std::uint8_t scale) const {
         if (token < tokens)
-            common::store_vec(codes + std::int64_t(token) * (6144 / 2) + row / 2, value);
+            common::store_vec(codes + std::int64_t(token) * (Intermediate / 2) + row / 2, value);
         else if (layout == Nvfp4ScaleLayout::RowMajor || token >= scale_tokens)
             return;
         const int group = row / 16;
         std::int64_t offset;
         if (layout == Nvfp4ScaleLayout::RowMajor)
-            offset = std::int64_t(token) * (6144 / 16) + group;
+            offset = std::int64_t(token) * (Intermediate / 16) + group;
         else if (layout == Nvfp4ScaleLayout::Tiled128)
-            offset =
-                nvfp4_tiled_scale_offset<Nvfp4ActivationGeometry<6144>, Nvfp4ScaleLayout::Tiled128>(
-                    token, group);
+            offset = nvfp4_tiled_scale_offset<Nvfp4ActivationGeometry<Intermediate>,
+                                              Nvfp4ScaleLayout::Tiled128>(token, group);
         else
-            offset =
-                nvfp4_tiled_scale_offset<Nvfp4ActivationGeometry<6144>, Nvfp4ScaleLayout::Tiled256>(
-                    token, group);
+            offset = nvfp4_tiled_scale_offset<Nvfp4ActivationGeometry<Intermediate>,
+                                              Nvfp4ScaleLayout::Tiled256>(token, group);
         scales[offset] = token < tokens ? scale : 0;
     }
 };
@@ -41,8 +54,9 @@ struct QuantizedProductEpilogue {
     template <class S>
     static constexpr int kSharedBytes = 0;
 
-    __device__ void group(QuantizedProductOutput out, int row, int token, float a, float b, float c,
-                          float d, int lane) const {
+    template <int Intermediate>
+    __device__ void group(QuantizedProductWriter<Intermediate> out, int row, int token, float a,
+                          float b, float c, float d, int lane) const {
         float maximum    = fmaxf(fmaxf(fabsf(a), fabsf(b)), fmaxf(fabsf(c), fabsf(d)));
         maximum          = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, 1, 4));
         maximum          = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, 2, 4));
@@ -61,8 +75,8 @@ struct QuantizedProductEpilogue {
         if ((lane & 3) == 0) out.store_group(row, token, make_uint2(lo, hi), scale);
     }
 
-    template <class S, bool Full>
-    __device__ void finish_tile(QuantizedProductOutput out, unsigned char*,
+    template <class S, bool Full, int Intermediate>
+    __device__ void finish_tile(QuantizedProductWriter<Intermediate> out, unsigned char*,
                                 float (&acc)[S::kMmaTokens][S::kMmaRows][4], int row_begin,
                                 int token_begin, int, int) const {
         constexpr int producers = [] {

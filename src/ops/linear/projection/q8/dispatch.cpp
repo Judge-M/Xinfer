@@ -27,8 +27,11 @@ Q8Launch select_q8_k2048_default(std::int32_t tokens) {
 }
 
 constexpr std::array kShapes{
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
+    shape<Q8N4096K16384>(select_q8_n4096_k16384),
+#endif
 #if NINFER_TARGET_SPARK
-    shape<Q8N4096K16384>(select_q8_n4096_k16384), shape<Q8N4096K1024>(select_q8_n4096_k1024),
+    shape<Q8N4096K1024>(select_q8_n4096_k1024),
     shape<Q8N4096K4096>(select_q8_n4096_k4096),   shape<Q8N12288K4096>(select_q8_n12288_k4096),
     shape<Q8N2560K3072>(select_q8_n2560_k3072),   shape<Q8N8192K2560>(select_q8_n8192_k2560),
 #endif

@@ -1355,7 +1355,7 @@ bool EngineCore<Instance>::process_measurement() {
         result = snapshot();
     } catch (...) {
         error = std::current_exception();
-        if (!instance_.executor->failed()) {
+        if (!instance_.executor->failed() && command.action != MeasurementAction::AdjustVramBudget) {
             try {
                 instance_.executor->measure({MeasurementAction::Cancel});
             } catch (...) {

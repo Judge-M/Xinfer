@@ -1,9 +1,15 @@
 import { Fragment, ReactNode, useState } from "react";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, Eye } from "lucide-react";
+
+export interface PreviewArtifact {
+  lang: string;
+  code: string;
+}
 
 interface MarkdownRendererProps {
   content: string;
   streaming?: boolean;
+  onPreviewArtifact?: (artifact: PreviewArtifact) => void;
 }
 
 function renderInline(text: string, keyPrefix: string): ReactNode[] {
@@ -56,8 +62,18 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
   return nodes;
 }
 
-function CodeBlock({ lang, code }: { lang: string; code: string }) {
+function CodeBlock({
+  lang,
+  code,
+  onPreviewArtifact,
+}: {
+  lang: string;
+  code: string;
+  onPreviewArtifact?: (artifact: PreviewArtifact) => void;
+}) {
   const [copied, setCopied] = useState(false);
+  const normalizedLang = (lang || "").trim().toLowerCase();
+  const isPreviewable = normalizedLang === "html" || normalizedLang === "htm" || normalizedLang === "svg";
 
   const onCopy = () => {
     void navigator.clipboard.writeText(code);
@@ -69,10 +85,22 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
     <div className="owui-codeblock">
       <div className="owui-codeblock-header">
         <span className="owui-codeblock-lang">{lang || "text"}</span>
-        <button type="button" className="owui-codeblock-copy" onClick={onCopy}>
-          {copied ? <Check size={13} /> : <Copy size={13} />}
-          <span>{copied ? "Copied" : "Copy code"}</span>
-        </button>
+        <div className="owui-codeblock-actions">
+          {isPreviewable && onPreviewArtifact && (
+            <button
+              type="button"
+              className="owui-codeblock-copy"
+              onClick={() => onPreviewArtifact({ lang: normalizedLang, code })}
+            >
+              <Eye size={13} />
+              <span>Preview</span>
+            </button>
+          )}
+          <button type="button" className="owui-codeblock-copy" onClick={onCopy}>
+            {copied ? <Check size={13} /> : <Copy size={13} />}
+            <span>{copied ? "Copied" : "Copy code"}</span>
+          </button>
+        </div>
       </div>
       <pre className="owui-codeblock-pre">
         <code>{code}</code>
@@ -252,7 +280,7 @@ function renderBlocks(text: string, blockPrefix: string): ReactNode[] {
   return out;
 }
 
-export function MarkdownRenderer({ content, streaming }: MarkdownRendererProps) {
+export function MarkdownRenderer({ content, streaming, onPreviewArtifact }: MarkdownRendererProps) {
   if (!content) {
     return streaming ? <span className="owui-cursor" /> : null;
   }
@@ -278,7 +306,12 @@ export function MarkdownRenderer({ content, streaming }: MarkdownRendererProps) 
     <div className="owui-markdown">
       {parts.map((part, idx) =>
         part.type === "code" ? (
-          <CodeBlock key={`cb-${idx}`} lang={part.lang ?? "text"} code={part.body} />
+          <CodeBlock
+            key={`cb-${idx}`}
+            lang={part.lang ?? "text"}
+            code={part.body}
+            onPreviewArtifact={onPreviewArtifact}
+          />
         ) : (
           <Fragment key={`txt-${idx}`}>{renderBlocks(part.body, `b${idx}`)}</Fragment>
         ),

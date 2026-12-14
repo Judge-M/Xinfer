@@ -23,6 +23,7 @@ void RankMeasurement::validate(MeasurementCommand command) const {
         if (!active_) throw std::logic_error("no measurement window is active");
         break;
     case MeasurementAction::Cancel:
+    case MeasurementAction::AdjustVramBudget:
         break;
     default:
         throw std::invalid_argument("invalid measurement action");

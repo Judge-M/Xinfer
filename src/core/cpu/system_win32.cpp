@@ -92,11 +92,13 @@ CpuTopology::CpuTopology() : impl_(std::make_unique<Impl>()) {
         ::GetProcessAffinityMask(::GetCurrentProcess(), &process_mask, &system_mask) != 0;
 
     std::map<std::uint32_t, std::uint32_t> cpu_to_core;
+    std::map<std::uint32_t, std::uint8_t> core_efficiency;
     std::uint32_t next_core = 0;
     const auto core_buf     = query_topology_info(RelationProcessorCore);
     for_each_relationship(core_buf, [&](const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX& item) {
         if (item.Relationship != RelationProcessorCore) return;
         const std::uint32_t core_id = next_core++;
+        core_efficiency[core_id]    = item.Processor.EfficiencyClass;
         for (WORD g = 0; g < item.Processor.GroupCount; ++g) {
             const GROUP_AFFINITY& gm = item.Processor.GroupMask[g];
             KAFFINITY mask           = gm.Mask;
@@ -147,6 +149,10 @@ CpuTopology::CpuTopology() : impl_(std::make_unique<Impl>()) {
             CpuProcessor proc{.cpu = cpu};
             if (const auto it = cpu_to_core.find(cpu); it != cpu_to_core.end()) {
                 proc.core = it->second;
+                if (const auto eff = core_efficiency.find(it->second);
+                    eff != core_efficiency.end()) {
+                    proc.efficiency_class = eff->second;
+                }
             }
             if (const auto it = cpu_to_cache.find(cpu); it != cpu_to_cache.end()) {
                 proc.cache = it->second;
@@ -216,6 +222,9 @@ void bind_current_thread(const CpuTopology& topology, std::span<const std::uint3
 CpuAffinity cpu_worker_order(const CpuTopologyInfo& topology, bool use_smt) {
     auto processors = topology.processors;
     std::sort(processors.begin(), processors.end(), [](const auto& a, const auto& b) {
+        if (a.efficiency_class != b.efficiency_class) {
+            return a.efficiency_class > b.efficiency_class;
+        }
         return std::tie(a.cache, a.core, a.cpu) < std::tie(b.cache, b.core, b.cpu);
     });
     CpuAffinity result, siblings;
@@ -236,6 +245,24 @@ CpuTeamPlan plan_cpu_team(const CpuTopologyInfo& topology, std::uint32_t workers
         throw std::invalid_argument("CPU team size exceeds the selected processors");
     cpus.resize(workers);
     return {std::move(cpus)};
+}
+
+std::optional<unsigned long> exempt_process_from_power_throttling() noexcept {
+    static std::once_flag once;
+    static std::optional<unsigned long> refused;
+    try {
+        std::call_once(once, [] {
+            PROCESS_POWER_THROTTLING_STATE state{};
+            state.Version     = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+            state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+            state.StateMask   = 0;
+            if (::SetProcessInformation(::GetCurrentProcess(), ProcessPowerThrottling, &state,
+                                        sizeof(state)) == FALSE) {
+                refused = ::GetLastError();
+            }
+        });
+    } catch (...) {}
+    return refused;
 }
 
 std::vector<std::thread> cpu_detail::start_workers(std::uint32_t count,

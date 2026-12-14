@@ -140,6 +140,17 @@ void RankProgramImpl::prepare_speculative(const SpeculativeWork& work) {
                                                          g.head_columns, g.graph_entry);
         const auto target_bucket = ops::select_context_bucket(f.batch.max_visible_tokens);
         if (!readback) upload_sampling();
+        if (graphs->topology() == ProposalTopology::SplitProposal) {
+            graphs->launch_proposal(route, {.buckets = {&draft_bucket, 1}, .readback = readback});
+            f.phase = ComputePhase::AwaitTargetGraph;
+            (void)graphs->start_target(
+                route,
+                {.bucket        = target_bucket,
+                 .head          = true,
+                 .active_tokens = static_cast<std::int32_t>(f.batch.active_tokens)});
+            advance_target_graph();
+            return;
+        }
         (void)graphs->start_target(
             route, {
                        .bucket   = target_bucket,
@@ -151,6 +162,13 @@ void RankProgramImpl::prepare_speculative(const SpeculativeWork& work) {
             await_result();
             return;
         }
+    } else if (resources.experts) {
+        execute_proposal(f.batch, steps, draft_bucket, readback);
+        begin_target(f.batch, /*capture=*/false);
+        start_text_run(TextRunMode::SpeculativeVerify, f.batch, target_update(f.batch),
+                       target_hidden(f.batch), /*head=*/true);
+        advance_text_run();
+        return;
     } else {
         execute_proposal(f.batch, steps, draft_bucket, readback);
         execute_target(f.batch, true);

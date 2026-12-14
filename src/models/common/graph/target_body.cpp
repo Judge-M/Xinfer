@@ -192,7 +192,7 @@ void OffloadedLayeredBody::prepare(CudaExecutionView cuda, ParallelExecution* pa
                 [&](const moe::MixerSliceRecorder& mixer) {
                     record_readouts(cuda, layer.sites, offloaded.mixer.body, &mixer);
                 },
-                offloaded.gpu, offloaded.feature);
+                offloaded.gpu, offloaded.feature, offloaded.parameters);
             if (graph.definition->mixer_slice_count() != layer.sites.size())
                 throw std::logic_error("MoE mixer graph differs from its readout bindings");
             graph.executable = graph.definition->instantiate();

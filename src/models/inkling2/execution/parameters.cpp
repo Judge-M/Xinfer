@@ -7,7 +7,8 @@ namespace {
 
 class Prepare {
 public:
-    explicit Prepare(const ModelShard& model) : model_(model) {}
+    Prepare(const ModelShard& model, const ModelProfile& profile)
+        : model_(model), profile_(profile) {}
 
     LinearParameters linear(WeightId id, std::uint32_t use_index = 0) const {
         const auto input = model_.input(WeightUseId{id, use_index});
@@ -91,7 +92,7 @@ public:
         return out;
     }
 
-    PhysicalLayerParameters layer(const PhysicalLayerConfig& cfg,
+    PhysicalLayerParameters layer(std::size_t physical_layer, const PhysicalLayerConfig& cfg,
                                   const PhysicalLayerWeights& w) const {
         PhysicalLayerParameters out;
         out.is_swa  = cfg.is_swa;
@@ -119,8 +120,10 @@ public:
         out.mlp_short_conv     = tensor(w.moe.short_conv);
         out.correction_bias    = tensor(w.moe.correction_bias);
 
-        const auto& bank = model_.experts(w.moe.bank);
-        const auto view  = bank.view();
+        const auto* resident = model_.resident_experts(w.moe.bank);
+        const auto view      = resident ? resident->view() : ExpertBankDeviceView{};
+        const auto subset    = resident ? resident->subset() : ops::ExpertSubset{};
+        const auto& desc     = model_.expert_data()[w.moe.bank.index];
 
         out.attention_passes.reserve(cfg.num_passes);
         out.moe_passes.reserve(cfg.num_passes);
@@ -149,12 +152,29 @@ public:
             gate_up.include(model_.input(WeightUseId{w.moe.gate, pass}));
             gate_up.include(model_.input(WeightUseId{w.moe.up, pass}));
             down.include(model_.input(WeightUseId{w.moe.down, pass}));
+            const ops::ExpertActivationCalibration cal{gate_up.calibration(desc.gate_up.format),
+                                                       down.calibration(desc.down.format)};
+            const auto router        = linear(w.moe.router, pass).weight;
+            const auto& pass_profile = profile_.text.layers.at(physical_layer).moe_passes.at(pass);
+            std::optional<moe::Parameters> offload;
+            if (!resident) {
+                offload = moe::Parameters{
+                    .profile                = {{pass_profile.routed}, {}},
+                    .control                = router,
+                    .shared                 = {},
+                    .bank                   = w.moe.bank,
+                    .activation_calibration = cal,
+                    .resident               = {},
+                    .subset                 = subset,
+                    .sigmoid_routing        = pass_profile.routing,
+                    .correction_bias        = out.correction_bias,
+                };
+            }
             out.moe_passes.push_back(MoePassParameters{
-                .router = linear(w.moe.router, pass).weight,
-                .routed = {view,
-                           {gate_up.calibration(view.gate_up.format),
-                            down.calibration(view.down.format)}},
-                .subset = bank.subset(),
+                .router  = router,
+                .routed  = {view, cal},
+                .subset  = subset,
+                .offload = std::move(offload),
             });
         }
         return out;
@@ -162,6 +182,7 @@ public:
 
 private:
     const ModelShard& model_;
+    const ModelProfile& profile_;
 };
 
 } // namespace
@@ -169,13 +190,14 @@ private:
 Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfile> profile)
     : profile(std::move(profile)),
       device_weight_bytes(model.storage_stats().device_capacity_bytes + model.metadata_bytes()),
-      host_weight_bytes(model.storage_stats().host_capacity_bytes) {
+      host_weight_bytes(model.storage_stats().host_capacity_bytes),
+      expert_banks(model.expert_banks().begin(), model.expert_banks().end()) {
     if (!this->profile || this->profile->local.rank != model.rank_plan().rank ||
         this->profile->local.size != model.rank_plan().size ||
         this->profile->options != model.definition().options()) {
         throw std::invalid_argument("Inkling2 Parameters require their selected rank profile");
     }
-    const Prepare p(model);
+    const Prepare p(model, *this->profile);
     const auto& c     = model.definition().config().text;
     const auto& w     = model.definition().weights();
     text.embedding    = native_weight(model.weight(w.text.embedding).view);
@@ -185,7 +207,7 @@ Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfi
     text.head         = p.linear(w.text.head);
     text.layers.reserve(c.physical_layers.size());
     for (std::size_t i = 0; i < c.physical_layers.size(); ++i) {
-        text.layers.push_back(p.layer(c.physical_layers[i], w.text.layers[i]));
+        text.layers.push_back(p.layer(i, c.physical_layers[i], w.text.layers[i]));
     }
     if (w.dspark) dspark = p.dspark(*w.dspark);
     if (w.vision) vision = p.vision(*w.vision);

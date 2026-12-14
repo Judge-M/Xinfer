@@ -248,4 +248,8 @@ MemorySpan RankProgram::input_storage() {
 
 void RankProgram::reset_measurement_peaks() noexcept { impl_->reset_measurement_peaks(); }
 
+std::size_t RankProgram::adjust_vram_budget(std::size_t target_bytes) {
+    return impl_->resources.experts ? impl_->resources.experts->adjust_vram_budget(target_bytes) : 0;
+}
+
 } // namespace ninfer::models::qwen4_exp

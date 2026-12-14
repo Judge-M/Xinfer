@@ -58,9 +58,20 @@ int select_fold_warps(int layers, int heads, int batch, int multiprocessors) {
 } // namespace ninfer::ops::detail::kimi_delta_attention
 
 namespace ninfer::ops::detail::kda_input {
-std::size_t workspace_capacity(int batch, int first, int last, bool) {
-    return last <= 8 && last * batch <= 32
-               ? 0
-               : Tensor::metadata(DType::FP32, {kProjectionFeatures, last, batch}).bytes();
+namespace {
+std::size_t input_bytes(int batch, int tokens, bool update, int channels) {
+    const auto columns = std::int64_t(tokens) * batch;
+    if (tokens <= 8 && columns <= 32) return 0;
+    if (columns <= 32) return std::size_t(columns) * channels * sizeof(float);
+    return tiled_workspace(tokens, batch, update, channels).bytes;
+}
+} // namespace
+
+std::size_t workspace_capacity(int batch, int first, int last, bool update, int channels) {
+    auto bytes = std::max(input_bytes(batch, first, update, channels),
+                          input_bytes(batch, last, update, channels));
+    const int boundary = std::min(last, 32 / batch);
+    if (boundary >= first) bytes = std::max(bytes, input_bytes(batch, boundary, update, channels));
+    return bytes;
 }
 } // namespace ninfer::ops::detail::kda_input

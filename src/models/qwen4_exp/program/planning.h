@@ -71,7 +71,8 @@ struct ExecutionPlan {
 plan_execution(std::shared_ptr<const execution::ModelProfile>, ple::disk::TableGeometry,
                const EngineOptions&, std::shared_ptr<const BatchExecutionPlan>, DeviceContext&,
                std::size_t available_bytes, std::shared_ptr<const moe::Plan> prototype = {},
-               bool control_owner = true, std::size_t available_host_bytes = SIZE_MAX);
+               bool control_owner = true, std::size_t available_host_bytes = SIZE_MAX,
+               std::array<std::byte, 16> artifact_id = {});
 
 [[nodiscard]] ExecutionPlan plan_graph_probe(std::shared_ptr<const execution::ModelProfile>,
                                              ple::disk::TableGeometry, const EngineOptions&,

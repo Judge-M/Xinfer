@@ -172,7 +172,11 @@ int main() {
                       "physical availability did not bound the configured budget");
 
     const auto unified = [](std::size_t available) {
-        return DeviceMemorySnapshot{available, 12000, available, 12000, true};
+        return DeviceMemorySnapshot{.cuda_free_bytes        = available,
+                                    .total_bytes            = 12000,
+                                    .system_available_bytes = available,
+                                    .system_total_bytes     = 12000,
+                                    .shared_physical_memory = true};
     };
     for (const std::size_t headroom : {0, 256}) {
         const StartupMemoryBudget discrete({10000, 12000}, 8000, headroom, 0);
@@ -201,8 +205,11 @@ int main() {
         constexpr auto headroom = block, host_reserve = 2 * block, graph = block / 2;
         constexpr std::size_t slack = 128, drift = block / 4;
         const auto snapshot = [&](std::size_t free) {
-            return DeviceMemorySnapshot{free, 32 * block, shared_memory ? free : 32 * block,
-                                        32 * block, shared_memory};
+            return DeviceMemorySnapshot{.cuda_free_bytes        = free,
+                                        .total_bytes            = 32 * block,
+                                        .system_available_bytes = shared_memory ? free : 32 * block,
+                                        .system_total_bytes     = 32 * block,
+                                        .shared_physical_memory = shared_memory};
         };
         const StartupMemoryBudget envelope(snapshot(32 * block), 24 * block, headroom,
                                            host_reserve);
@@ -233,20 +240,45 @@ int main() {
         failures += check(explicit_plan.device_bytes == selected.device_bytes,
                           "allocation replanned the selected Context capacity using headroom");
     }
-    const DeviceMemorySnapshot discrete_start{10000, 12000, 5000, 6000, false};
+    const DeviceMemorySnapshot discrete_start{
+        .cuda_free_bytes = 10000, .total_bytes = 12000, .system_available_bytes = 5000, .system_total_bytes = 6000};
     const StartupMemoryBudget host_media(discrete_start, 8000, 500, 1000);
-    failures += check(host_media.planning_available({7800, 12000, 5000, 6000, false}) == 5300 &&
-                          host_media.available_host(discrete_start) == 4000 &&
-                          !host_media.fits({7800, 12000, 999, 6000, false}),
-                      "discrete Host reservation was charged to VRAM or not protected in RAM");
-    failures += check(host_media.shortfall({7800, 12000, 900, 6000, false}) == 100,
+    failures +=
+        check(host_media.planning_available({.cuda_free_bytes        = 7800,
+                                             .total_bytes            = 12000,
+                                             .system_available_bytes = 5000,
+                                             .system_total_bytes     = 6000}) == 5300 &&
+                  host_media.available_host(discrete_start) == 4000 &&
+                  !host_media.fits({.cuda_free_bytes        = 7800,
+                                    .total_bytes            = 12000,
+                                    .system_available_bytes = 999,
+                                    .system_total_bytes     = 6000}),
+              "discrete Host reservation was charged to VRAM or not protected in RAM");
+    failures += check(host_media.shortfall({.cuda_free_bytes        = 7800,
+                                            .total_bytes            = 12000,
+                                            .system_available_bytes = 900,
+                                            .system_total_bytes     = 6000}) == 100,
                       "Host-only shortage was omitted from startup correction");
     bool host_correction_rejected = false;
     try {
-        (void)host_media.corrected_runtime_limit({7800, 12000, 900, 6000, false}, 2000);
+        (void)host_media.corrected_runtime_limit({.cuda_free_bytes        = 7800,
+                                                  .total_bytes            = 12000,
+                                                  .system_available_bytes = 900,
+                                                  .system_total_bytes     = 6000},
+                                                 2000);
     } catch (const std::runtime_error&) { host_correction_rejected = true; }
     failures += check(host_correction_rejected,
                       "separate Host shortage was treated as reclaimable Device capacity");
+    const DeviceMemorySnapshot discrete_commit{
+        .cuda_free_bytes = 10000,
+        .total_bytes = 16000,
+        .system_available_bytes = 4000,
+        .system_total_bytes = 32000,
+        .shared_physical_memory = false,
+        .system_commit_available_bytes = 16000};
+    const StartupMemoryBudget commit_budget(discrete_commit, 8000, 500, 1000);
+    failures += check(commit_budget.available_host(discrete_commit) == 15000,
+                      "discrete Windows virtual commit allowance did not extend host budget");
 
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/moe/schedule.h"
 #include "models/common/parallel_execution.h"
 
 #include "models/common/vision/resources.h"
@@ -17,7 +18,8 @@ struct WorkspacePlan {
 };
 
 [[nodiscard]] WorkspacePlan plan_workspace(const ModelProfile&, const ExecutionShape&,
-                                           std::int32_t sm_count, std::size_t vision_budget);
+                                           std::int32_t sm_count, std::size_t vision_budget,
+                                           const moe::Plan* offload = nullptr);
 
 namespace workspace {
 

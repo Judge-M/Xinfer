@@ -9,6 +9,11 @@ add_test(NAME ninfer_chat_templates_test
 add_executable(ninfer_tokenizer_probe "${CMAKE_CURRENT_LIST_DIR}/tokenizer_probe.cpp")
 ninfer_internal_includes(ninfer_tokenizer_probe)
 target_link_libraries(ninfer_tokenizer_probe PRIVATE ninfer_text ninfer::json)
+ninfer_add_test(ninfer_grammar_refine_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_grammar_refine.cpp"
+  LIBRARIES ninfer_grammar)
+set_tests_properties(ninfer_grammar_refine_test PROPERTIES TIMEOUT 30)
+
 add_test(NAME ninfer_tokenizer_oracle_test
   COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/tokenizer_oracle.py"
           --probe $<TARGET_FILE:ninfer_tokenizer_probe>)

@@ -228,7 +228,7 @@ void launch_bf16_scalar(const Tensor& ids, const Weight& table, Tensor& out, cud
         static_cast<__nv_bfloat16*>(out.data), out.ne[0], ids.ne[0]);
 }
 
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
 void launch_bf16_d2560(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream) {
     kernels::embed_gather_bf16_d2560_kernel<5, 64><<<ids.ne[0] * 5, 64, 0, stream>>>(
         static_cast<const std::int32_t*>(ids.data), static_cast<const uint4*>(table.qdata),
@@ -251,7 +251,7 @@ void launch_bf16_d4096(const Tensor& ids, const Weight& table, Tensor& out, cuda
 #endif
 
 EmbeddingLaunch select_bf16(const Weight& table, const Tensor& out) {
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
     if (out.ne[0] == 4096 && common::operand::aligned(table.qdata, 16) &&
         common::operand::aligned(out.data, 16))
         return launch_bf16_d4096;

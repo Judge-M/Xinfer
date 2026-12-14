@@ -33,6 +33,18 @@ TextRun::TextRun(const Parameters& p, TextExecution execution, BatchView batch, 
         attention_ =
             workspace::attention(execution.workspace, dimension(p.profile->config.text.hidden),
                                  batch.tokens * batch.attention.rows, p.profile->local.size);
+    if (execution_.experts) {
+        const auto active =
+            execution_.active_tokens > 0 ? execution_.active_tokens : batch_.tokens * batch_.rows;
+        if (auto activity = execution_.experts->begin(batch_.tokens * batch_.rows, active))
+            expert_activity_.emplace(std::move(*activity));
+    }
+}
+
+bool TextRun::prepare_layer(std::uint32_t layer) {
+    if (!execution_.experts) return true;
+    const auto* m = std::get_if<MoeParameters>(&parameters_.text.layers.at(layer).ffn);
+    return !m || execution_.experts->try_before_layer(m->offload.bank);
 }
 
 void TextRun::stem(std::optional<models::vision::EmbeddingView> visual) {
@@ -204,19 +216,41 @@ void TextRun::finish_mixer(std::uint32_t layer) {
 }
 
 void TextRun::ffn(std::uint32_t layer) {
+    if (!advance_ffn(layer))
+        throw std::logic_error("GLM5Next synchronous ffn invoked on async offloaded MoE");
+}
+
+bool TextRun::advance_ffn(std::uint32_t layer) {
     const auto& p       = parameters_.text.layers.at(layer).ffn;
     const auto& profile = parameters_.profile->text.layers.at(layer).ffn;
-    if (const auto* d = std::get_if<ops::SwiGLUWeights>(&p))
+    if (const auto* d = std::get_if<ops::SwiGLUWeights>(&p)) {
         ops::swiglu(roots_.input, std::get<DenseProfile>(profile).math, *d, roots_.output,
                     execution_.workspace, cuda_);
-    else {
-        const auto& m = std::get<MoeParameters>(p);
-        const auto valid =
-            std::holds_alternative<PackedPrefillUpdate>(update_) ? Tensor{} : batch_.valid_columns;
-        ops::topk_sigmoid_swiglu_moe(roots_.input, std::get<MoeProfile>(profile).math, m.weights,
-                                     m.subset, roots_.output, {valid, batch_.tokens},
-                                     execution_.workspace, cuda_);
+        return true;
     }
+    const auto& m = std::get<MoeParameters>(p);
+    const auto valid =
+        std::holds_alternative<PackedPrefillUpdate>(update_) ? Tensor{} : batch_.valid_columns;
+    const ops::MoeTokenValidity validity{valid, batch_.tokens};
+    if (!execution_.experts) {
+        ops::topk_sigmoid_swiglu_moe(roots_.input, std::get<MoeProfile>(profile).math, m.weights,
+                                     m.subset, roots_.output, validity, execution_.workspace,
+                                     cuda_);
+        return true;
+    }
+    const bool ready =
+        waiting_moe_
+            ? execution_.experts->poll()
+            : execution_.experts->start(m.offload.bank, roots_.input, roots_.output, validity,
+                                        execution_.workspace, {}, &m.offload);
+    waiting_moe_ = !ready;
+    return ready;
+}
+
+void TextRun::gpu_moe(std::uint32_t, const moe::GpuCall& gpu) {
+    const auto valid =
+        std::holds_alternative<PackedPrefillUpdate>(update_) ? Tensor{} : batch_.valid_columns;
+    gpu(roots_.input, roots_.output, {valid, batch_.tokens}, execution_.workspace, {});
 }
 
 void TextRun::finish_layer(std::uint32_t layer) {

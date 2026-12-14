@@ -132,6 +132,9 @@ public:
     [[nodiscard]] EngineSnapshot begin_measurement(MeasurementOptions options = {});
     [[nodiscard]] EngineSnapshot end_measurement();
     void reset_measurement_peaks();
+    // Shrinks or grows elastic MoE VMM expert cache backing (when enabled via --vram-elastic)
+    // once in-flight requests drain cleanly; returns the updated EngineSnapshot.
+    [[nodiscard]] EngineSnapshot adjust_vram_budget(std::size_t target_bytes);
 
 private:
     class Impl;

@@ -230,7 +230,8 @@ std::optional<ExecutionPlan> plan_execution(std::shared_ptr<const execution::Mod
                                             std::shared_ptr<const BatchExecutionPlan> batches,
                                             DeviceContext& device, std::size_t available,
                                             std::shared_ptr<const moe::Plan> prototype,
-                                            bool control_owner, std::size_t available_host_bytes) {
+                                            bool control_owner, std::size_t available_host_bytes,
+                                            std::array<std::byte, 16> artifact_id) {
     if (!profile) throw std::invalid_argument("execution planning requires a model profile");
     const auto o = options(*profile, supplied);
     auto out =
@@ -250,7 +251,8 @@ std::optional<ExecutionPlan> plan_execution(std::shared_ptr<const execution::Mod
         const auto geometries =
             moe::decode_geometries(*out.batches, o.speculative.draft_tokens + 1);
         out.moe = prototype->resolve(available - required, out.ple.max_positions, geometries,
-                                     o.moe.cpu_workers);
+                                     o.moe.cpu_workers, o.moe.cpu_cores,
+                                     moe::make_schedule_runtime_options(o, artifact_id));
         if (!out.moe) return {};
         out.workspace = execution::plan_workspace(*out.profile, o, o.prefill_chunk,
                                                   device.multiprocessor_count(), out.moe.get());

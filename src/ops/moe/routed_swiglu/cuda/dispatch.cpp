@@ -11,7 +11,7 @@ const ShapePolicy& shape_dispatch(const RoutedSwiGLUProfile& profile) {
         return profile.ffn.down_type == QType::MXFP8 ? mxfp8_h2304_i1152_e128_k8()
                                                      : nvfp4_mul_h2304_i1152_e128_k8();
 #endif
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
     if (profile.ffn.hidden == 4096) {
         switch (profile.ffn.down_type) {
         case QType::NVFP4:
@@ -27,6 +27,8 @@ const ShapePolicy& shape_dispatch(const RoutedSwiGLUProfile& profile) {
             throw std::invalid_argument("unsupported clamped MoE expert format");
         }
     }
+#endif
+#if NINFER_TARGET_SPARK
     if (profile.ffn.intermediate == 320)
         return profile.ffn.down_type == QType::NVFP4 ? nvfp4_h2560_i320_e512_k10()
                                                      : fp8_h2560_i320_e512_k10();

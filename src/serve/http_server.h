@@ -89,6 +89,8 @@ private:
     void handle_response_compact(const httplib::Request& req, httplib::Response& res);
     void handle_models(const httplib::Request& req, httplib::Response& res) const;
     void handle_model(const httplib::Request& req, httplib::Response& res) const;
+    void handle_vram_get(const httplib::Request& req, httplib::Response& res) const;
+    void handle_vram_post(const httplib::Request& req, httplib::Response& res);
 
     void record_request_start(const RequestLogContext& context);
     [[nodiscard]] ninfer::GenerationSchedulingObserver

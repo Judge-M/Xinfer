@@ -28,7 +28,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { MarkdownRenderer } from "./MarkdownRenderer";
+import { MarkdownRenderer, PreviewArtifact } from "./MarkdownRenderer";
 import type {
   ChatFileAttachment,
   ChatGenerationParams,
@@ -263,6 +263,7 @@ export function ChatPlayground({
   const [editingMsgIdx, setEditingMsgIdx] = useState<number | null>(null);
   const [editingMsgText, setEditingMsgText] = useState("");
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [artifactPreview, setArtifactPreview] = useState<PreviewArtifact | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -1087,6 +1088,7 @@ export function ChatPlayground({
                           <MarkdownRenderer
                             content={m.content}
                             streaming={isLastAssistant && streaming}
+                            onPreviewArtifact={setArtifactPreview}
                           />
                         </div>
                       )}
@@ -1602,6 +1604,36 @@ export function ChatPlayground({
               </button>
             </div>
           </div>
+        </aside>
+      )}
+
+      {/* Side-by-side Live HTML/SVG Artifact Drawer */}
+      {artifactPreview && (
+        <aside className="owui-artifact-drawer">
+          <div className="owui-artifact-header">
+            <div className="row">
+              <strong>Live Preview</strong>
+              <span className="pill">{artifactPreview.lang.toUpperCase()}</span>
+            </div>
+            <button
+              type="button"
+              className="owui-icon-btn"
+              title="Close preview"
+              onClick={() => setArtifactPreview(null)}
+            >
+              <X size={15} />
+            </button>
+          </div>
+          <iframe
+            className="owui-artifact-frame"
+            title="Live HTML/SVG Artifact Preview"
+            sandbox="allow-scripts"
+            srcDoc={
+              artifactPreview.lang === "svg"
+                ? `<!DOCTYPE html><html><body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b0e14;">${artifactPreview.code}</body></html>`
+                : artifactPreview.code
+            }
+          />
         </aside>
       )}
     </div>

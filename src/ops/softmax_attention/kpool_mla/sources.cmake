@@ -4,7 +4,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/indexer/indexer.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/sparse_mla/sparse_mla.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/tail_extract.cu")
-if(NINFER_TARGET STREQUAL "dgx_spark")
+if(NINFER_TARGET STREQUAL "dgx_spark" OR NINFER_TARGET STREQUAL "rtx5090")
   target_sources(ninfer_ops PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/prepare/dgx_spark/select.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/indexer/dgx_spark/select.cpp"

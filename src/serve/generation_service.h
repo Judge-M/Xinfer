@@ -132,6 +132,10 @@ public:
 
     void warmup();
 
+    [[nodiscard]] EngineSnapshot adjust_vram_budget(std::size_t target_bytes) {
+        return engine_->adjust_vram_budget(target_bytes);
+    }
+
     void request_stop() noexcept { engine_->request_stop(); }
 
 private:

@@ -113,6 +113,35 @@ export default function App() {
   const [newPreset, setNewPreset] = useState<"dense_16gb" | "moe_16gb_32gb">("dense_16gb");
   const [newUncensored, setNewUncensored] = useState(false);
 
+  // Agent / MCP connect smoke check
+  const [connectCheckBusy, setConnectCheckBusy] = useState(false);
+  const [connectCheckResult, setConnectCheckResult] = useState<{
+    ok: boolean;
+    message?: string;
+    active_model?: string;
+    latency_ms?: number;
+    reply?: string;
+    inference_tested?: boolean;
+    error?: string;
+  } | null>(null);
+
+  const runConnectCheck = async () => {
+    setConnectCheckBusy(true);
+    try {
+      const res = await fetch(`${swapUrl}/api/connect-check`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: selectedModel || undefined }),
+      });
+      const body = await res.json();
+      setConnectCheckResult(body);
+    } catch (err) {
+      setConnectCheckResult({ ok: false, error: String(err) });
+    } finally {
+      setConnectCheckBusy(false);
+    }
+  };
+
   const checkForUpdates = async (silent: boolean, versionOverride?: string) => {
     const activeVersion = versionOverride ?? appVersion;
     setCheckingUpdate(true);
@@ -440,9 +469,10 @@ export default function App() {
     return MODEL_CATALOG.filter((m) => {
       if (filterUncensored === "uncensored" && !m.uncensored) return false;
       if (filterUncensored === "standard" && m.uncensored) return false;
-      if (filterVram === "8gb") return m.vramTier === "8gb";
-      if (filterVram === "12gb") return m.vramTier === "8gb" || m.vramTier === "12gb";
-      if (filterVram === "16gb") return m.vramTier === "16gb";
+      const tiers = m.vramTiers ?? [m.vramTier];
+      if (filterVram === "8gb") return tiers.includes("8gb");
+      if (filterVram === "12gb") return tiers.includes("8gb") || tiers.includes("12gb");
+      if (filterVram === "16gb") return tiers.includes("16gb");
       return true;
     });
   }, [filterUncensored, filterVram]);
@@ -1020,6 +1050,69 @@ export default function App() {
                     </button>
                   </div>
                   <pre className="code">{`ANTHROPIC_BASE_URL=${swapUrl}\nANTHROPIC_API_KEY=local-xinfer`}</pre>
+                </div>
+              </div>
+
+              <div className="grid-2" style={{ marginTop: 12 }}>
+                <div className="card">
+                  <div className="card-header">
+                    <strong>MCP Server Config (Claude Code / Cursor / Antigravity)</strong>
+                    <button
+                      className="btn"
+                      onClick={() =>
+                        copyText(
+                          "mcp",
+                          JSON.stringify(
+                            {
+                              mcpServers: {
+                                xinfer: {
+                                  command: "python",
+                                  args: ["tools/xinfer_mcp.py", "--url", swapUrl],
+                                },
+                              },
+                            },
+                            null,
+                            2,
+                          ),
+                        )
+                      }
+                    >
+                      {copiedKey === "mcp" ? <Check size={14} /> : <Copy size={14} />} Copy JSON
+                    </button>
+                  </div>
+                  <pre className="code">
+                    {JSON.stringify(
+                      {
+                        mcpServers: {
+                          xinfer: {
+                            command: "python",
+                            args: ["tools/xinfer_mcp.py", "--url", swapUrl],
+                          },
+                        },
+                      },
+                      null,
+                      2,
+                    )}
+                  </pre>
+                </div>
+
+                <div className="card">
+                  <div className="card-header">
+                    <strong>Agent &amp; API Live Smoke Check</strong>
+                    <button
+                      className="btn primary"
+                      disabled={connectCheckBusy}
+                      onClick={() => void runConnectCheck()}
+                    >
+                      <Play size={14} /> {connectCheckBusy ? "Checking..." : "Run Connect Check"}
+                    </button>
+                  </div>
+                  <div className="muted" style={{ marginBottom: 8 }}>
+                    Verifies <code>xinfer-swap</code> reachability and runs a 8-token roundtrip if a model is selected or active.
+                  </div>
+                  {connectCheckResult && (
+                    <pre className="code">{JSON.stringify(connectCheckResult, null, 2)}</pre>
+                  )}
                 </div>
               </div>
 

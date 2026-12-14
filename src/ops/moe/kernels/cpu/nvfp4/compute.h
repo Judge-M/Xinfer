@@ -78,7 +78,7 @@ inline void dot(const Matrix& matrix, const int (&rows)[Rows], const Input* cons
     }
 }
 
-template <class Simd, int Columns>
+template <class Simd, int Hidden, int Intermediate, bool Clamped, int Columns>
 inline void gate_up(Work& work, const Task& task, int channel, int begin,
                     const std::array<bool, max_token_block>& safe) noexcept {
     constexpr int rows = Columns > 4 ? 2 : Simd::rows;
@@ -87,50 +87,58 @@ inline void gate_up(Work& work, const Task& task, int channel, int begin,
     bool use_bf16 = Simd::bf16_gate;
     for (int c = 0; c < Columns; ++c) {
         const int token = work.scratch.members[task.first_member + c].token;
-        input[c]        = work.args.input + std::size_t(begin + token) * hidden;
+        input[c]        = work.args.input + std::size_t(begin + token) * Hidden;
         use_bf16 &= safe[token];
     }
     for (int i = channel; i < channel + channel_block; i += rows / 2) {
         int indices[rows];
         for (int r = 0; r < rows / 2; ++r) {
             indices[2 * r]     = i + r;
-            indices[2 * r + 1] = intermediate + i + r;
+            indices[2 * r + 1] = Intermediate + i + r;
         }
         float values[rows][Columns];
         if constexpr (Simd::bf16_gate) {
             if (use_bf16) {
-                Simd::gate_dot(matrix, indices, input, values);
+                Simd::template gate_dot<Hidden>(matrix, indices, input, values);
             } else {
-                dot<Simd, hidden>(matrix, indices, input, values);
+                dot<Simd, Hidden>(matrix, indices, input, values);
             }
         } else {
-            dot<Simd, hidden>(matrix, indices, input, values);
+            dot<Simd, Hidden>(matrix, indices, input, values);
         }
         for (int r = 0; r < rows / 2; ++r) {
             for (int c = 0; c < Columns; ++c) {
                 const float gate = values[2 * r][c];
                 const float up   = values[2 * r + 1][c];
-                work.scratch.activation[(task.first_member + c) * intermediate + i + r] =
-                    common::silu_stable(gate) * up;
+                if constexpr (Clamped) {
+                    const float limit = *work.args.clamp_limit;
+                    const float g     = std::min(gate, limit);
+                    const float u     = std::clamp(up, -limit, limit);
+                    work.scratch.activation[(task.first_member + c) * Intermediate + i + r] =
+                        common::silu_stable(g) * u;
+                } else {
+                    work.scratch.activation[(task.first_member + c) * Intermediate + i + r] =
+                        common::silu_stable(gate) * up;
+                }
             }
         }
     }
 }
 
-template <class Simd, int Columns>
+template <class Simd, int Intermediate, int Columns>
 inline void down(Work& work, const Task& task, int channel,
                  float (&out)[max_token_block][channel_block]) noexcept {
     constexpr int rows = Columns > 4 ? 2 : Simd::rows;
     const auto& matrix = work.scratch.groups[task.group_index].down;
     const float* input[Columns];
     for (int c = 0; c < Columns; ++c) {
-        input[c] = work.scratch.activation + (task.first_member + c) * intermediate;
+        input[c] = work.scratch.activation + (task.first_member + c) * Intermediate;
     }
     for (int i = 0; i < channel_block; i += rows) {
         int indices[rows];
         for (int r = 0; r < rows; ++r) { indices[r] = channel + i + r; }
         float values[rows][Columns];
-        dot<Simd, intermediate>(matrix, indices, input, values);
+        dot<Simd, Intermediate>(matrix, indices, input, values);
         for (int c = 0; c < Columns; ++c) {
             const auto& member = work.scratch.members[task.first_member + c];
             for (int r = 0; r < rows; ++r) {
@@ -140,7 +148,7 @@ inline void down(Work& work, const Task& task, int channel,
     }
 }
 
-template <class Simd>
+template <class Simd, Shape S>
 void compute(void* argument, const CpuWorkerContext& worker) noexcept {
     auto& work = *static_cast<Work*>(argument);
     for (int begin = 0; begin < work.args.tokens;) {
@@ -152,20 +160,21 @@ void compute(void* argument, const CpuWorkerContext& worker) noexcept {
         std::array<bool, max_token_block> safe{};
         if constexpr (Simd::bf16_gate) {
             for (int t = 0; t < columns; ++t) {
-                safe[t] = Simd::safe(work.args.input + std::size_t(begin + t) * hidden);
+                safe[t] = Simd::safe(work.args.input + std::size_t(begin + t) * S.hidden, S.hidden);
             }
         }
-        constexpr int blocks = intermediate / channel_block;
+        constexpr int blocks = S.intermediate / channel_block;
         const auto tasks     = worker.range(work.task_count * blocks);
         for (auto i = tasks.begin; i < tasks.end; ++i) {
             const auto& task  = work.scratch.tasks[i / blocks];
             const int channel = (i % blocks) * channel_block;
             with_columns<Simd::max_columns>(task.columns, [&]<int Columns>() {
-                gate_up<Simd, Columns>(work, task, channel, begin, safe);
+                gate_up<Simd, S.hidden, S.intermediate, S.clamped, Columns>(work, task, channel,
+                                                                            begin, safe);
             });
         }
         worker.barrier();
-        const auto outputs = worker.range(hidden / channel_block);
+        const auto outputs = worker.range(S.hidden / channel_block);
         for (auto block = outputs.begin; block < outputs.end; ++block) {
             const int channel = block * channel_block;
             float accumulated[max_token_block][channel_block];
@@ -173,12 +182,12 @@ void compute(void* argument, const CpuWorkerContext& worker) noexcept {
             for (int i = 0; i < work.task_count; ++i) {
                 const auto& task = work.scratch.tasks[i];
                 with_columns<Simd::max_columns>(task.columns, [&]<int Columns>() {
-                    down<Simd, Columns>(work, task, channel, accumulated);
+                    down<Simd, S.intermediate, Columns>(work, task, channel, accumulated);
                 });
             }
             for (int t = 0; t < columns; ++t) {
                 std::copy_n(accumulated[t], channel_block,
-                            work.args.output + std::size_t(begin + t) * hidden + channel);
+                            work.args.output + std::size_t(begin + t) * S.hidden + channel);
             }
         }
         begin += columns;

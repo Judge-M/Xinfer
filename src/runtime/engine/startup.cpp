@@ -1,6 +1,7 @@
 #include "runtime/engine/startup.h"
 #include "runtime/engine/startup.inl"
 #include "artifact/zstd_weight_cache.h"
+#include "core/cpu/system.h"
 #include "models/qwen3_5/startup.h"
 #include "models/qwen3_5/measurement.h"
 #include "models/qwen4_exp/startup.h"
@@ -73,6 +74,13 @@ EngineOptions normalize_engine_options(EngineOptions options) {
 
     if (!options.context_cache.checkpoint_interval)
         throw std::invalid_argument("checkpoint interval must be positive");
+    if (options.min_free_vram_bytes)
+        options.memory_headroom_bytes = *options.min_free_vram_bytes;
+    if (options.moe.cpu_cores.empty()) {
+        const char* env_cores = std::getenv("XINFER_POOL_CORES");
+        if (!env_cores || !*env_cores) env_cores = std::getenv("STRATA_POOL_CORES");
+        if (env_cores && *env_cores) options.moe.cpu_cores = parse_cpu_cores(env_cores);
+    }
     return options;
 }
 
@@ -82,6 +90,7 @@ SessionEpoch next_session_epoch() noexcept {
 }
 
 ConstructedModel construct_model(EngineOptions& options) {
+    (void)exempt_process_from_power_throttling();
     validate_options(options);
     artifact::ZstdWeightCache::set_configured_directory(
         options.weight_zstd_cache_path.empty()
@@ -94,9 +103,62 @@ ConstructedModel construct_model(EngineOptions& options) {
     }
     const auto start = Clock::now();
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    artifact::Reader reader(options.artifact_path);
+    artifact::Reader reader(options.artifact_path, options.expert_stripe_dirs);
     inspect.complete();
-    switch (models::resolve_architecture(reader.directory())) {
+    const auto resolve_speculative = [&](models::Architecture arch) {
+        if (options.purpose != EnginePurpose::Generation) return;
+        const auto& components = reader.directory().components;
+        const auto has = [&](std::string_view name) { return components.find(name) != components.end(); };
+        if (options.speculative.backend_auto) {
+            options.speculative.backend = SpeculativeBackend::None;
+            switch (arch) {
+            case models::Architecture::Glm5Next:
+                if (has("dflash2")) options.speculative.backend = SpeculativeBackend::DFlash2;
+                else if (has("mtp")) options.speculative.backend = SpeculativeBackend::Mtp;
+                break;
+            case models::Architecture::Qwen3_5:
+            case models::Architecture::Qwen3_5Moe:
+                if (has("dflash2")) options.speculative.backend = SpeculativeBackend::DFlash2;
+                else if (has("mtp")) options.speculative.backend = SpeculativeBackend::Mtp;
+                else if (has("dflash")) options.speculative.backend = SpeculativeBackend::DFlash;
+                break;
+            case models::Architecture::Qwen4Exp:
+                if (has("mtp")) options.speculative.backend = SpeculativeBackend::Mtp;
+                break;
+            case models::Architecture::Inkling2:
+                if (has("dspark")) options.speculative.backend = SpeculativeBackend::DSpark;
+                break;
+            }
+            options.speculative.backend_auto = false;
+        }
+        if (options.speculative.draft_tokens_auto ||
+            (options.speculative.backend != SpeculativeBackend::None &&
+             options.speculative.draft_tokens == 0)) {
+            switch (options.speculative.backend) {
+            case SpeculativeBackend::None:
+                options.speculative.draft_tokens = 0;
+                break;
+            case SpeculativeBackend::Mtp:
+                options.speculative.draft_tokens = 3;
+                break;
+            case SpeculativeBackend::DFlash:
+                options.speculative.draft_tokens = 4;
+                break;
+            case SpeculativeBackend::DFlash2:
+            case SpeculativeBackend::DSpark:
+                options.speculative.draft_tokens = 7;
+                break;
+            }
+            options.speculative.draft_tokens_auto = false;
+        }
+        if (options.speculative.ngram_draft_tokens_auto) {
+            options.speculative.ngram_draft_tokens      = 8;
+            options.speculative.ngram_draft_tokens_auto = false;
+        }
+    };
+    const auto architecture = models::resolve_architecture(reader.directory());
+    resolve_speculative(architecture);
+    switch (architecture) {
     case models::Architecture::Glm5Next: {
 #if NINFER_ENABLE_DISTRIBUTED
         if (options.deployment && options.deployment->ranks.size() > 1) {
@@ -111,8 +173,7 @@ ConstructedModel construct_model(EngineOptions& options) {
         return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
     }
     case models::Architecture::Inkling2: {
-        auto built =
-            detail::build_prepared_local_model<models::inkling2::Startup>(reader, options, start);
+        auto built = detail::build_local_model<models::inkling2::Startup>(reader, options, start);
         return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
     }
     case models::Architecture::Qwen4Exp: {

@@ -14,6 +14,10 @@ struct Simd : common::cpu::avx512::F32 {
 } // namespace
 
 void run_avx512(void* argument, const CpuWorkerContext& worker) noexcept {
-    compute<Simd>(argument, worker);
+    compute<Simd, kQwenShape>(argument, worker);
+}
+
+void run_clamped_avx512(void* argument, const CpuWorkerContext& worker) noexcept {
+    compute<Simd, kGlmClampedShape>(argument, worker);
 }
 } // namespace ninfer::ops::detail::moe_cpu::nvfp4

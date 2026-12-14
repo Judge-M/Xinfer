@@ -34,6 +34,31 @@ constexpr FieldSpec kFields[] = {
     {Field::MemoryHeadroom, "engine.memory_headroom", "--memory-headroom", "", "SIZE",
      "Per-rank planning headroom (512MiB); startup may consume it. 0B adds no headroom.",
      Scope::Common, ConfigurationUnit::Bytes},
+    {Field::MinFreeVramMib, "engine.min_free_vram_mib", "--min-free-vram-mib", "", "MIB",
+     "Minimum free VRAM floor in MiB (sets planning headroom).", Scope::Common},
+    {Field::VramPastBudget, "engine.vram_past_budget", "--vram-past-budget", "--no-vram-past-budget",
+     "", "Windows: allow allocating past the WDDM process VRAM budget.", Scope::Common},
+    {Field::VramElastic, "engine.vram_elastic", "--vram-elastic", "--no-vram-elastic", "",
+     "Back mutable MoE VRAM cache with CUDA VMM segments for runtime /vram shrink/grow.",
+     Scope::Common},
+    {Field::PoolWorkers, "engine.pool_workers", "--pool-workers", "", "N",
+     "HostExperts CPU worker count (0 = auto physical cores reserving core 0).", Scope::Common},
+    {Field::PoolCores, "engine.pool_cores", "--pool-cores", "", "LIST",
+     "Explicit HostExperts worker CPU IDs (e.g. 2-15 or 2,4,6).", Scope::Common},
+    {Field::ExpertProfile, "engine.moe.expert_profile", "--expert-profile", "", "FILE",
+     "Hot-expert profile (.xprof) path; empty uses default cache directory.", Scope::Common},
+    {Field::ExpertProfileCache, "engine.moe.expert_profile_enabled", "--expert-profile-cache",
+     "--no-expert-profile", "", "Load and record hot-expert hit profiles across runs.",
+     Scope::Common},
+    {Field::RouteTailSkip, "engine.moe.route_tail_skip", "--route-tail-skip", "", "N",
+     "Lossy decode tail skip rank threshold (0 disables; 1..top_k-1 drops missed tail picks).",
+     Scope::Common},
+    {Field::RoutePrior, "engine.moe.route_prior", "--route-prior", "", "F",
+     "Residency bias added to VRAM-cached experts during decode routing [0,100] (0 disables).",
+     Scope::Common},
+    {Field::ExpertStripe, "engine.moe.expert_stripe", "--expert-stripe", "", "DIR1,DIR2",
+     "Comma- or semicolon-separated NVMe directories to stripe continuation shards.",
+     Scope::Common},
     {Field::PrefillChunk, "engine.prefill_chunk", "--prefill-chunk", "", "N|default",
      "Positive multiple of 128; default is resolved by the model.", Scope::Common},
     {Field::CudaGraph, "engine.cuda_graph", "--cuda-graph", "--no-cuda-graph", "",
@@ -69,10 +94,14 @@ constexpr FieldSpec kFields[] = {
      "Directory for DirectStorage 1.4.0 Zstd-compressed weight cache."},
     {Field::CostPresets, "context_cache.cost_presets", "--context-cost-presets", "", "FILE",
      "Context-cost JSON overrides; empty uses built-in defaults."},
-    {Field::SpecBackend, "speculative.backend", "--spec", "", "none|mtp|dflash|dflash2|dspark",
-     "Speculative backend; none resets drafts, proposal head, and length policy."},
-    {Field::DraftTokens, "speculative.draft_tokens", "--draft-tokens", "", "N",
-     "MTP: 1..5; DFlash/DFlash2: 1..15; DSpark: 1..7 (default 7); none: 0."},
+    {Field::SpecBackend, "speculative.backend", "--spec", "", "auto|none|off|mtp|dflash|dflash2|dspark",
+     "Speculative backend; none/off resets drafts, proposal head, and length policy."},
+    {Field::DraftTokens, "speculative.draft_tokens", "--draft-tokens", "", "N|auto",
+     "MTP: 1..5; DFlash/DFlash2: 1..15; DSpark: 1..7; auto or 0 for none."},
+    {Field::NgramDraftTokens, "speculative.ngram_draft_tokens", "--ngram-draft-tokens", "", "N|auto",
+     "N-gram copy draft window per decode round (0 disables, auto selects dynamically)."},
+    {Field::NgramMinMatch, "speculative.ngram_min_match", "--ngram-min-match", "", "N",
+     "Minimum prefix match length in [4,64] for N-gram copy drafting (default 12)."},
     {Field::ProposalHead, "speculative.proposal_head", "--proposal-head", "", "full|optimized",
      "Proposal head representation."},
     {Field::SpecLengthPolicy, "speculative.length_policy", "--spec-length-policy", "",
@@ -332,6 +361,9 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     }
     switch (field) {
     case Field::Vision:
+    case Field::VramPastBudget:
+    case Field::VramElastic:
+    case Field::ExpertProfileCache:
     case Field::GpuTiming:
     case Field::CudaGraph:
     case Field::EmbeddingHost:
@@ -348,6 +380,15 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
         invalid("expected a boolean");
     case Field::Device:
         return integer(value, command_line, 0, std::numeric_limits<int>::max());
+    case Field::PoolWorkers:
+        return integer(value, command_line, 0, kU32Max);
+    case Field::MinFreeVramMib:
+        return integer(value, command_line, 0,
+                       static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() >> 20));
+    case Field::RouteTailSkip:
+        return integer(value, command_line, 0, 31);
+    case Field::RoutePrior:
+        return real(value, command_line, 0, 100);
     case Field::MaxContext:
     case Field::CheckpointInterval:
     case Field::MaxPendingRequests:
@@ -355,7 +396,13 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::ThinkingBudget:
         return integer(value, command_line, 1, kU32Max);
     case Field::DraftTokens:
+        if (is("auto")) return DefaultValue{};
         return integer(value, command_line, 0, kU32Max);
+    case Field::NgramDraftTokens:
+        if (is("auto")) return DefaultValue{};
+        return integer(value, command_line, 0, 63);
+    case Field::NgramMinMatch:
+        return integer(value, command_line, 4, 64);
     case Field::MaxConcurrency:
         return integer(value, command_line, 1, kU32Max);
     case Field::ServerPort:
@@ -407,7 +454,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::LinearStateDtype:
         return enumeration(value, {"fp32", "bf16"});
     case Field::SpecBackend:
-        return enumeration(value, {"none", "mtp", "dflash", "dflash2", "dspark"});
+        return enumeration(value, {"auto", "none", "off", "mtp", "dflash", "dflash2", "dspark"});
     case Field::ProposalHead:
         return enumeration(value, {"full", "optimized"});
     case Field::SpecLengthPolicy:
@@ -429,6 +476,9 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::JsonSchemaFile:
         return text(value, true);
     case Field::ChatTemplate:
+    case Field::PoolCores:
+    case Field::ExpertProfile:
+    case Field::ExpertStripe:
     case Field::DiskKvPath:
     case Field::WeightZstdCache:
     case Field::CostPresets:

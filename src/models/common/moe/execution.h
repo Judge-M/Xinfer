@@ -2,6 +2,8 @@
 
 #include "ninfer/ops/moe.h"
 
+#include <optional>
+
 namespace ninfer::models::moe {
 
 struct Parameters {
@@ -12,11 +14,15 @@ struct Parameters {
     ops::ExpertActivationCalibration activation_calibration;
     ExpertBankDeviceView resident;
     ops::ExpertSubset subset;
+    // When engaged, uses topk_sigmoid_route + routed_swiglu with no shared term.
+    std::optional<ops::SigmoidRouteProfile> sigmoid_routing{};
+    Tensor correction_bias{};
 };
 
 [[nodiscard]] std::size_t
 workspace_bytes(const ops::MoeProfile& profile, ops::MoeEpilogue epilogue, std::int32_t first,
-                std::int32_t last, ops::ExpertSubsetKind subset = ops::ExpertSubsetKind::All);
+                std::int32_t last, ops::ExpertSubsetKind subset = ops::ExpertSubsetKind::All,
+                const ops::SigmoidRouteProfile* sigmoid_routing = nullptr);
 // BF16 [H,T] output. Write overwrites it; AddResidual adds to its existing value.
 // The complete GPU path preserves the fused Op and supports CUDA Graph execution.
 void execute(const Tensor& hidden, const Parameters& parameters,

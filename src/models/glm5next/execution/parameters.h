@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/moe/execution.h"
 #include "models/glm5next/execution/profile.h"
 #include "models/glm5next/model.h"
 
@@ -22,6 +23,7 @@ struct MlaParameters {
 struct MoeParameters {
     ops::SigmoidMoeWeights weights;
     ops::ExpertSubset subset;
+    moe::Parameters offload;
 };
 
 struct BlockParameters {

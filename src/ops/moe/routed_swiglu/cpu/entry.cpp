@@ -46,10 +46,12 @@ public:
         const auto& layout       = bank.layout;
         const auto& geometry     = bank.parent->geometry;
         const auto elements      = std::size_t(rows) * columns;
-        const bool nvfp4         = type == QType::NVFP4;
+        const bool nvfp4         = type == QType::NVFP4 || type == QType::NVFP4_MUL;
+        const bool mxfp8         = type == QType::MXFP8;
         const auto native_layout = layout.layout == QuantLayout::BatchedBlockScaleK16M128x4
                                        ? QuantLayout::BlockScaleK16M128x4
                                        : layout.layout;
+        const auto code_bytes    = mxfp8 ? elements : elements / 2;
         const auto high_bytes    = type == QType::Q5_G64_FP16   ? elements / 8
                                    : type == QType::Q6_G64_FP16 ? elements / 4
                                                                 : 0;
@@ -57,11 +59,11 @@ public:
                     layout.region.count == unsigned(count) &&
                     layout.region.rows == unsigned(rows) && layout.columns == unsigned(columns),
                 "routed_swiglu CPU: weight bank differs from the profile");
-        require(geometry.group_size == (nvfp4 ? 16 : 64) &&
+        require(geometry.group_size == (nvfp4 ? 16 : mxfp8 ? 32 : 64) &&
                     geometry.padded_columns == unsigned(columns) &&
                     geometry.scale_block_rows == 1 && layout.has_matrix_scales == nvfp4,
                 "routed_swiglu CPU: invalid weight geometry");
-        require(layout.codes.expert_bytes == elements / 2 &&
+        require(layout.codes.expert_bytes == code_bytes &&
                     layout.high.expert_bytes == high_bytes &&
                     layout.scales.expert_bytes == elements / (nvfp4 ? 16 : 32) &&
                     layout == describe_weight_bank(geometry, layout.region),
@@ -172,7 +174,9 @@ void routed_swiglu(const Tensor& x, const RoutedSwiGLUProfile& profile,
                                   .subset       = subset.kind,
                                   .mask         = mask,
                                   .output       = static_cast<float*>(destination.data),
-                                  .tokens       = tokens};
+                                  .tokens       = tokens,
+                                  .softcap      = profile.ffn.softcap,
+                                  .clamp_limit  = profile.ffn.clamp_limit};
     shape.launch(args, scratch, execution);
 }
 

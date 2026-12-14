@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/tma_descriptor_staging.cuh"
 #include "ops/softmax_attention/kpool_mla/sparse_mla/arguments.h"
 #include "ops/softmax_attention/kernels/softmax.cuh"
 #include "ops/common/cuda/mma.cuh"
@@ -53,7 +54,8 @@ struct MlaAttentionStorage {
 template <int Tokens, int HeadGroups, bool IndependentHeads>
 __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void NINFER_MLA_KERNEL(
     mla_attention_kernel)(const __grid_constant__ NINFER_MLA_ARGUMENTS a,
-                          const __grid_constant__ CUtensorMap map) {
+                          NINFER_TMA_PARAM(CUtensorMap) map_param) {
+    const auto& map = ninfer::deref_tma(map_param);
     constexpr int Parts = 2, Stages = 2;
     constexpr int Threads = 32 * Parts * HeadGroups;
     const int local = blockIdx.x / (4 / HeadGroups), split = blockIdx.y;
@@ -199,6 +201,7 @@ __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void NINF
             common::cp_commit();
         }
     };
+    if (part == 1 && lane == 0) ninfer::acquire_staged_maps(&map);
     stage(start, 0);
     for (int k0 = start, iteration = 0; k0 < stop; k0 += Tokens, ++iteration) {
         const int buffer    = iteration % Stages;

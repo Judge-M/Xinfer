@@ -19,6 +19,7 @@ struct Arguments {
     int width, batch;
     // For ragged calls, width is the total packed token count and batch is the segment count.
     const std::int32_t *cu_seqlens = nullptr, *seq_lengths = nullptr, *token_to_seq = nullptr;
+    int projection_features = kProjectionFeatures;
 };
 
 inline constexpr int kTiledTokens = 128;
@@ -32,38 +33,44 @@ struct TiledWorkspace {
     std::size_t bytes;
 };
 
-inline TiledWorkspace tiled_workspace(std::int64_t columns, std::int64_t tail_columns) {
+inline TiledWorkspace tiled_workspace(std::int64_t columns, std::int64_t tail_columns,
+                                      int channels = kProjectionFeatures) {
     const auto edges =
-        std::size_t((columns + kTiledTokens - 1) / kTiledTokens) * 6 * kProjectionFeatures;
-    return {edges, edges * sizeof(float) +
-                       std::size_t(tail_columns) * kProjectionFeatures * sizeof(__nv_bfloat16)};
+        std::size_t((columns + kTiledTokens - 1) / kTiledTokens) * 6 * channels;
+    return {edges,
+            edges * sizeof(float) + std::size_t(tail_columns) * channels * sizeof(__nv_bfloat16)};
 }
 
-inline TiledWorkspace tiled_workspace(int width, int batch, bool update) {
-    return tiled_workspace(std::int64_t(width) * batch, update ? 3LL * batch : 0);
+inline TiledWorkspace tiled_workspace(int width, int batch, bool update,
+                                      int channels = kProjectionFeatures) {
+    return tiled_workspace(std::int64_t(width) * batch, update ? 3LL * batch : 0, channels);
 }
 
-inline TiledWorkspace ragged_tiled_workspace(int tokens, int segments) {
-    return tiled_workspace(tokens, std::min<std::int64_t>(tokens, 3LL * segments));
+inline TiledWorkspace ragged_tiled_workspace(int tokens, int segments,
+                                             int channels = kProjectionFeatures) {
+    return tiled_workspace(std::int64_t(tokens), std::min<std::int64_t>(tokens, 3LL * segments),
+                           channels);
 }
 
 inline constexpr int kQ8StagedTokenLimit = 32;
 
 inline bool ragged_q8_staged(int tokens) {
-    return !NINFER_TARGET_SPARK || tokens <= kQ8StagedTokenLimit;
+    return (!NINFER_TARGET_SPARK && !NINFER_TARGET_RTX5090) || tokens <= kQ8StagedTokenLimit;
 }
 
-inline std::size_t ragged_q8_workspace(int tokens, int segments) {
-    return ragged_q8_staged(tokens) ? std::size_t(tokens) * kProjectionFeatures * sizeof(float)
-                                    : ragged_tiled_workspace(tokens, segments).bytes;
+inline std::size_t ragged_q8_workspace(int tokens, int segments,
+                                       int channels = kProjectionFeatures) {
+    return ragged_q8_staged(tokens) ? std::size_t(tokens) * channels * sizeof(float)
+                                    : ragged_tiled_workspace(tokens, segments, channels).bytes;
 }
 
 // The token interval is feasible for packed execution. The segment ceiling is feasible at last.
-inline std::size_t ragged_q8_workspace_capacity(int first, int last, int max_segments) {
-    auto peak = ragged_q8_workspace(last, max_segments);
+inline std::size_t ragged_q8_workspace_capacity(int first, int last, int max_segments,
+                                                int channels = kProjectionFeatures) {
+    auto peak = ragged_q8_workspace(last, max_segments, channels);
     if (ragged_q8_staged(first) && !ragged_q8_staged(last)) {
         const int end = kQ8StagedTokenLimit;
-        peak          = std::max(peak, ragged_q8_workspace(end, std::min(max_segments, end)));
+        peak = std::max(peak, ragged_q8_workspace(end, std::min(max_segments, end), channels));
     }
     return peak;
 }
@@ -97,7 +104,8 @@ inline Mxfp8Workspace ragged_mxfp8_workspace(int tokens, int segments, LinearPol
     return mxfp8_workspace(tokens, policy, ragged_tiled_workspace(tokens, segments).bytes);
 }
 
-std::size_t workspace_capacity(int batch, int first, int last, bool update);
+std::size_t workspace_capacity(int batch, int first, int last, bool update,
+                               int channels = kProjectionFeatures);
 
 void launch(const Tensor&, const Weight&, const Arguments&, float* scratch, cudaStream_t);
 

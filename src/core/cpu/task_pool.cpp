@@ -1,10 +1,14 @@
 #include "core/cpu/task_pool.h"
 
+#include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace ninfer {
@@ -117,5 +121,29 @@ TaskPool::Snapshot TaskPool::snapshot() const {
 }
 
 void TaskPool::shutdown() noexcept { impl_->shutdown(); }
+
+CpuAffinity exclude_core_zero(CpuAffinity cpus, const CpuTopologyInfo& topology) {
+    if (cpus.size() <= 1) return cpus;
+    std::optional<std::uint32_t> core_zero;
+    for (const auto& p : topology.processors) {
+        if (p.cpu == 0) {
+            core_zero = p.core;
+            break;
+        }
+    }
+    std::set<std::uint32_t> blocked;
+    blocked.insert(0);
+    if (core_zero) {
+        for (const auto& p : topology.processors) {
+            if (p.core && *p.core == *core_zero) blocked.insert(p.cpu);
+        }
+    }
+    CpuAffinity filtered;
+    filtered.reserve(cpus.size());
+    for (const auto cpu : cpus) {
+        if (!blocked.contains(cpu)) filtered.push_back(cpu);
+    }
+    return filtered.empty() ? cpus : filtered;
+}
 
 } // namespace ninfer

@@ -543,6 +543,19 @@ std::uint32_t OutputSession::grammar_masks(std::span<const TokenId> drafts,
     return impl_->grammar->masks(drafts, words);
 }
 
+text::GrammarDraftRefinement
+OutputSession::refine_drafts(std::span<const TokenId> drafts, std::vector<TokenId>& out,
+                             std::uint32_t max_k, bool allow_append) {
+    if (!constrained()) {
+        out.assign(drafts.begin(),
+                   drafts.begin() + std::min<std::size_t>(drafts.size(), max_k));
+        return {.kept = static_cast<std::uint32_t>(out.size()),
+                .forced = 0,
+                .pruned = drafts.size() > max_k};
+    }
+    return impl_->grammar->refine_drafts(drafts, out, max_k, allow_append);
+}
+
 void OutputSession::discard_preview() {
     if (impl_->grammar) { impl_->grammar->discard(); }
     if (impl_->structured) { impl_->structured->discard_preview(); }

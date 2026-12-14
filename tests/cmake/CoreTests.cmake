@@ -52,6 +52,10 @@ ninfer_add_test(ninfer_tensor_test       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../t
 ninfer_add_test(ninfer_memory_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_memory.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_vmm_elastic_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_vmm_elastic.cpp"
+  LIBRARIES ninfer_core)
+set_tests_properties(ninfer_vmm_elastic_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
 ninfer_add_test(ninfer_nf4_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_nf4.cpp"
   LIBRARIES ninfer_core)
 add_test(NAME ninfer_nf4_exact_test

@@ -23,9 +23,9 @@ struct KdaConvUpdateState {
  * [source.history || p], then SiLU and split Q/K/V. Projection and convolution form one
  * computation: private p has no BF16 rounding boundary. Published outputs/history are BF16.
  *
- * x BF16 [K,T,B], Q/K/V BF16 [N/3,T,B]. The projection accepts Q8-G32-FP16 RowSplit
- * with A16Only and FP32 convolution weights, or MXFP8 RowGroupScale with A16Only/AllowA8
- * and BF16 convolution weights. conv_weight [N,4] stores taps oldest to current.
+ * x BF16 [K,T,B], Q/K/V BF16 [N/3,T,B] with K=4096 and N in {12288, 24576}. The projection accepts
+ * Q8-G32-FP16 RowSplit with A16Only and FP32 convolution weights, or MXFP8 RowGroupScale with
+ * A16Only/AllowA8 (N=12288) and BF16 convolution weights. conv_weight [N,4] stores taps oldest to current.
  * Source/destination fields BF16 [N,3],
  * selected by independent Device I64 [B] byte offsets, feature-contiguous, 16-byte aligned.
  * T>0, B>0; valid_columns is empty (n=T) or Device I32 [B], 0<=n[b]<=T.

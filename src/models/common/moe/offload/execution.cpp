@@ -1,5 +1,6 @@
 #include "models/common/moe/offload/execution.h"
 
+#include "core/io/file.h"
 #include "core/layout.h"
 #include "core/nvtx.h"
 #include "core/transfer.h"
@@ -128,21 +129,35 @@ void ExecutionRequirements::include(const ExecutionRequirements& other) noexcept
 
 ExecutionRequirements describe_execution(const ops::MoeProfile& profile, Subset gpu_subset,
                                          ops::MoeEpilogue epilogue, std::int32_t first,
-                                         std::int32_t last) {
+                                         std::int32_t last,
+                                         const ops::SigmoidRouteProfile* sigmoid_routing) {
     if (epilogue != ops::MoeEpilogue::Write && epilogue != ops::MoeEpilogue::AddResidual)
         throw std::invalid_argument("MoE output epilogue is invalid");
     const auto cpu = cpu_subset(gpu_subset);
     if (gpu_subset == Subset::All) {
         return {0, 0, 0,
-                ops::topk_softmax_swiglu_moe_workspace_capacity_bytes(
-                    profile, ops::ExpertSubsetKind::All, epilogue, first, last)};
+                workspace_bytes(profile, epilogue, first, last, ops::ExpertSubsetKind::All,
+                                sigmoid_routing)};
     }
+    const bool has_shared = profile.shared.intermediate > 0;
+    if (sigmoid_routing && has_shared && epilogue != ops::MoeEpilogue::Write)
+        throw std::invalid_argument("MoE offload: sigmoid shared offload requires Write epilogue");
     const ops::RouteProfile route{profile.routed.ffn.hidden, profile.routed.experts,
                                   profile.routed.top_k};
-    const auto route_bytes = ops::topk_softmax_route_workspace_capacity_bytes(route, first, last);
-    const auto gpu_bytes   = ops::routed_swiglu_workspace_capacity_bytes(
-        profile.routed, profile.shared, gpu_subset, DType::FP32, ops::MoeEpilogue::Write, first,
-        last);
+    const auto route_bytes =
+        sigmoid_routing
+            ? ops::topk_sigmoid_route_workspace_capacity_bytes(*sigmoid_routing, first, last)
+            : ops::topk_softmax_route_workspace_capacity_bytes(route, first, last);
+    const auto gpu_bytes =
+        has_shared && !sigmoid_routing
+            ? ops::routed_swiglu_workspace_capacity_bytes(
+                  profile.routed, profile.shared, gpu_subset, DType::FP32,
+                  ops::MoeEpilogue::Write, first, last)
+            : std::max(ops::routed_swiglu_workspace_capacity_bytes(
+                           profile.routed, gpu_subset, DType::FP32, ops::MoeEpilogue::Write, first,
+                           last),
+                       has_shared ? ops::swiglu_workspace_capacity_bytes(profile.shared, first, last)
+                                  : std::size_t{0});
     const auto cpu_bytes =
         ops::routed_swiglu_workspace_capacity_bytes(profile.routed, cpu, first, last);
     const FrameLayout frame(profile, last);
@@ -158,8 +173,9 @@ PreparedExecution prepare_execution(const Parameters& parameters, PartitionView 
         throw std::invalid_argument("MoE partition/source does not match the layer bank");
     if (bank.device != execution.cuda.device() || bank.count != std::uint32_t(partition.experts))
         throw std::invalid_argument("MoE cache bank does not match the execution device/profile");
-    const auto requirements =
-        describe_execution(profile, partition.gpu_kind, epilogue, tokens, tokens);
+    const auto requirements = describe_execution(
+        profile, partition.gpu_kind, epilogue, tokens, tokens,
+        parameters.sigmoid_routing ? &*parameters.sigmoid_routing : nullptr);
     Frame frame;
     if (partition.gpu_kind != Subset::All) {
         if (!execution.host) throw std::invalid_argument("mixed MoE requires Host resources");
@@ -206,8 +222,24 @@ void enqueue_gpu(const Tensor& hidden, const PreparedExecution& call, Tensor& ou
     const auto transfer      = parallel_copy ? host.transfer : execution;
     const ops::RouteProfile route{p.profile.routed.ffn.hidden, p.profile.routed.experts,
                                   p.profile.routed.top_k};
-    ops::topk_softmax_route(hidden, route, p.control, frame.device_routes, frame.shared, validity,
-                            scratch, execution);
+    ops::MoeExecutionHints route_hints = hints;
+    if (call.partition.gpu_kind == Subset::MaskOnes && call.route_prior > 0.0F) {
+        route_hints.route_resident_mask =
+            static_cast<const std::int32_t*>(call.partition.device_mask.data);
+        route_hints.route_prior = call.route_prior;
+    }
+    if (p.sigmoid_routing) {
+        ops::topk_sigmoid_route(hidden, *p.sigmoid_routing, p.control, p.correction_bias,
+                                frame.device_routes, validity, scratch, execution, route_hints);
+    } else {
+        ops::topk_softmax_route(hidden, route, p.control, frame.device_routes, frame.shared,
+                                validity, scratch, execution, route_hints);
+    }
+    if (call.partition.gpu_kind == Subset::MaskOnes && call.route_tail_skip > 0) {
+        ops::route_tail_skip(frame.device_routes,
+                             static_cast<const std::int32_t*>(call.partition.device_mask.data),
+                             p.profile.routed.experts, call.route_tail_skip, execution);
+    }
     if (parallel_copy) {
         host.route_ready.record(execution.stream());
         host.route_ready.wait(transfer.stream());
@@ -218,9 +250,17 @@ void enqueue_gpu(const Tensor& hidden, const PreparedExecution& call, Tensor& ou
         host.host_ready.record_external(transfer.stream());
     else
         host.host_ready.record(transfer.stream());
-    ops::routed_swiglu(hidden, p.profile.routed, {call.bank, p.activation_calibration},
-                       frame.device_routes, call.partition.gpu(), {p.shared, frame.shared},
-                       ops::MoeEpilogue::Write, frame.gpu_partial, scratch, execution);
+    if (p.profile.shared.intermediate > 0 && !p.sigmoid_routing) {
+        ops::routed_swiglu(hidden, p.profile.routed, {call.bank, p.activation_calibration},
+                           frame.device_routes, call.partition.gpu(), {p.shared, frame.shared},
+                           ops::MoeEpilogue::Write, frame.gpu_partial, scratch, execution);
+    } else {
+        ops::routed_swiglu(hidden, p.profile.routed, {call.bank, p.activation_calibration},
+                           frame.device_routes, call.partition.gpu(), ops::MoeEpilogue::Write,
+                           frame.gpu_partial, scratch, execution);
+        if (p.profile.shared.intermediate > 0)
+            ops::swiglu(hidden, p.profile.shared, p.shared, output, scratch, execution);
+    }
 }
 
 bool compute_cpu(const PreparedExecution& call) {
@@ -235,6 +275,29 @@ bool compute_cpu(const PreparedExecution& call) {
         return id >= 0 && (kind == Subset::None || mask[id] == 0);
     });
     if (!cpu_assignments) return false;
+    const auto prefetch_bank = [](const WeightBankView& bank, std::uint32_t expert) noexcept {
+        for (const auto& plane : {bank.layout.codes, bank.layout.high, bank.layout.scales}) {
+            if (!plane.expert_bytes) continue;
+            const auto span = bank.plane(plane, expert);
+            io::prefetch_memory(span.data, span.bytes);
+        }
+    };
+    if (cpu_assignments <= 64) {
+        std::array<std::int32_t, 64> prefetched{};
+        std::size_t prefetched_count = 0;
+        for (std::size_t a = 0; a < assignments; ++a) {
+            const auto id = ids[a];
+            if (id < 0 || (kind != Subset::None && mask[id] != 0)) continue;
+            if (std::find(prefetched.begin(), prefetched.begin() + prefetched_count, id) !=
+                prefetched.begin() + prefetched_count) {
+                continue;
+            }
+            prefetched[prefetched_count++] = id;
+            const auto expert              = static_cast<std::uint32_t>(id);
+            prefetch_bank(call.source.gate_up, expert);
+            prefetch_bank(call.source.down, expert);
+        }
+    }
     const auto& host = *call.execution.host;
     auto scope       = host.workspace.scope();
     MemoryArena scratch(host.workspace.alloc_bytes(call.requirements.cpu_workspace_bytes));
@@ -250,7 +313,11 @@ void enqueue_finish(const PreparedExecution& call, Tensor& output, ops::MoeToken
     if (call.partition.gpu_kind == Subset::All) return;
     const auto& frame      = call.frame;
     const auto execution   = call.execution.cuda;
-    const Tensor* residual = call.epilogue == ops::MoeEpilogue::AddResidual ? &output : nullptr;
+    const Tensor* residual =
+        (call.epilogue == ops::MoeEpilogue::AddResidual ||
+         (call.parameters.sigmoid_routing && call.parameters.profile.shared.intermediate > 0))
+            ? &output
+            : nullptr;
     if (cpu_work) {
         const auto& host         = *call.execution.host;
         const bool parallel_copy = call.tokens > 8;

@@ -8,16 +8,17 @@ struct Q8DownWeightView {
     const std::uint8_t *codes, *scales;
 };
 
-template <class Output>
+template <int Intermediate, class Output>
 __global__ __launch_bounds__(128, 2) void q8_down_vector_kernel(const float* input,
                                                                 Q8DownWeightView w, Output output) {
     const int row = int(blockIdx.x) * 4 + int(threadIdx.x) / 32, lane = int(threadIdx.x) & 31;
     float accum[4]{};
 #pragma unroll
-    for (int base = lane * 8; base < 1024; base += 256) {
-        const auto codes  = common::load_vec<uint2>(w.codes + std::int64_t(row) * 1024 + base);
-        const float scale = __half2float(__ushort_as_half(
-            common::load_ldg<std::uint16_t>(w.scales + (std::int64_t(row) * 32 + base / 32) * 2)));
+    for (int base = lane * 8; base < Intermediate; base += 256) {
+        const auto codes =
+            common::load_vec<uint2>(w.codes + std::int64_t(row) * Intermediate + base);
+        const float scale = __half2float(__ushort_as_half(common::load_ldg<std::uint16_t>(
+            w.scales + (std::int64_t(row) * (Intermediate / 32) + base / 32) * 2)));
         const float4 a    = common::load_vec<float4>(input + base),
                      b    = common::load_vec<float4>(input + base + 4);
 #pragma unroll

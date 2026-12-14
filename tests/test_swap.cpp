@@ -202,6 +202,23 @@ int main(int argc, char** argv) {
                               "mock-b handled chat completion after swap");
         }
 
+        const auto mcp_res = cli.Get("/v1/mcp");
+        failures += check(mcp_res && mcp_res->status == 200, "GET /v1/mcp 200");
+        if (mcp_res) {
+            const auto j = nlohmann::json::parse(mcp_res->body);
+            failures += check(j["protocol"] == "mcp-2024-11-05" && j["active_model"] == "mock-b",
+                              "/v1/mcp reports active model");
+        }
+
+        const auto check_res = cli.Post("/api/connect-check", "{}", "application/json");
+        failures += check(check_res && check_res->status == 200, "POST /api/connect-check 200");
+        if (check_res) {
+            const auto j = nlohmann::json::parse(check_res->body);
+            failures += check(j["ok"] == true && j["inference_tested"] == true &&
+                                  j["reply"] == "hello from mock-b",
+                              "/api/connect-check executed chat roundtrip");
+        }
+
         const auto unload_res = cli.Post("/swap/unload", "{}", "application/json");
         failures += check(unload_res && unload_res->status == 200, "POST /swap/unload 200");
         const auto status_after = cli.Get("/swap/status");

@@ -14,6 +14,7 @@ namespace ninfer::models::moe::offload {
 struct LayerGraphDefinition {
     GraphPlan plan;
     ops::MoeTokenValidity validity;
+    const Parameters* parameters = nullptr;
     DecodeGraphDefinition mixer, steady, feature;
     std::vector<DecodeGraphKernelSlice> mixer_slices, steady_slices;
     std::array<DecodeGraphDefinition, 3> subsets;
@@ -22,7 +23,8 @@ struct LayerGraphDefinition {
 void capture_layer(LayerGraphDefinition&, Resources&, ExpertBankId, CudaExecutionView,
                    TokenGeometry, const MixerBody& mixer,
                    const std::function<void(const PreparedExecution&)>& gpu_moe,
-                   const std::function<void()>& feature = {});
+                   const std::function<void()>& feature = {},
+                   const Parameters* call_parameters    = nullptr);
 
 // Owns the GPU segments of one layer. Host cache/CPU handoffs stay outside capture.
 class LayerGraphExecutable {
@@ -52,6 +54,7 @@ private:
 
     [[nodiscard]] bool advance();
     std::optional<Invocation> pending_;
+    const Parameters* call_parameters_ = nullptr;
     std::span<const DecodeGraphKernelSlice> mixer_slices_, steady_slices_;
     GraphPlan plan_;
     ops::MoeTokenValidity validity_;

@@ -8,13 +8,14 @@
 namespace ninfer::ops::detail::moe_cpu::nvfp4 {
 namespace {
 template <class Arena>
-Scratch allocate(Arena& arena, int tokens, int token_block) {
-    const int assignments = top_k * std::min(tokens, token_block);
+Scratch allocate(Arena& arena, const Shape& shape, int tokens, int token_block) {
+    const int assignments = shape.top_k * std::min(tokens, token_block);
     return {
-        static_cast<Group*>(arena.alloc_bytes(sizeof(Group) * std::min(experts, assignments)).data),
+        static_cast<Group*>(
+            arena.alloc_bytes(sizeof(Group) * std::min(shape.experts, assignments)).data),
         static_cast<Task*>(arena.alloc_bytes(sizeof(Task) * assignments).data),
         static_cast<Member*>(arena.alloc_bytes(sizeof(Member) * assignments).data),
-        static_cast<float*>(arena.alloc(DType::FP32, {intermediate, assignments}).data)};
+        static_cast<float*>(arena.alloc(DType::FP32, {shape.intermediate, assignments}).data)};
 }
 
 Matrix matrix(const WeightBankView& bank, int expert) noexcept {
@@ -27,17 +28,18 @@ Matrix matrix(const WeightBankView& bank, int expert) noexcept {
 }
 } // namespace
 
-std::size_t capacity(int tokens, int token_block) {
+std::size_t capacity(const Shape& shape, int tokens, int token_block) {
     WorkspaceLayoutBuilder layout;
-    (void)allocate(layout, tokens, token_block);
+    (void)allocate(layout, shape, tokens, token_block);
     return layout.peak_bytes(1);
 }
 
 void prepare_chunk(Work& work, int begin, int columns) noexcept {
-    std::array<int, experts> indices;
-    indices.fill(-1);
+    std::array<int, max_experts> indices;
+    std::fill_n(indices.data(), work.shape.experts, -1);
     work.group_count = work.task_count = 0;
     const auto& args                   = work.args;
+    const int top_k                    = work.shape.top_k;
     for (int t = 0; t < columns; ++t) {
         for (int j = 0; j < top_k; ++j) {
             const int expert = args.ids[std::size_t(begin + t) * top_k + j];
@@ -78,10 +80,12 @@ void prepare_chunk(Work& work, int begin, int columns) noexcept {
     }
 }
 
-void launch(const Invocation& args, const Plan& plan, MemoryArena& arena,
+void launch(const Invocation& args, const Shape& shape, const Plan& plan, MemoryArena& arena,
             CpuExecutionView execution) {
-    Work work{
-        .args = args, .plan = plan, .scratch = allocate(arena, args.tokens, plan.token_block)};
+    Work work{.args    = args,
+              .shape   = shape,
+              .plan    = plan,
+              .scratch = allocate(arena, shape, args.tokens, plan.token_block)};
     prepare_chunk(work, 0, std::min(args.tokens, plan.token_block));
     nvtx::ScopedRange compute(nvtx::Name::MoeCpuCompute, nvtx::Category::Moe, work.group_count);
     execution.run(plan.run, &work);

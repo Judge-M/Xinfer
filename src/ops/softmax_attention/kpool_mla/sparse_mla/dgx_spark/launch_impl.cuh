@@ -109,7 +109,7 @@ void attention(LaunchArguments a, const CUtensorMap& map, cudaStream_t stream) {
         common::prepare_shared<sizeof(MlaAttentionStorage<Tokens, HeadGroups, independent>), kernel,
                                true>();
     const dim3 grid = dim3(a.width * (4 / HeadGroups), a.splits);
-    kernel<<<grid, 64 * HeadGroups, shared, stream>>>(a, map);
+    kernel<<<grid, 64 * HeadGroups, shared, stream>>>(a, NINFER_TMA_ARG(map, stream));
 }
 } // namespace
 
@@ -166,7 +166,7 @@ void launch_sparse_mla(LaunchArguments a, MemorySpan scratch,
                 const int shared = common::prepare_shared<sizeof(MlaFp8Storage<Tokens, HeadGroups>),
                                                           kernel, true>();
                 const dim3 grid  = dim3(a.width * (4 / HeadGroups), a.splits);
-                kernel<<<grid, 64 * HeadGroups, shared, stream>>>(a, map);
+                kernel<<<grid, 64 * HeadGroups, shared, stream>>>(a, NINFER_TMA_ARG(map, stream));
             };
             if (plan.tile == 64)
                 submit.template operator()<64, 4>();

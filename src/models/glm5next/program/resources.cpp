@@ -17,7 +17,8 @@ ExecutionPlan checked(ExecutionPlan p) {
 }
 } // namespace
 
-Resources::Resources(ExecutionPlan input, DeviceContext& device, ContextCommunication peer)
+Resources::Resources(const execution::Parameters& p, ExecutionPlan input, DeviceContext& device,
+                     ContextCommunication peer, moe::ResourcePurpose purpose)
     : plan(checked(std::move(input))), device_(device),
       context_(device.device(), plan.capacity.device_bytes),
       fixed_(device.device(), plan.fixed_bytes), workspace_(device.device(), plan.workspace.bytes),
@@ -41,6 +42,13 @@ Resources::Resources(ExecutionPlan input, DeviceContext& device, ContextCommunic
         device, *context, device.execution_view(), plan.mapping_elements, 0, binding(0));
     context_actions = std::make_unique<context::ContextMigration>(
         device, *context, device.transfer_view(), plan.mapping_elements, 0, binding(1));
+    if (plan.moe) {
+        std::vector<const moe::Parameters*> layers;
+        for (const auto& layer : p.text.layers)
+            if (const auto* m = std::get_if<execution::MoeParameters>(&layer.ffn))
+                layers.push_back(&m->offload);
+        experts = plan.moe->create(layers, p.model.expert_banks(), device, purpose);
+    }
     if (plan.frame.kda_records) {
         const auto& layout = *plan.frame.kda_records;
         replay_.reserve(layout.spec.width - 1);
@@ -104,6 +112,7 @@ void Resources::synchronize() const {
     };
     if (compute_actions) attempt([&] { compute_actions->drain(); });
     if (context_actions) attempt([&] { context_actions->drain(); });
+    if (experts) attempt([&] { experts->synchronize(); });
     attempt([&] { device_.synchronize(); });
     if (error) std::rethrow_exception(error);
 }
@@ -136,12 +145,14 @@ ops::KpoolTailStateView Resources::mtp_tail(std::uint32_t slot, int rows) {
 
 RankMemoryUsage Resources::observe() const {
     RankMemoryUsage out;
-    out.allocations.persistent_device_bytes = fixed_.size();
+    out.allocations.persistent_device_bytes =
+        fixed_.size() + (plan.moe ? plan.moe->description().device_bytes : 0);
     out.allocations.context_device_bytes    = context_.size();
     out.allocations.workspace_device_bytes  = workspace_.size();
     out.allocations.io_pinned_bytes         = ingress_.size() + sampling_.size() + egress_.size() +
                                       context_counts_.size() + compute_actions->pinned_bytes() +
-                                      context_actions->pinned_bytes();
+                                      context_actions->pinned_bytes() +
+                                      (plan.moe ? plan.moe->description().bridge_pinned_bytes : 0);
     const auto peak = std::max(workspace.peak_used(), vision ? vision->workspace_peak_bytes() : 0);
     out.workspace   = {workspace.used(), peak, peak};
     if (vision) {
@@ -149,6 +160,7 @@ RankMemoryUsage Resources::observe() const {
         out.allocations.persistent_device_bytes += vision->capacity().output_bytes;
         out.allocations.io_pinned_bytes += vision->capacity().encoder.host_staging_bytes;
     }
+    if (experts) { out.experts = moe::observe_moe_summary(*experts); }
     return out;
 }
 

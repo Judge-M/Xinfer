@@ -43,6 +43,12 @@ public:
     virtual void discard() noexcept                    = 0;
 };
 
+struct GrammarDraftRefinement {
+    std::uint32_t kept   = 0;
+    std::uint32_t forced = 0;
+    bool pruned          = false;
+};
+
 // One immutable vocabulary/compiler per model; one transactional matcher per request.
 class GrammarSession {
 public:
@@ -51,6 +57,12 @@ public:
     GrammarSession& operator=(GrammarSession&&) noexcept;
     [[nodiscard]] std::uint32_t masks(std::span<const std::int32_t> drafts,
                                       std::span<std::uint32_t> words);
+    // Validates drafts without mutating session state: keeps valid prefix, optionally
+    // appends uniquely-forced grammar tokens (popcount == 1) up to max_k.
+    [[nodiscard]] GrammarDraftRefinement refine_drafts(std::span<const std::int32_t> drafts,
+                                                       std::vector<std::int32_t>& out,
+                                                       std::uint32_t max_k,
+                                                       bool allow_append = true);
     void accept(std::int32_t token);
     void accept(std::span<const std::int32_t> tokens);
     void confirm() noexcept;

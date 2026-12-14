@@ -17,6 +17,7 @@ namespace ninfer::artifact {
 
 struct Reader::Impl {
     std::filesystem::path entry;
+    std::vector<std::filesystem::path> stripe_dirs;
     Directory directory;
     ArtifactId id{};
     bool is_xinfer                           = false;
@@ -27,7 +28,9 @@ struct Reader::Impl {
     mutable std::vector<std::unique_ptr<io::ReadOnlyFile>> files;
     mutable std::vector<std::optional<WeightGeometry>> geometries;
 
-    explicit Impl(const std::filesystem::path& path) : entry(path) {
+    explicit Impl(const std::filesystem::path& path,
+                  std::span<const std::filesystem::path> stripe)
+        : entry(path), stripe_dirs(stripe.begin(), stripe.end()) {
         auto file    = std::make_unique<io::ReadOnlyFile>(entry);
         auto& header = entry_header;
         file->read_exact(0, header);
@@ -82,10 +85,28 @@ struct Reader::Impl {
         geometries.resize(directory.objects.size());
     }
 
+    std::filesystem::path resolve_part_path(std::size_t index) const {
+        if (index == 0) return entry;
+        const std::filesystem::path rel(*directory.files[index].path);
+        if (!stripe_dirs.empty()) {
+            std::error_code ec;
+            const std::size_t count     = stripe_dirs.size();
+            const std::size_t preferred = (index - 1) % count;
+            for (std::size_t offset = 0; offset < count; ++offset) {
+                const auto& dir  = stripe_dirs[(preferred + offset) % count];
+                auto flat        = dir / rel.filename();
+                if (std::filesystem::exists(flat, ec)) return flat;
+                auto nested = dir / rel;
+                if (nested != flat && std::filesystem::exists(nested, ec)) return nested;
+            }
+        }
+        return entry.parent_path() / rel;
+    }
+
     io::ReadOnlyFile open_file(std::size_t index, io::ReadMode mode) const {
         if (index >= files.size()) { throw ArtifactError("invalid continuation index"); }
         const auto& record = directory.files[index];
-        io::ReadOnlyFile input(index ? entry.parent_path() / *record.path : entry, mode);
+        io::ReadOnlyFile input(resolve_part_path(index), mode);
         const auto prefix = index ? kPayloadAlignment : entry_payload_start;
         if (input.bytes() != checked_add(prefix, record.physical_bytes, "file length"))
             throw ArtifactError("file length differs from directory");
@@ -125,9 +146,10 @@ struct Reader::Impl {
     }
 };
 
-Reader::Reader(const std::filesystem::path& path) {
+Reader::Reader(const std::filesystem::path& path,
+               std::span<const std::filesystem::path> stripe_dirs) {
     try {
-        impl_ = std::make_unique<Impl>(path);
+        impl_ = std::make_unique<Impl>(path, stripe_dirs);
     } catch (const std::system_error& e) { throw ArtifactError(e.what()); }
 }
 

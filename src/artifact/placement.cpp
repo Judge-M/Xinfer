@@ -70,7 +70,8 @@ MaterializationPlan plan_materialization(const Reader& reader,
     std::vector<TensorRequest> tensors;
     tensors.reserve(requests.size());
     for (const auto& r : requests)
-        tensors.push_back({whole_tensor(reader, r.object), r.device, r.host_access});
+        tensors.push_back(
+            {whole_tensor(reader, r.object), r.device, r.host_access, 0, r.allow_file_mapping});
     return plan_materialization(reader, tensors, std::move(resources));
 }
 
@@ -86,7 +87,7 @@ MaterializationPlan plan_materialization(const Reader& reader,
     out.resources = std::move(resources);
     std::unordered_multimap<std::size_t, StorageId> catalog;
     std::unordered_set<const EncodedPreparationStats*> preparations;
-    std::vector<bool> host, registered, device;
+    std::vector<bool> host, registered, device, map_allowed;
     std::vector<std::uint64_t> domains;
     bool has_device = false;
     for (const auto& request : requests) {
@@ -113,6 +114,7 @@ MaterializationPlan plan_materialization(const Reader& reader,
             host.push_back(false);
             registered.push_back(false);
             device.push_back(false);
+            map_allowed.push_back(true);
             if (request.tensor.whole_object && !request.storage_domain)
                 out.objects.at(request.tensor.whole_object->index) = id;
         } else {
@@ -123,46 +125,162 @@ MaterializationPlan plan_materialization(const Reader& reader,
             host[id.index] = true;
             registered[id.index] =
                 registered[id.index] || request.host_access == HostAccess::CudaTransfer;
+            map_allowed[id.index] = map_allowed[id.index] && request.allow_file_mapping;
         } else {
             if (request.device.type() != DeviceType::CUDA ||
                 (has_device && request.device != out.device) ||
                 request.host_access != HostAccess::CpuOnly)
                 throw ArtifactError("materialization requires one CUDA device");
-            out.device       = request.device;
-            has_device       = true;
-            device[id.index] = true;
+            out.device            = request.device;
+            has_device            = true;
+            device[id.index]      = true;
+            map_allowed[id.index] = false;
         }
     }
     LayoutBuilder host_layout, registered_layout, device_layout;
-    for (std::size_t i = 0; i < out.tensors.size(); ++i) {
+    LayoutBuilder resident_host_layout, resident_registered_layout;
+    const auto add_host_tensor = [&](std::size_t i, LayoutBuilder& layout,
+                                     std::vector<TensorPlacement>& placements) {
         const auto& tensor = out.tensors[i];
         const auto& g      = tensor.geometry;
-        if (host[i]) {
-            auto& layout = registered[i] ? registered_layout : host_layout;
-            auto& placements =
-                registered[i] ? out.registered_host_objects : out.ordinary_host_objects;
-            const auto region = tensor.whole_object
-                                    ? plan_host_tensor_region(layout, reader, *tensor.whole_object)
-                                    : layout.add(g.bytes, g.alignment, "selected Host tensor");
-            placements.push_back({{i}, region});
-            out.host_alignment =
-                std::max({out.host_alignment, static_cast<std::size_t>(g.alignment),
-                          static_cast<std::size_t>(kPayloadAlignment)});
+        const auto region  = tensor.whole_object
+                                 ? plan_host_tensor_region(layout, reader, *tensor.whole_object)
+                                 : layout.add(g.bytes, g.alignment, "selected Host tensor");
+        placements.push_back({{i}, region});
+        out.host_alignment =
+            std::max({out.host_alignment, static_cast<std::size_t>(g.alignment),
+                      static_cast<std::size_t>(kPayloadAlignment)});
+    };
+    constexpr std::size_t kMinimumMappedHostBytes = 16ULL << 20;
+    const auto try_mapped_host = [&](std::size_t i) -> std::optional<MappedHostPlacement> {
+        if (!host[i] || device[i] || !map_allowed[i]) return std::nullopt;
+        const auto& tensor = out.tensors[i];
+        const auto& g      = tensor.geometry;
+        if (g.bytes < kMinimumMappedHostBytes || !tensor.csf_slices.empty() ||
+            tensor.copies.size() != 1) {
+            return std::nullopt;
         }
-        if (device[i])
-            out.device_objects.push_back(
-                {{i}, device_layout.add(g.bytes, g.alignment, "device tensor")});
+        const auto& copy = tensor.copies.front();
+        if (copy.count != 1 || copy.source != 0 || copy.destination != 0 || copy.bytes != g.bytes) {
+            return std::nullopt;
+        }
+        const auto& source = reader.directory().tensor(copy.object);
+        const auto align   = std::max<std::size_t>(g.alignment, 1);
+        if (!reader.has_xinfer_chunks()) {
+            const auto segments = reader.segments(source.offset, g.bytes);
+            if (segments.size() != 1 || segments.front().destination_offset != 0 ||
+                segments.front().bytes != g.bytes) {
+                return std::nullopt;
+            }
+            if (segments.front().file_offset % align != 0) { return std::nullopt; }
+            return MappedHostPlacement{
+                {i}, segments.front().file_index, segments.front().file_offset, g.bytes,
+                registered[i]};
+        }
+        const auto& chunks = reader.directory().xinfer_chunks;
+        const auto found   = std::upper_bound(chunks.begin(), chunks.end(), source.offset,
+                                              [](std::uint64_t pos, const XinferChunk& c) {
+                                                return pos < c.logical_begin;
+                                            });
+        if (found == chunks.begin()) return std::nullopt;
+        std::size_t ci                  = static_cast<std::size_t>(found - chunks.begin() - 1);
+        std::uint64_t copied            = 0;
+        std::size_t mapped_file         = 0;
+        std::uint64_t mapped_offset     = 0;
+        std::uint64_t expected_next_off = 0;
+        bool first                      = true;
+        while (copied < g.bytes) {
+            if (ci >= chunks.size()) return std::nullopt;
+            const auto& c = chunks[ci];
+            if (c.compressed) return std::nullopt;
+            const auto local = source.offset + copied - c.logical_begin;
+            const auto avail = static_cast<std::uint64_t>(c.uncompressed_bytes) - local;
+            const auto count = std::min(g.bytes - copied, avail);
+            const auto off   = c.file_offset + local;
+            if (first) {
+                if (off % align != 0) return std::nullopt;
+                mapped_file       = c.file_index;
+                mapped_offset     = off;
+                expected_next_off = off + count;
+                first             = false;
+            } else {
+                if (c.file_index != mapped_file || off != expected_next_off) return std::nullopt;
+                expected_next_off += count;
+            }
+            copied += count;
+            ++ci;
+        }
+        if (first) return std::nullopt;
+        return MappedHostPlacement{{i}, mapped_file, mapped_offset, g.bytes, registered[i]};
+    };
+    std::vector<std::optional<MappedHostPlacement>> mapped(out.tensors.size());
+    for (std::size_t i = 0; i < out.tensors.size(); ++i) {
+        mapped[i] = try_mapped_host(i);
+        if (mapped[i]) {
+            out.mapped_host_objects.push_back(*mapped[i]);
+            out.mapped_host_bytes =
+                checked_add(out.mapped_host_bytes, mapped[i]->bytes, "mapped Host weights");
+        }
+    }
+    for (std::size_t i = 0; i < out.tensors.size(); ++i) {
+        if (host[i] && registered[i] && domains[i] == 0) {
+            add_host_tensor(i, registered_layout, out.registered_host_objects);
+            if (!mapped[i]) {
+                add_host_tensor(i, resident_registered_layout, out.resident_registered_host_objects);
+            }
+        }
     }
     if (!out.registered_host_objects.empty())
+        out.priority_registered_host_bytes = registered_layout.finish(kPayloadAlignment);
+    if (!out.resident_registered_host_objects.empty())
+        out.resident_priority_registered_host_bytes =
+            resident_registered_layout.finish(kPayloadAlignment);
+    for (std::size_t i = 0; i < out.tensors.size(); ++i) {
+        if (host[i] && !(registered[i] && domains[i] == 0)) {
+            if (registered[i]) {
+                add_host_tensor(i, registered_layout, out.registered_host_objects);
+                if (!mapped[i]) {
+                    add_host_tensor(i, resident_registered_layout,
+                                    out.resident_registered_host_objects);
+                }
+            } else {
+                add_host_tensor(i, host_layout, out.ordinary_host_objects);
+                if (!mapped[i]) {
+                    add_host_tensor(i, resident_host_layout, out.resident_ordinary_host_objects);
+                }
+            }
+        }
+        if (device[i]) {
+            const auto& g = out.tensors[i].geometry;
+            out.device_objects.push_back(
+                {{i}, device_layout.add(g.bytes, g.alignment, "device tensor")});
+        }
+    }
+    if (!out.registered_host_objects.empty()) {
         out.registered_host_bytes = registered_layout.finish(out.host_alignment);
-    LayoutBuilder host_storage;
+        out.priority_registered_host_bytes =
+            std::min(out.priority_registered_host_bytes, out.registered_host_bytes);
+    }
+    if (!out.resident_registered_host_objects.empty()) {
+        out.resident_registered_host_bytes = resident_registered_layout.finish(out.host_alignment);
+        out.resident_priority_registered_host_bytes = std::min(
+            out.resident_priority_registered_host_bytes, out.resident_registered_host_bytes);
+    }
+    LayoutBuilder host_storage, resident_host_storage;
     if (out.registered_host_bytes)
         (void)host_storage.add(out.registered_host_bytes, out.host_alignment,
                                "registered Host weights");
     if (host_layout.finish())
         (void)host_storage.add(host_layout.finish(), out.host_alignment, "ordinary Host weights");
-    out.host_capacity_bytes   = host_storage.finish();
-    out.device_capacity_bytes = device_layout.finish();
+    if (out.resident_registered_host_bytes)
+        (void)resident_host_storage.add(out.resident_registered_host_bytes, out.host_alignment,
+                                        "resident registered Host weights");
+    if (resident_host_layout.finish())
+        (void)resident_host_storage.add(resident_host_layout.finish(), out.host_alignment,
+                                        "resident ordinary Host weights");
+    out.host_capacity_bytes          = host_storage.finish();
+    out.resident_host_capacity_bytes = resident_host_storage.finish();
+    out.device_capacity_bytes        = device_layout.finish();
     return out;
 }
 

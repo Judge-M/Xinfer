@@ -1,6 +1,8 @@
 #pragma once
 
 #include "models/common/context/transfer.h"
+#include "models/common/moe/schedule.h"
+#include "models/inkling2/execution/parameters.h"
 #include "models/inkling2/program/planning.h"
 
 #include <initializer_list>
@@ -10,7 +12,7 @@ namespace ninfer::models::inkling2 {
 
 class Resources {
 public:
-    Resources(ExecutionPlan, DeviceContext&);
+    Resources(ExecutionPlan, DeviceContext&, const execution::Parameters* = nullptr);
     ~Resources();
     Resources(const Resources&)            = delete;
     Resources& operator=(const Resources&) = delete;
@@ -42,6 +44,7 @@ public:
     CacheViews main;
     std::optional<CacheViews> dspark;
     std::optional<models::vision::Storage> vision;
+    std::unique_ptr<moe::Schedule> experts;
     std::unique_ptr<context::ContextStorage> context;
     std::unique_ptr<context::ContextMigration> compute_actions, context_actions;
 };

@@ -75,12 +75,14 @@ void launch(const Tensor& x, const Weight& w, const Arguments& a, float* scratch
     if (ragged ? ragged_q8_staged(a.width) : operands.tokens <= kQ8StagedTokenLimit) {
         using S = Q8A16SlicedKMmaSchedule<32, 4, 1, 1, Q8ScaleAccess::Shared, Cache::ca, Cache::cg,
                                           Q8ActivationStage::PaddedZero, 4096>;
-        launch_q8_a16_sliced_k_mma<S>(operands, FloatOutput{scratch}, LinearIdentityEpilogue{},
-                                      stream);
+        launch_q8_a16_sliced_k_mma<S>(operands, FloatOutput{scratch, a.projection_features},
+                                      LinearIdentityEpilogue{}, stream);
         launch_staged_convolution(a, scratch, stream);
     } else {
-        const auto layout = ragged ? ragged_tiled_workspace(a.width, a.batch)
-                                   : tiled_workspace(a.width, a.batch, a.destination != nullptr);
+        const auto layout =
+            ragged ? ragged_tiled_workspace(a.width, a.batch, a.projection_features)
+                   : tiled_workspace(a.width, a.batch, a.destination != nullptr,
+                                     a.projection_features);
         TiledConvolution output{a, scratch,
                                 a.destination
                                     ? reinterpret_cast<__nv_bfloat16*>(scratch + layout.edge_words)
@@ -95,7 +97,7 @@ void launch(const Tensor& x, const Weight& w, const Arguments& a, float* scratch
             else
                 tiled<16, true, false, Ragged>(operands, output, stream);
             convolution_boundaries<kTiledTokens, float, int, Ragged>
-                <<<kProjectionFeatures / 128, 128, 0, stream>>>(output);
+                <<<a.projection_features / 128, 128, 0, stream>>>(output);
         };
         if (ragged)
             launch_tiled.template operator()<true>();

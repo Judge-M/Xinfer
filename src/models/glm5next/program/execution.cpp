@@ -146,15 +146,29 @@ void RankProgramImpl::forward() {
     for (std::size_t i = 0; i < rows.size(); ++i)
         f.result.rows[control ? f.control_row : i].processed += rows[i].ids.size();
     if (!f.sequence && f.tokens == 1) {
-        const bool sample = forward && forward->sample != SampleKind::None;
+        const bool sample         = forward && forward->sample != SampleKind::None;
+        const bool forced_control = forward && forward->kind == ForwardKind::Control;
         if (graphs && forward && forward->kind == ForwardKind::Ordinary) {
             f.graph_route =
                 resources.plan.decode_routes->select_route(f.physical.shape, shape.speculative, 0);
             const auto bucket =
                 ops::select_context_bucket(std::max(1U, f.batch.attention.max_visible_tokens));
-            (void)graphs->start_target(*f.graph_route, {.bucket = bucket, .head = sample});
+            if (graphs->start_target(*f.graph_route,
+                                     {.bucket        = bucket,
+                                      .head          = sample,
+                                      .active_tokens = active_tokens(f.batch)}) ==
+                models::TargetProgress::WaitingLayer) {
+                f.main_sample = sample;
+                f.phase       = ComputePhase::AwaitTargetGraph;
+                return;
+            }
+        } else if (resources.experts) {
+            begin_target(f.batch, false);
+            start_main_layers(f.batch, target_update(f.batch.tokens), f.hidden, std::nullopt, false,
+                              true, sample, forced_control);
+            return;
         } else {
-            execute_target(f.batch, sample, forward && forward->kind == ForwardKind::Control);
+            execute_target(f.batch, sample, forced_control);
         }
         f.head_ready = sample;
         if (sample) {
@@ -178,6 +192,11 @@ void RankProgramImpl::forward() {
         if (f.sequence) {
             const auto s = rows[0].states.at(parameters.profile->local.rank);
             update       = execution::SequenceUpdate{s.source, s.destination};
+        }
+        if (resources.experts) {
+            start_main_layers(f.batch, update, f.hidden, std::move(visual), false, false, false,
+                              false);
+            return;
         }
         main_forward(f.batch, update, f.hidden, std::move(visual));
         if (parameters.mtp)
@@ -220,6 +239,11 @@ void RankProgramImpl::forward_packed_prefill(const ForwardWork& work) {
         f.hidden        = resources.tensor(frame.prefill_hidden).slice(1, 0, f.tokens);
         f.timed_prefill = prefill_timer.has_value();
         if (f.timed_prefill) prefill_timer->start();
+        if (resources.experts) {
+            start_main_layers(f.batch, packed.update, f.hidden, std::nullopt, true, false, false,
+                              false);
+            return;
+        }
         main_forward(f.batch, packed.update, f.hidden);
         if (parameters.mtp) align_packed_history(f.batch, packed, f.hidden);
         if (parameters.draft) append_packed_dflash_context(f.batch, packed.update.ragged);
@@ -243,8 +267,21 @@ void RankProgramImpl::forward_packed_prefill(const ForwardWork& work) {
     }
 }
 
+std::int32_t RankProgramImpl::active_tokens(const execution::BatchView& call) const noexcept {
+    if (!compute) return std::int32_t(call.tokens * call.rows);
+    const auto& f = *compute;
+    if (f.sequence || f.packed) return std::int32_t(call.tokens * call.rows);
+    if (const auto* spec = std::get_if<SpeculativeWork>(&f.request.work.operation)) {
+        std::int32_t total = 0;
+        for (const auto logical : f.physical.members)
+            total += static_cast<std::int32_t>(spec->draft_extents[logical] + 1);
+        return std::max<std::int32_t>(1, total);
+    }
+    return std::max<std::int32_t>(1, static_cast<std::int32_t>(f.physical.members.size()));
+}
+
 execution::TextRun RankProgramImpl::text_run(const execution::BatchView& call,
-                                             execution::StateUpdate update) {
+                                             execution::StateUpdate update, bool with_experts) {
     const auto& io     = frame;
     const auto records = [&](const TensorRegion& region) {
         return std::holds_alternative<execution::RecordWindow>(update)
@@ -257,8 +294,134 @@ execution::TextRun RankProgramImpl::text_run(const execution::BatchView& call,
          records(io.main_records.raw_gates), parallel ? &*parallel : nullptr,
          parameters.draft
              ? draft_features(call, std::holds_alternative<execution::PackedPrefillUpdate>(update))
-             : Tensor{}},
+             : Tensor{},
+         with_experts ? resources.experts.get() : nullptr, active_tokens(call)},
         call, update, cuda);
+}
+
+void RankProgramImpl::start_main_layers(const execution::BatchView& call,
+                                        execution::StateUpdate update, Tensor hidden,
+                                        std::optional<models::vision::EmbeddingView> visual,
+                                        bool packed, bool target, bool sample,
+                                        bool forced_control) {
+    auto& f               = *compute;
+    f.main_run            = std::make_unique<execution::TextRun>(text_run(call, update));
+    f.main_layer          = 0;
+    f.main_mixer_done     = false;
+    f.main_packed         = packed;
+    f.main_target         = target;
+    f.main_sample         = sample;
+    f.main_forced_control = forced_control;
+    const auto& p         = *parameters.profile;
+    const auto& columns   = f.main_run->columns();
+    f.main_output =
+        columns.split()
+            ? resources.tensor(frame.prefill_hidden).slice(1, 0, columns.padded)
+            : hidden.view({dimension(p.config.text.hidden), columns.columns});
+    f.main_run->stem(std::move(visual));
+    f.phase = ComputePhase::MainLayers;
+    advance_main_layers();
+}
+
+void RankProgramImpl::advance_main_layers() {
+    auto& f = *compute;
+    while (f.main_layer < parameters.text.layers.size()) {
+        const auto i = f.main_layer;
+        nvtx::ScopedRange range(nvtx::Name::TextLayer, nvtx::Category::Runtime, i);
+        if (!f.main_mixer_done) {
+            if (!f.main_run->prepare_layer(i)) return;
+            f.main_run->local_mixer(i);
+            f.main_run->finish_mixer(i);
+            f.main_mixer_done = true;
+        }
+        if (!f.main_run->advance_ffn(i)) return;
+        f.main_run->finish_layer(i);
+        f.main_mixer_done = false;
+        ++f.main_layer;
+    }
+    after_main_layers();
+}
+
+void RankProgramImpl::after_main_layers() {
+    auto& f = *compute;
+    f.main_run->finish(f.main_output);
+    f.main_run.reset();
+    if (f.main_target) {
+        const auto w = f.batch.tokens;
+        if (w == 1 && (f.main_forced_control || !frame.speculative)) {
+            if (parameters.mtp) align_history(f.batch, f.hidden, 1);
+            if (parameters.draft) append_dflash_context(f.batch, f.batch.valid_columns, {0, 1});
+            ops::scatter(f.hidden.view({f.hidden.ne[0], f.batch.rows}),
+                         resources.states.hidden(f.batch.destination_offsets), f.batch.live_rows,
+                         cuda);
+        }
+        if (f.main_sample)
+            project_head(f.hidden.view({f.hidden.ne[0], f.batch.tokens * f.batch.rows}));
+        timer.end_target();
+        f.head_ready = f.main_sample;
+        if (f.main_sample || std::holds_alternative<SpeculativeWork>(f.request.work.operation)) {
+            f.phase = ComputePhase::Decision;
+            decide();
+        } else {
+            timer.record_result();
+            compute_done.record(cuda.stream());
+            f.phase = ComputePhase::AwaitForward;
+        }
+        return;
+    }
+    const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
+    if (f.main_packed) {
+        const auto& packed  = *f.packed;
+        const auto& layout  = *frame.packed_prefill;
+        const int h         = dimension(parameters.profile->config.text.hidden);
+        if (parameters.mtp) align_packed_history(f.batch, packed, f.hidden);
+        if (parameters.draft) append_packed_dflash_context(f.batch, packed.update.ragged);
+        ops::scatter_ragged_last_columns(f.hidden, packed.update.ragged,
+                                         resources.states.hidden(f.batch.destination_offsets),
+                                         cuda);
+        if (f.timed_prefill) prefill_timer->record_stop();
+        const int sampled = extent(packed.sampled_members.size());
+        if (sampled) {
+            f.sampled_hidden = resources.packed(frame.pending_hidden, {h, sampled});
+            ops::gather(resources.states.hidden(row(layout.sampled_offsets, sampled)),
+                        row(frame.rows.live_rows, sampled), f.sampled_hidden, cuda);
+            f.phase = ComputePhase::Decision;
+            decide();
+        } else {
+            timer.record_result();
+            compute_done.record(cuda.stream());
+            f.phase = ComputePhase::AwaitForward;
+        }
+        return;
+    }
+    const auto rows = f.window ? std::span<const WorkRow>(&*f.window, 1)
+                               : work_rows(f.request.work);
+    if (parameters.mtp)
+        align_history(
+            f.batch, f.hidden,
+            std::max(1U, f.tokens - (rows.size() == 1 && !rows[0].main_frontier ? 1 : 0)));
+    if (parameters.draft)
+        append_dflash_context(f.batch, f.batch.valid_columns, {f.tokens, f.tokens});
+    if (f.sequence) {
+        auto last         = f.hidden.slice(1, f.tokens - 1, 1);
+        const auto offset = rows[0].states.at(parameters.profile->local.rank).destination;
+        auto destination =
+            resources.states.image(rows[0].attention_rank == parameters.profile->local.rank)
+                .tensor(resources.plan.state.hidden, offset);
+        copy_bytes_async({destination.data, destination.bytes(), cuda.device()},
+                         {last.data, last.bytes(), cuda.device()}, cuda);
+    } else
+        ops::scatter(f.hidden, resources.states.hidden(f.batch.destination_offsets),
+                     f.batch.live_rows, cuda);
+    if (f.timed_prefill) prefill_timer->record_stop();
+    if (forward && forward->sample != SampleKind::None) {
+        f.phase = ComputePhase::Decision;
+        decide();
+    } else {
+        timer.record_result();
+        compute_done.record(cuda.stream());
+        f.phase = ComputePhase::AwaitForward;
+    }
 }
 
 void RankProgramImpl::main_forward(const execution::BatchView& call, execution::StateUpdate update,
@@ -269,9 +432,10 @@ void RankProgramImpl::main_forward(const execution::BatchView& call, execution::
     run.stem(std::move(visual));
     for (std::uint32_t i = 0; i < parameters.text.layers.size(); ++i) {
         nvtx::ScopedRange range(nvtx::Name::TextLayer, nvtx::Category::Runtime, i);
+        while (!run.prepare_layer(i)) {}
         run.local_mixer(i, submit);
         run.finish_mixer(i);
-        run.ffn(i);
+        while (!run.advance_ffn(i)) {}
         run.finish_layer(i);
     }
     const auto& p       = *parameters.profile;
@@ -420,6 +584,28 @@ void RankProgramImpl::advance_compute() {
             prepare_speculative();
         else
             forward();
+        break;
+    case ComputePhase::MainLayers:
+        advance_main_layers();
+        break;
+    case ComputePhase::AwaitTargetGraph:
+        if (graphs->target(*f.graph_route).poll() == models::TargetProgress::Complete) {
+            if (std::holds_alternative<SpeculativeWork>(f.request.work.operation)) {
+                f.head_ready = true;
+                f.phase      = ComputePhase::Decision;
+                decide();
+            } else {
+                f.head_ready = f.main_sample;
+                if (f.main_sample) {
+                    f.phase = ComputePhase::Decision;
+                    decide();
+                } else {
+                    timer.record_result();
+                    compute_done.record(cuda.stream());
+                    f.phase = ComputePhase::AwaitForward;
+                }
+            }
+        }
         break;
     case ComputePhase::AwaitForward:
         if (compute_done.ready()) finish_forward();

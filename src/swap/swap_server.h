@@ -100,6 +100,8 @@ private:
     void handle_swap_status(const httplib::Request& req, httplib::Response& res);
     void handle_swap_load(const httplib::Request& req, httplib::Response& res);
     void handle_swap_unload(const httplib::Request& req, httplib::Response& res);
+    void handle_mcp_info(const httplib::Request& req, httplib::Response& res);
+    void handle_connect_check(const httplib::Request& req, httplib::Response& res);
     void handle_swap_upsert_model(const httplib::Request& req, httplib::Response& res);
     void handle_swap_delete_model(const httplib::Request& req, httplib::Response& res);
     void handle_hardware(const httplib::Request& req, httplib::Response& res);

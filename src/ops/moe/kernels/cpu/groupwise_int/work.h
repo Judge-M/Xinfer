@@ -76,6 +76,7 @@ struct Work {
 
 void prepare_chunk(Work&, int token_begin, int columns) noexcept;
 extern const Kernel avx2;
+extern const Kernel avx_vnni;
 extern const Kernel avx512;
 extern const Kernel avx512_bf16;
 std::size_t capacity(int tokens, int token_block);

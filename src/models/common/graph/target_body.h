@@ -76,6 +76,7 @@ struct OffloadedLayerCapture {
     ReadoutCapture mixer;
     moe::GpuBody gpu;
     GraphBody feature;
+    const moe::Parameters* parameters = nullptr;
 };
 
 struct InterLayerHookCapture {

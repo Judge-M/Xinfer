@@ -12,7 +12,7 @@ target_sources(ninfer_ops PRIVATE
 
 target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/${NINFER_TARGET}/select.cpp")
 
-if(NINFER_TARGET STREQUAL "dgx_spark")
+if(NINFER_TARGET STREQUAL "dgx_spark" OR NINFER_TARGET STREQUAL "rtx5090")
   target_sources(ninfer_ops_non_rdc PRIVATE "${CMAKE_CURRENT_LIST_DIR}/dgx_spark/input_conv.cu")
   target_sources(ninfer_ops_non_rdc PRIVATE "${CMAKE_CURRENT_LIST_DIR}/dgx_spark/mxfp8_input_conv.cu")
 else()

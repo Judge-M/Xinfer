@@ -245,20 +245,36 @@ MaterializedArtifact& MaterializedArtifact::operator=(MaterializedArtifact&& oth
     return *this;
 }
 
-CudaHostView MaterializedArtifact::host_transfer_view(ObjectHandle handle) const {
-    const auto& parent    = host_parent(handle);
+CudaHostView MaterializedArtifact::host_transfer_view(StorageId id) const {
+    const auto& backing   = parent(id, Device::cpu());
     const auto registered = host_registration_.view();
     if (registered.host.bytes) {
-        const auto offset =
-            static_cast<std::size_t>(parent.data - static_cast<const std::byte*>(registered.host.data));
-        if (offset >= registered.host.bytes) { return {}; }
-        return registered.subspan(offset, parent.geometry.bytes);
+        const auto offset = static_cast<std::size_t>(
+            backing.data - static_cast<const std::byte*>(registered.host.data));
+        if (offset < registered.host.bytes &&
+            backing.geometry.bytes <= registered.host.bytes - offset) {
+            return registered.subspan(offset, backing.geometry.bytes);
+        }
     }
-    if (!transfer_host_bytes_ || !transfer_device_) { return {}; }
+    if (!transfer_device_) { return {}; }
+    if (tensors_.at(id.index).mapped_host_transfer) {
+        return {{backing.data, backing.geometry.bytes, Device::cpu(), false},
+                nullptr,
+                *transfer_device_};
+    }
+    if (!transfer_host_bytes_) { return {}; }
     const auto offset =
-        static_cast<std::size_t>(parent.data - static_cast<const std::byte*>(host_storage_.data()));
+        static_cast<std::size_t>(backing.data - static_cast<const std::byte*>(host_storage_.data()));
     if (offset >= transfer_host_bytes_) { return {}; }
-    return {{parent.data, parent.geometry.bytes, Device::cpu(), false}, nullptr, *transfer_device_};
+    return {{backing.data, backing.geometry.bytes, Device::cpu(), false},
+            nullptr,
+            *transfer_device_};
+}
+
+CudaHostView MaterializedArtifact::host_transfer_view(ObjectHandle handle) const {
+    if (handle.index >= object_storage_.size() || !object_storage_[handle.index])
+        throw ArtifactError("object has no Host weight backing");
+    return host_transfer_view(*object_storage_[handle.index]);
 }
 
 const WeightParent& MaterializedArtifact::device_parent(ObjectHandle handle) const {
@@ -315,8 +331,8 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     const StartupObserver no_observer;
     const auto& observer = startup_observer ? *startup_observer : no_observer;
     std::uint64_t total  = 0;
-    for (const auto* placements :
-         {&plan.device_objects, &plan.ordinary_host_objects, &plan.registered_host_objects}) {
+    for (const auto* placements : {&plan.device_objects, &plan.resident_ordinary_host_objects,
+                                   &plan.resident_registered_host_objects}) {
         for (const auto& placement : *placements) {
             const auto& tensor = plan.tensors.at(placement.storage.index);
             for (const auto& copy : tensor.copies)
@@ -335,33 +351,55 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     out.stats_.file_bytes = reader.file_bytes();
     out.stats_.read_bytes = checked_add(plan.resources.read_bytes, plan.preparation_read_bytes,
                                         "prepared payload reads");
-    out.stats_.owned_value_bytes     = plan.resources.owned_value_bytes;
-    out.stats_.device_capacity_bytes = plan.device_capacity_bytes;
-    out.stats_.host_capacity_bytes   = plan.host_capacity_bytes;
-    out.stats_.device_object_count   = plan.device_objects.size();
-    out.stats_.host_object_count     = plan.ordinary_host_objects.size() +
+    out.stats_.owned_value_bytes            = plan.resources.owned_value_bytes;
+    out.stats_.device_capacity_bytes        = plan.device_capacity_bytes;
+    out.stats_.host_capacity_bytes          = plan.host_capacity_bytes;
+    out.stats_.resident_host_capacity_bytes = plan.resident_host_capacity_bytes;
+    out.stats_.mapped_host_bytes            = plan.mapped_host_bytes;
+    out.stats_.device_object_count          = plan.device_objects.size();
+    out.stats_.host_object_count            = plan.ordinary_host_objects.size() +
                                    plan.registered_host_objects.size() +
                                    plan.resources.objects.size();
-    out.host_storage_ = HostBuffer(plan.host_capacity_bytes, plan.host_alignment);
+    out.host_storage_ = HostBuffer(plan.resident_host_capacity_bytes, plan.host_alignment);
     if (cuda) { out.device_storage_ = DeviceBuffer(plan.device, plan.device_capacity_bytes); }
     populate_host_pages(out.host_storage_.span());
-    if (plan.registered_host_bytes) {
-        out.transfer_device_     = execution->device();
-        out.transfer_host_bytes_ = plan.registered_host_bytes;
-        try {
-            // Pin the populated destination before direct I/O, keeping page faults out of reads.
-            const auto registration_start = std::chrono::steady_clock::now();
-            out.host_registration_        = CudaHostRegistration(
-                out.host_storage_.span().subspan(0, plan.registered_host_bytes), execution->device());
-            out.stats_.registered_host_bytes = plan.registered_host_bytes;
-            out.stats_.host_registration_seconds =
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - registration_start)
-                    .count();
-        } catch (const std::exception&) {
-            // Windows WDDM caps total locked host memory; ExpertCache stages unpinned banks via
-            // bounded per-slot pinned buffers when whole-bank registration is unavailable.
-            out.host_registration_           = {};
-            out.stats_.registered_host_bytes = 0;
+    if (cuda && (plan.resident_registered_host_bytes || !plan.mapped_host_objects.empty())) {
+        out.transfer_device_ = execution->device();
+    }
+    if (plan.resident_registered_host_bytes) {
+        out.transfer_host_bytes_ = plan.resident_registered_host_bytes;
+        const auto register_prefix = [&](std::size_t bytes) {
+            if (!bytes) return false;
+            try {
+                // Pin the populated destination before direct I/O, keeping page faults out of reads.
+                const auto registration_start = std::chrono::steady_clock::now();
+                out.host_registration_        = CudaHostRegistration(
+                    out.host_storage_.span().subspan(0, bytes), execution->device());
+                out.stats_.registered_host_bytes = bytes;
+                out.stats_.host_registration_seconds =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                  registration_start)
+                        .count();
+                return true;
+            } catch (const std::exception&) {
+                out.host_registration_           = {};
+                out.stats_.registered_host_bytes = 0;
+                return false;
+            }
+        };
+        bool register_all = true;
+#ifdef _WIN32
+        // Windows WDDM rejects locking more than ~half of available RAM and can exhaust WDDM
+        // quota for subsequent DirectStorage/pinned allocations even when cudaHostRegister fails.
+        const auto avail_host = device_memory_snapshot(execution->device()).system_available_bytes;
+        register_all = avail_host && plan.resident_registered_host_bytes <= avail_host / 2;
+#endif
+        if (!register_all || !register_prefix(plan.resident_registered_host_bytes)) {
+            if (plan.resident_priority_registered_host_bytes &&
+                plan.resident_priority_registered_host_bytes <
+                    plan.resident_registered_host_bytes) {
+                (void)register_prefix(plan.resident_priority_registered_host_bytes);
+            }
         }
     }
     for (auto& resource : plan.resources.objects) {
@@ -408,15 +446,48 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             throw ArtifactError("weight backing capacity differs from placements");
         }
     };
-    place(plan.registered_host_objects,
-          out.host_storage_.span().subspan(0, plan.registered_host_bytes), false,
+    place(plan.resident_registered_host_objects,
+          out.host_storage_.span().subspan(0, plan.resident_registered_host_bytes), false,
           plan.host_alignment);
-    place(plan.ordinary_host_objects, out.host_storage_.span().subspan(plan.registered_host_bytes),
-          false);
+    place(plan.resident_ordinary_host_objects,
+          out.host_storage_.span().subspan(plan.resident_registered_host_bytes), false);
     place(plan.device_objects, out.device_storage_.span(), true);
+    std::vector<bool> mapped_host(out.tensors_.size());
+    if (!plan.mapped_host_objects.empty()) {
+        out.mapped_files_.resize(reader.directory().files.size());
+        for (const auto& m : plan.mapped_host_objects) {
+            if (!out.mapped_files_[m.file_index].bytes()) {
+                out.mapped_files_[m.file_index] =
+                    io::MappedFile(reader.open_file(m.file_index, io::ReadMode::Buffered).path());
+            }
+            const auto& file = out.mapped_files_[m.file_index];
+            if (m.file_offset > file.bytes() || m.bytes > file.bytes() - m.file_offset) {
+                throw ArtifactError("mapped host object exceeds file length");
+            }
+            auto& object       = out.tensors_.at(m.storage.index);
+            const auto& tensor = plan.tensors.at(m.storage.index);
+            const auto& g      = tensor.geometry;
+            if (object.host) { throw ArtifactError("duplicate tensor placement"); }
+            const auto* base             = file.data() + m.file_offset;
+            object.host                  = WeightParent{g, Device::cpu(), base, {}};
+            object.mapped_host_transfer  = m.cuda_transfer;
+            mapped_host[m.storage.index] = true;
+            out.stats_.retained_host_bytes += g.bytes;
+            if (g.matrix_scale_count) {
+                object.matrix_scales.resize(g.matrix_scale_count);
+                const auto scale_bytes = std::as_writable_bytes(std::span(object.matrix_scales));
+                if (g.matrix_scale_offset > g.bytes ||
+                    scale_bytes.size() > g.bytes - g.matrix_scale_offset) {
+                    throw ArtifactError("mapped matrix scales exceed object bounds");
+                }
+                std::memcpy(scale_bytes.data(), base + g.matrix_scale_offset, scale_bytes.size());
+            }
+        }
+    }
     const bool xinfer_chunked = reader.has_xinfer_chunks();
     std::vector<CopyRange> ranges;
     for (std::size_t i = 0; i < out.tensors_.size(); ++i) {
+        if (mapped_host[i]) continue;
         auto& object       = out.tensors_[i];
         const auto& tensor = plan.tensors[i];
         object.matrix_scales.resize(tensor.geometry.matrix_scale_count);

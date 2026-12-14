@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/startup.h"
 #include "models/common/graph_preparation.h"
 #include "models/inkling2/execution/parameters.h"
 #include "models/inkling2/program/resources.h"
@@ -38,10 +39,25 @@ public:
     [[nodiscard]] MemorySpan input_storage();
     [[nodiscard]] RankMemoryUsage observe_resources() const;
     [[nodiscard]] RankMemoryBudget resource_budget() const;
+    [[nodiscard]] std::optional<GraphMemorySummary> graph_memory_observation() const {
+        return resource_budget().graphs;
+    }
     void reset_measurement_peaks() noexcept;
+    std::size_t adjust_vram_budget(std::size_t target_bytes);
 
 private:
     std::unique_ptr<detail::RankProgramImpl> impl_;
 };
+
+[[nodiscard]] inline std::unique_ptr<RankProgram>
+create_rank_program(const execution::Parameters& parameters, ExecutionPlan&& plan,
+                    DeviceContext& device, const StartupObserver& = {},
+                    std::optional<GraphPreparationMode> graph_mode = std::nullopt) {
+    const bool use_graphs = plan.use_cuda_graph;
+    auto resources        = std::make_unique<Resources>(std::move(plan), device, &parameters);
+    auto program          = std::make_unique<RankProgram>(parameters, std::move(resources), device);
+    if (use_graphs && graph_mode) (void)program->prepare_execution(*graph_mode);
+    return program;
+}
 
 } // namespace ninfer::models::inkling2

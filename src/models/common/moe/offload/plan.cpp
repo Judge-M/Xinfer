@@ -1,3 +1,4 @@
+#include "models/common/moe/hot_expert_profile.h"
 #include "models/common/moe/offload/plan.h"
 
 #include <algorithm>
@@ -32,9 +33,10 @@ void size_resources(Plan& plan, std::int32_t max_tokens,
                 layer.hybrid_physical_tokens =
                     std::max(layer.hybrid_physical_tokens, geometry.physical_tokens);
         }
-        plan.bridge.include(describe_execution(layer.spec.profile, ops::ExpertSubsetKind::MaskOnes,
-                                               layer.spec.epilogue, 1,
-                                               layer.hybrid_physical_tokens));
+        plan.bridge.include(describe_execution(
+            layer.spec.profile, ops::ExpertSubsetKind::MaskOnes, layer.spec.epilogue, 1,
+            layer.hybrid_physical_tokens,
+            layer.spec.sigmoid_routing ? &*layer.spec.sigmoid_routing : nullptr));
         masks += std::size_t(layer.spec.profile.routed.experts) * sizeof(std::int32_t);
     }
     plan.device_bytes = masks + plan.bridge.device_frame_bytes + plan.cache.config.capacity_bytes +
@@ -225,7 +227,8 @@ bool plan_cache(Plan& plan) {
     return true;
 }
 
-Plan describe_plan(std::span<const ExpertBankCacheSpec> banks, std::span<const LayerSpec> layers) {
+Plan describe_plan(std::span<const ExpertBankCacheSpec> banks, std::span<const LayerSpec> layers,
+                   std::span<const ExpertBankId> traversal) {
     Plan out;
     out.cache = describe_expert_cache(banks, {});
     out.layer_indices_.assign(banks.size(), SIZE_MAX);
@@ -246,6 +249,13 @@ Plan describe_plan(std::span<const ExpertBankCacheSpec> banks, std::span<const L
         out.layer_indices_[spec.bank.index] = out.layers.size();
         out.layers.push_back({spec, spec.hybrid.max_tokens});
     }
+    if (traversal.empty()) {
+        out.traversal.resize(out.layers.size());
+        std::iota(out.traversal.begin(), out.traversal.end(), std::size_t{0});
+    } else {
+        out.traversal.reserve(traversal.size());
+        for (const auto bank : traversal) { out.traversal.push_back(out.layer_index(bank)); }
+    }
     return out;
 }
 
@@ -260,12 +270,50 @@ const LayerPlan& Plan::layer(ExpertBankId bank) const { return layers[layer_inde
 std::optional<Plan> resolve_plan(Plan out, std::span<const ExpertBankCacheSpec> specs,
                                  std::size_t available, std::int32_t max_tokens,
                                  std::span<const TokenGeometry> geometries,
-                                 const CpuTopology& topology, std::uint32_t requested_workers) {
-    const auto order = cpu_worker_order(topology.info());
-    if (order.empty()) throw std::runtime_error("no CPU available for MoE execution");
-    const auto workers       = requested_workers ? requested_workers
-                                                 : static_cast<std::uint32_t>(std::min<std::size_t>(
-                                                 16, std::max<std::size_t>(1, order.size() - 1)));
+                                 const CpuTopology& topology, std::uint32_t requested_workers,
+                                 std::span<const std::uint32_t> requested_cores,
+                                 const ScheduleRuntimeOptions& runtime) {
+    const auto all_order  = cpu_worker_order(topology.info());
+    if (all_order.empty()) throw std::runtime_error("no CPU available for MoE execution");
+    const auto pool_order = exclude_core_zero(all_order, topology.info());
+
+    CpuTeamPlan selected_team;
+    CpuAffinity reserved_caller;
+    if (!requested_cores.empty()) {
+        validate_cpu_affinity(topology.info(), requested_cores);
+        const std::uint32_t cap = static_cast<std::uint32_t>(requested_cores.size());
+        const auto count        = requested_workers ? std::min(requested_workers, cap) : cap;
+        selected_team.worker_cpus.assign(requested_cores.begin(), requested_cores.begin() + count);
+        for (auto it = pool_order.rbegin(); it != pool_order.rend(); ++it) {
+            if (std::find(selected_team.worker_cpus.begin(), selected_team.worker_cpus.end(),
+                          *it) == selected_team.worker_cpus.end()) {
+                reserved_caller = {*it};
+                break;
+            }
+        }
+    } else {
+        const auto count =
+            requested_workers
+                ? requested_workers
+                : static_cast<std::uint32_t>(std::min<std::size_t>(16, pool_order.size()));
+        if (count <= pool_order.size()) {
+            selected_team.worker_cpus.assign(pool_order.begin(), pool_order.begin() + count);
+            if (count < pool_order.size()) {
+                reserved_caller = {pool_order[count]};
+            } else if (pool_order.size() < all_order.size()) {
+                for (const auto cpu : all_order) {
+                    if (std::find(pool_order.begin(), pool_order.end(), cpu) == pool_order.end()) {
+                        reserved_caller = {cpu};
+                        break;
+                    }
+                }
+            }
+        } else {
+            selected_team = plan_cpu_team(topology.info(), count);
+            if (count < all_order.size()) reserved_caller = {all_order[count]};
+        }
+    }
+    const auto workers       = static_cast<std::uint32_t>(selected_team.worker_cpus.size());
     std::size_t largest_bank = 0;
     for (auto& layer : out.layers) {
         if (!layer.spec.profile.routed.experts) continue;
@@ -277,18 +325,41 @@ std::optional<Plan> resolve_plan(Plan out, std::span<const ExpertBankCacheSpec> 
     if (!largest_bank || out.device_bytes > available ||
         available - out.device_bytes < largest_bank)
         return std::nullopt;
+    out.runtime = runtime;
+    if (out.runtime.expert_profile_enabled) {
+        if (out.runtime.expert_profile_path.empty()) {
+            out.runtime.expert_profile_path = default_expert_profile_path(out.runtime.artifact_id);
+        }
+        HotExpertProfile profile(out.runtime.expert_profile_path, out.runtime.artifact_id);
+        for (const auto& layer : out.layers) {
+            if (layer.spec.profile.routed.experts > 0) {
+                profile.register_layer(layer.spec.bank, layer.spec.profile.routed.experts);
+            }
+        }
+        if (profile.load()) {
+            for (auto& layer : out.layers) {
+                (void)profile.apply_priority(layer.spec.bank, layer.spec.priority);
+            }
+        }
+    } else {
+        out.runtime.expert_profile_path.clear();
+    }
+
     ExpertCacheConfig config;
     config.capacity_bytes = (available - out.device_bytes) / 256 * 256;
-    config.upload_slots   = std::max<std::uint32_t>(
+    config.elastic_vram   = out.runtime.elastic_vram;
+    if (config.elastic_vram) { config.elastic_segment_bytes = 64ULL << 20; }
+    config.upload_slots = std::max<std::uint32_t>(
         3, static_cast<std::uint32_t>((2 * largest_bank + config.max_batch_bytes - 1) /
                                         config.max_batch_bytes) +
                2);
-    config.max_in_flight_uses = static_cast<std::uint32_t>(out.layers.size() + 8);
+    config.max_in_flight_uses =
+        static_cast<std::uint32_t>(std::max(out.layers.size(), out.traversal.size()) + 8);
     out.cache                 = describe_expert_cache(specs, config);
     if (!plan_cache(out)) return std::nullopt;
     size_resources(out, max_tokens, geometries);
-    out.team = plan_cpu_team(topology.info(), workers);
-    if (workers < order.size()) out.caller_cpus = {order[workers]};
+    out.team        = std::move(selected_team);
+    out.caller_cpus = std::move(reserved_caller);
     return out;
 }
 

@@ -1,3 +1,4 @@
+#include "core/cpu/system.h"
 #include "product/logging/logging.h"
 #include "swap/swap_config.h"
 #include "swap/swap_server.h"
@@ -42,6 +43,7 @@ void print_usage() {
 } // namespace
 
 int main(int argc, char** argv) {
+    (void)ninfer::exempt_process_from_power_throttling();
     xinfer::swap::SwapConfig config;
     std::filesystem::path config_path;
     std::string host_override;

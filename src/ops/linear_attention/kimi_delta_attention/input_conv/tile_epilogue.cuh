@@ -15,8 +15,9 @@ struct TiledConvolution {
 template <class ConvWeight = float>
 __device__ inline void write_convolution(const Arguments& a, int channel, std::int64_t column,
                                          float h0, float h1, float h2, float current) {
-    store_output_column(a, channel, column,
-                        convolution<ConvWeight>(a.weights, channel, h0, h1, h2, current));
+    store_output_column(
+        a, channel, column,
+        convolution<ConvWeight>(a.weights, a.projection_features, channel, h0, h1, h2, current));
 }
 
 template <bool Ragged, class Column>
@@ -107,27 +108,25 @@ struct ConvolutionEpilogue {
                     t = column % a.width;
                     n = a.valid ? a.valid[b] : a.width;
                 }
-                auto* dst = c < kInputFeatures ? a.q : c < 2 * kInputFeatures ? a.k : a.v;
+                const int proj = a.projection_features;
+                const int feat = output_width(a);
+                auto* dst      = c < feat ? a.q : c < 2 * feat ? a.k : a.v;
                 if (t >= n) {
-                    dst[std::int64_t(column) * kInputFeatures + c % kInputFeatures] =
-                        __float2bfloat16_rn(0.f);
+                    dst[std::int64_t(column) * feat + c % feat] = __float2bfloat16_rn(0.f);
                     continue;
                 }
                 const float current = *at(r, local);
                 if (a.records)
-                    a.records[std::int64_t(column) * kProjectionFeatures + c] =
-                        __float2bfloat16_rn(current);
+                    a.records[std::int64_t(column) * proj + c] = __float2bfloat16_rn(current);
                 if constexpr (!SingleTile && !WholeWindows) {
                     if (local < 3 || local >= Block - 3) {
-                        const int edge  = local < 3 ? local : 3 + local - (Block - 3);
-                        output.edges[(std::int64_t(global_begin / Block) * 6 + edge) *
-                                         kProjectionFeatures +
-                                     c] = current;
+                        const int edge = local < 3 ? local : 3 + local - (Block - 3);
+                        output.edges[(std::int64_t(global_begin / Block) * 6 + edge) * proj + c] =
+                            current;
                     }
                     if (output.tail && t >= n - 3)
-                        output.tail[tail_column<Ragged>(a, column, b, t - (n - 3)) *
-                                        kProjectionFeatures +
-                                    c] = __float2bfloat16_rn(current);
+                        output.tail[tail_column<Ragged>(a, column, b, t - (n - 3)) * proj + c] =
+                            __float2bfloat16_rn(current);
                     if (local < 3) continue;
                 }
                 float h[3];
@@ -135,7 +134,7 @@ struct ConvolutionEpilogue {
                 for (int j = 0; j < 3; j++) {
                     const int p = t - 3 + j;
                     h[j]        = p < 0 ? __bfloat162float(a.source[a.source_offsets[b] / 2 +
-                                                             (p + 3LL) * kProjectionFeatures + c])
+                                                             (p + 3LL) * proj + c])
                                         : *at(r, local - 3 + j);
                 }
                 write_convolution<ConvWeight>(a, c, column, h[0], h[1], h[2], current);
@@ -143,6 +142,7 @@ struct ConvolutionEpilogue {
             if constexpr (SingleTile || WholeWindows) {
                 // Every old-history reader retires before this channel publishes its tail.
                 __syncthreads();
+                const int proj = a.projection_features;
                 if (a.destination && tid < 64) {
                     const int c             = row_begin + first + tid;
                     const int first_request = global_begin / a.width;
@@ -156,13 +156,13 @@ struct ConvolutionEpilogue {
                         for (int j = 0; j < 3; ++j) {
                             const int t = n - 3 + j;
                             history[j]  = t < 0 ? a.source[a.source_offsets[b] / 2 +
-                                                          (t + 3LL) * kProjectionFeatures + c]
+                                                          (t + 3LL) * proj + c]
                                                 : __float2bfloat16_rn(*at(tid, i * a.width + t));
                         }
 #pragma unroll
                         for (int j = 0; j < 3; ++j)
-                            a.destination[a.destination_offsets[b] / 2 +
-                                          std::int64_t(j) * kProjectionFeatures + c] = history[j];
+                            a.destination[a.destination_offsets[b] / 2 + std::int64_t(j) * proj +
+                                          c] = history[j];
                     }
                 }
             }
@@ -172,9 +172,10 @@ struct ConvolutionEpilogue {
 
 template <int Block, class ConvWeight = float, class Column = int, bool Ragged = false>
 __global__ void convolution_boundaries(TiledConvolution output) {
-    const auto& a = output.args;
-    const int c   = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= kProjectionFeatures) return;
+    const auto& a  = output.args;
+    const int proj = a.projection_features;
+    const int c    = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= proj) return;
     const Column total = Ragged ? a.width : Column(a.width) * a.batch;
     const auto tiles   = total / Block + (total % Block != 0);
     // All old-tail readers for one channel finish before the same channel's
@@ -193,11 +194,11 @@ __global__ void convolution_boundaries(TiledConvolution output) {
                 int p = t - 3 + k, relative = j - 3 + k;
                 if (p < 0)
                     h[k] = __bfloat162float(
-                        a.source[a.source_offsets[b] / 2 + (p + 3LL) * kProjectionFeatures + c]);
+                        a.source[a.source_offsets[b] / 2 + (p + 3LL) * proj + c]);
                 else {
                     int edge = relative < 0 ? 6 + relative : relative;
                     h[k]     = output.edges[(std::int64_t(tile - (relative < 0)) * 6 + edge) *
-                                            kProjectionFeatures +
+                                            proj +
                                         c];
                 }
             }
@@ -214,15 +215,14 @@ __global__ void convolution_boundaries(TiledConvolution output) {
             for (int j = 0; j < 3; j++) {
                 int p = n - 3 + j;
                 h[j]  = p < 0
-                            ? a.source[a.source_offsets[b] / 2 + (p + 3LL) * kProjectionFeatures + c]
+                            ? a.source[a.source_offsets[b] / 2 + (p + 3LL) * proj + c]
                             : output.tail[tail_column<Ragged>(a, std::int64_t(begin) + p, b, j) *
-                                             kProjectionFeatures +
+                                             proj +
                                          c];
             }
 #pragma unroll
             for (int j = 0; j < 3; j++)
-                a.destination[a.destination_offsets[b] / 2 + std::int64_t(j) * kProjectionFeatures +
-                              c] = h[j];
+                a.destination[a.destination_offsets[b] / 2 + std::int64_t(j) * proj + c] = h[j];
         }
 }
 

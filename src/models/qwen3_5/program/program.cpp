@@ -58,6 +58,10 @@ RankMemoryUsage RankProgram::observe_resources() const { return impl_->observe_r
 
 void RankProgram::reset_measurement_peaks() noexcept { impl_->reset_measurement_peaks(); }
 
+std::size_t RankProgram::adjust_vram_budget(std::size_t target_bytes) {
+    return impl_->resources.moe ? impl_->resources.moe->adjust_vram_budget(target_bytes) : 0;
+}
+
 std::unique_ptr<RankProgram> create_rank_program(const execution::Parameters& parameters,
                                                  SequencePlan&& plan, DeviceContext& device,
                                                  const StartupObserver& observer,

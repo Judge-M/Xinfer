@@ -65,9 +65,12 @@ const SplitShape& select(ProjectionProfile weights, const auto& rows) {
             &kBf16SplitN5120K2304,
             &kBf16SplitN2048K2304,
 #endif
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
+            &kBf16SplitN20480K1536,
+            &kBf16SplitN320K4096,
+#endif
 #if NINFER_TARGET_SPARK
             &kBf16SplitN3072K4096,
-            &kBf16SplitN20480K1536,
             &kBf16SplitN288K4096,
             &kBf16SplitN1152K2560,
             &kBf16SplitN7296K2560,
