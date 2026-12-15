@@ -12,7 +12,7 @@ Contributions are evaluated against the product goals in [`README.md`](README.md
 
 For bug reports, performance issues, or feature proposals, please open a GitHub Issue on **[Judge-M/Xinfer](https://github.com/Judge-M/Xinfer/issues)** with:
 
-- **Hardware & Environment**: GPU model (e.g., RTX 5080 16GB / RTX 5070), system RAM (e.g., 32 GiB), Windows version, NVIDIA driver version, and CUDA Toolkit version (or release installer version).
+- **Hardware & Environment**: GPU model (e.g., RTX 5080 16GB / RTX 5070), system RAM (e.g., 32 GiB), Windows version, NVIDIA driver version, and CUDA Toolkit version (or release installer version). For performance reports on 16 GB Blackwell cards, also include NVMe model and whether the run used disk KV / expert streaming.
 - **Model & Recipe**: Model name, `.ninfer` source or Hugging Face repo, `tools.convert` recipe/components used (or `xinfer-swap` config).
 - **Exact Reproduction**: CLI flags, HTTP request payload, or Desktop GUI steps, plus expected vs observed behavior and full text logs/stack traces.
 - **Verification Status**: Note which steps or targets you tested and anything you were unable to test locally.
@@ -27,7 +27,7 @@ Depending on what your change touches, run the relevant checks before opening a 
 
 | Area | Verification Commands & Notes |
 |---|---|
-| **Engine, CLI, `xinfer-serve`, `xinfer-swap`** | Configure and build via `scripts\win-configure.cmd` and `scripts\win-build.cmd --target xinfer xinfer-serve xinfer-swap xinfer-perplexity xinfer_swap_test ninfer_ds14_test`, then run `.\build\rtx5080-win-dev\bin\xinfer_swap_test.exe` and `.\build\rtx5080-win-dev\bin\xinfer_ds14_test.exe`. See [`tests/README.md`](tests/README.md). |
+| **Engine, CLI, `xinfer-serve`, `xinfer-swap`** | Configure and build via `scripts\win-configure.cmd` and `scripts\win-build.cmd --target xinfer xinfer-serve xinfer-swap xinfer-perplexity xinfer_swap_test ninfer_ds14_test`, then run `.\build\rtx5080-win-dev\bin\xinfer_swap_test.exe` and `.\build\rtx5080-win-dev\bin\ninfer_ds14_test.exe`. See [`tests/README.md`](tests/README.md). |
 | **Desktop GUI (`desktop/`)** | Run `npm install`, `npx tsc --noEmit`, `npm run build`, and `npx tauri build --no-bundle` inside `desktop/`. |
 | **Windows Packaging / Installer** | Run `scripts\stage-release.ps1` and compile `installer\xinfer.iss` with Inno Setup 6 (`ISCC.exe`), or verify the [Windows Release CI](.github/workflows/windows-release.yml). |
 | **Conversion Recipes & Docs** | Document exact `python -m tools.convert` flags, verify conversion/load/inference stages, and verify relative links in modified Markdown files. |

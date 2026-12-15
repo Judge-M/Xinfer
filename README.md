@@ -10,7 +10,7 @@ Xinfer brings dense 27B models and large NVMe-streamed MoEs to standard Windows 
 
 - **Latest Installer:** [`Xinfer-win-x64-setup.exe`](https://github.com/Judge-M/Xinfer/releases/latest) · **Portable Zip:** [`Xinfer-win-x64-portable.zip`](https://github.com/Judge-M/Xinfer/releases/latest)
 - **Pre-Packed Weights:** [`huggingface.co/Xinfer`](https://huggingface.co/Xinfer) (19 Ready `.xinfer` v1 repositories in `< 4 GB` shards)
-- **Docs:** [CLI](docs/cli.md) · [HTTP Serving](docs/serving.md) · [Startup & Config](docs/startup-configuration.md) · [Weight Conversion](docs/weight-conversion.md) · [Configs](examples/configs/README.md)
+- **Docs:** [CLI](docs/cli.md) · [HTTP Serving](docs/serving.md) · [Startup & Config](docs/startup-configuration.md) · [Weight Conversion](docs/weight-conversion.md) · [Configs](examples/configs/README.md) · [Windows Build Troubleshooting](docs/windows-build-troubleshooting.md) · [Windows DirectStorage](docs/windows-directstorage.md)
 
 ---
 
@@ -74,9 +74,43 @@ All `19` models below ship in `< 4 GB` DirectStorage-packed `.xinfer` v1 shards 
 
 ---
 
+## How Xinfer Differs
+
+| Aspect | Xinfer | Parent ninfer | llama.cpp | vLLM / similar |
+|--------|--------|----------------|-----------|----------------|
+| Primary target | Windows gaming PCs (Blackwell 8–16 GB VRAM + 32 GB RAM) | High-performance single/multi-GPU (RTX 5090, DGX Spark) | Broad cross-platform CPU/GPU | Linux multi-GPU / server |
+| Weight loading | DirectStorage 1.4.0 async NVMe Zstd streaming (`.xinfer`) | Standard file / RDMA | mmap / GPU offload | GPU memory or tensor parallel |
+| Large MoE support | Host-RAM + NVMe expert streaming + Disk KV | CPU expert offload / device PLE | Partial CPU offload | Mostly GPU-resident |
+| Desktop / UX | Full Tauri desktop app + 1-click catalog + agentic workbench | CLI / HTTP focus | Mostly CLI / Open WebUI | Server-oriented |
+| Hot-swap | Built-in OpenAI/Anthropic proxy with single-model hot-swap | Available | External (llama-swap etc.) | Limited |
+
+Xinfer’s goal is usable interactive speeds for dense 27B and large streamed MoEs on a normal Windows gaming PC without requiring Linux, multi-GPU, or 64+ GB of host RAM.
+
+### Expected Performance on 16 GB Blackwell (RTX 5080 class)
+
+These are development-machine measurements. Real-user results on different NVMe drives, Windows builds, and driver versions are welcome (see [Reporting Results](#reporting-results)).
+
+| Model | Approx size | Typical flags | Decode (tok/s) | Notes |
+|-------|-------------|---------------|----------------|-------|
+| Qwen3.5-4B | ~3.5 GiB | default | ~400–455 | Dense, fits comfortably |
+| Qwen3.5-9B | ~6.3 GiB | `--embedding-host` | ~270–280 | Text or vision |
+| Qwen3.8-27B / Qwen3.6-27B | ~13 GiB | `--embedding-host --kv-dtype nvfp4` | ~100–130 (short) | Near VRAM limit; long context benefits from disk KV |
+| Qwen3.8-Flash-Next | ~101 GiB | `--vram-past-budget --embedding-host --kv-dtype fp8 --spec mtp` | ~70–84 coding | Heavy NVMe streaming |
+| GLM-5.3-Flash | ~176 GiB | `--vram-past-budget --embedding-host --kv-dtype fp8 --spec dflash2` | ~12–20 | Extreme streaming case |
+
+**Reproduction notes**
+- Hardware: 16 GB Blackwell + 32 GB system RAM + fast NVMe.
+- Use the exact flags shown in the CLI examples below.
+- Measure with `xinfer` or `xinfer-serve` on a cold start and after warmup.
+- Report GPU (exact model), Windows version, driver, NVMe model, and the full command line.
+
+Upstream high-end numbers (RTX 5090 / DGX) live in [docs/performance.md](docs/performance.md).
+
+---
+
 ## Windows + DirectStorage 1.4.0 Architecture
 
-- **DirectStorage 1.4.0 (`IDStorageQueue4`):** Replaces Linux `io_uring` with async Windows NVMe I/O for compressed `.xinfer` GPU Zstd chunk streaming (plus `.ds14zst` fallback via `--weight-zstd-cache`), L3 NVMe Disk KV Cache (`--disk-kv-path`), and Disk Per-Layer Embeddings (`ple::Placement::Disk`). Multi-drive `.xinfer` part striping is supported via `--expert-stripe DIR1,DIR2` and [`tools/stripe_parts.py`](tools/stripe_parts.py).
+- **DirectStorage 1.4.0 (`IDStorageQueue4`):** Replaces Linux `io_uring` with async Windows NVMe I/O for compressed `.xinfer` GPU Zstd chunk streaming (plus `.ds14zst` fallback via `--weight-zstd-cache`), L3 NVMe Disk KV Cache (`--disk-kv-path`), and Disk Per-Layer Embeddings (`ple::Placement::Disk`). Multi-drive `.xinfer` part striping is supported via `--expert-stripe DIR1,DIR2` and [`tools/stripe_parts.py`](tools/stripe_parts.py). See [docs/windows-directstorage.md](docs/windows-directstorage.md) for more detail.
 - **MFlashKV (`PureLRU` & Overlapped DirectStorage Waves):** Uses MiniMax-AI/MFlashKV's MIT-licensed CUDA `PureLRU` cache directory ([`src/core/pure_lru.h`](src/core/pure_lru.h)) for CUDA Graph-safe eviction/lookup, paired with double-buffered `2 x 32 MiB` DirectStorage staging windows (`DirectStorageDeviceWave`) and overlapped two-phase `submit`/`finish` restores in `DiskKVBridge`.
 - **16 GB WDDM + 32 GB RAM Budgeting:** Tracks dedicated Windows WDDM VRAM accurately alongside virtual commit limits (`ullAvailPageFile`) for pageable `HostExperts`, supports `--vram-past-budget`, CUDA VMM `--vram-elastic` caches, zero-copy `--embedding-host`, `--kv-dtype nvfp4` / `fp8`, and `--spec auto` (automatically disabling oversized MTP buffers on `< 18 GB` GPUs).
 - **Hot-Swap Proxy, Agent Framework & MCP (`xinfer-swap` + `tools/xinfer_agent`):** OpenAI (`/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`) compatible single-model hot-swapping proxy, `POST /chat-endpoint` AG-UI agent runtime (`agent-framework` + `agent-framework-ag-ui`) with Docker container sandbox (`tools/xinfer_agent/docker/Dockerfile`), host Tier 1 SQLite FTS5 / `MEMORY.md` & Tier 2 QMD Obsidian MCP (`tools/xinfer_agent/memory_mcp.py`), stdio MCP bridge ([`tools/xinfer_mcp.py`](tools/xinfer_mcp.py)), `POST /api/connect-check`, and live HTML/SVG artifact rendering.
@@ -124,6 +158,8 @@ xinfer-perplexity.exe C:\AI\models\qwen3_8_27b_5080.xinfer --corpus corpus.txt -
 
 **Prerequisites:** Visual Studio 2022 Build Tools (MSVC C++20) + Windows 11 SDK, CUDA Toolkit 12.9+ / 13.5 (`sm_120a`), CMake 3.28+, Ninja, [vcpkg](https://github.com/microsoft/vcpkg) (`vcpkg.json`: `curl`, `libjpeg-turbo`, `ffmpeg[zlib]`, `zlib`, `pkgconf`), plus Node.js 20+, Rust, and Inno Setup 6 for the Desktop GUI & installer.
 
+See [docs/windows-build-troubleshooting.md](docs/windows-build-troubleshooting.md) for common issues.
+
 ```powershell
 git clone https://github.com/Judge-M/Xinfer.git
 cd Xinfer
@@ -143,6 +179,18 @@ cd ..
 pwsh -File scripts\stage-release.ps1
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\xinfer.iss
 ```
+
+---
+
+## Reporting Results
+
+If you run the large MoEs (Qwen3.8-Flash-Next, GLM-5.3-Flash, etc.) on a 16 GB Blackwell card, please open a GitHub Discussion or Issue (use the performance report template) with:
+- Exact GPU, RAM, NVMe model, Windows version, driver
+- Full command line and model path
+- Measured tok/s (and whether it was cold or warm)
+- Any stability notes (OOM, stuttering, etc.)
+
+This helps confirm real-world performance outside the development machines.
 
 ---
 
