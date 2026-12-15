@@ -32,8 +32,14 @@ struct MatrixBank {
     std::size_t code_stride;
     std::size_t high_stride;
     std::size_t scale_stride;
+    std::span<const CpuExpertPlanes> overrides{};
 
     [[nodiscard]] Matrix matrix(int expert) const noexcept {
+        if (!overrides.empty() && overrides[expert].codes != nullptr) {
+            return {reinterpret_cast<const std::uint8_t*>(overrides[expert].codes),
+                    reinterpret_cast<const std::uint8_t*>(overrides[expert].high),
+                    reinterpret_cast<const std::uint16_t*>(overrides[expert].scales)};
+        }
         return {base.codes + expert * code_stride,
                 base.high ? base.high + expert * high_stride : nullptr,
                 reinterpret_cast<const std::uint16_t*>(

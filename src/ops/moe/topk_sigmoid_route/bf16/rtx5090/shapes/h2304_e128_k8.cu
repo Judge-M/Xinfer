@@ -1,5 +1,6 @@
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/linear/kernels/bf16/bf16_template_launch.cuh"
+#include "ops/moe/route_prior.cuh"
 #include "ops/moe/topk_sigmoid_route/dispatch.h"
 
 #include <cooperative_groups.h>
@@ -44,8 +45,10 @@ __device__ __forceinline__ void finish_route(RouteOutput out, int token, LoadLog
         const float logit   = load_logit(expert);
         const float exp_abs = expf(-fabsf(logit));
         probabilities[j]    = (logit < 0.0f ? exp_abs : 1.0f) / (1.0f + exp_abs);
-        const float boost =
-            apply_prior && out.resident_mask[expert] > 0 ? out.route_prior : 0.0f;
+        const float boost = apply_prior ? detail::moe_cuda::routing::tiered_sigmoid_route_boost(
+                                              out.resident_mask[expert], out.route_prior,
+                                              probabilities[j])
+                                        : 0.0f;
         keys[j] = common::ordered_score_bits(probabilities[j] + out.bias[expert] + boost);
     }
 

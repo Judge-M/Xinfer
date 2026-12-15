@@ -54,9 +54,12 @@ void execute(CandidateSelectorInput input, const Tensor& ids, const Tensor& unar
     if (input == CandidateSelectorInput::Candidates)
         common::operand::tensor(unary, DType::FP32, {16, steps, batch}, 16, kOp, "unary scores",
                                 execution.device());
-    else
-        common::operand::tensor(keys, DType::I64, {16, steps, batch, 2}, 8, kOp, "gathered keys",
-                                execution.device());
+    else {
+        if (keys.ne[3] != 1 && keys.ne[3] != 2)
+            throw std::invalid_argument("candidate_selector_path: invalid gathered keys");
+        common::operand::tensor(keys, DType::I64, {16, steps, batch, keys.ne[3]}, 8, kOp,
+                                "gathered keys", execution.device());
+    }
     const std::array ranges{
         common::operand::range(ids, kOp),
         common::operand::range(input == CandidateSelectorInput::Candidates ? unary : keys, kOp),

@@ -16,15 +16,15 @@ using Short  = Tail<Bf16A16SlicedKMmaSchedule<16, 8, 16, 64, 2>>;
 using Hot    = Static<Bf16A16SlicedKMmaSchedule<16, 8, 8, 64, 2>>;
 using Medium = Static<Bf16A16SlicedKMmaSchedule<16, 32, 8, 64, 2>>;
 using Mma16 =
-    Static<Bf16A16MmaSchedule<48, 16, 256, 16, 8, 2, 1, Cache::cg, Cache::cg,
+    Static<Bf16A16MmaSchedule<32, 16, 256, 16, 8, 2, 1, Cache::cg, Cache::cg,
                               Bf16MmaFragmentPipeline::PingPong, Bf16MmaRaster::TokenFast>>;
 using Mma32 =
-    Static<Bf16A16MmaSchedule<48, 32, 256, 16, 8, 2, 1, Cache::cg, Cache::cg,
+    Static<Bf16A16MmaSchedule<32, 32, 256, 16, 8, 2, 1, Cache::cg, Cache::cg,
                               Bf16MmaFragmentPipeline::PingPong, Bf16MmaRaster::TokenFast>>;
 using Tma32     = Static<Bf16A16TmaMmaSchedule<32, 32, 128, 16, 16, 3, 2, Bf16MmaRaster::RowFast>>;
 using TmaMiddle = Static<Bf16A16TmaMmaSchedule<32, 64, 64, 16, 32, 3, 2, Bf16MmaRaster::RowFast>>;
-using Tma64     = Static<Bf16A16TmaMmaSchedule<48, 64, 64, 16, 32, 2, 2, Bf16MmaRaster::RowFast>>;
-using TmaDeep   = Static<Bf16A16TmaMmaSchedule<48, 64, 64, 16, 32, 3, 2, Bf16MmaRaster::RowFast>>;
+using Tma64     = Static<Bf16A16TmaMmaSchedule<32, 64, 64, 16, 32, 2, 2, Bf16MmaRaster::RowFast>>;
+using TmaDeep   = TmaMiddle;
 
 void launch_split(const Tensor& x, Weights weights, std::span<const Tensor> out, MemoryArena*,
                   cudaStream_t stream) {

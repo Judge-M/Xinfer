@@ -181,7 +181,8 @@ DirectReadWindow direct_read_window(FileView file, std::uint64_t offset, std::si
     return {offset - prefix, count, prefix, required};
 }
 
-MappedFile::MappedFile(const std::filesystem::path& path) {
+MappedFile::MappedFile(const std::filesystem::path& path)
+    : path_(std::make_unique<std::filesystem::path>(path)) {
     HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                 FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) fail(path, "CreateFileW");
@@ -221,13 +222,15 @@ MappedFile::MappedFile(const std::filesystem::path& path) {
 MappedFile::~MappedFile() { close(); }
 
 MappedFile::MappedFile(MappedFile&& other) noexcept
-    : data_(std::exchange(other.data_, nullptr)), bytes_(std::exchange(other.bytes_, 0)),
+    : path_(std::move(other.path_)), data_(std::exchange(other.data_, nullptr)),
+      bytes_(std::exchange(other.bytes_, 0)),
       file_handle_(std::exchange(other.file_handle_, -1)),
       mapping_handle_(std::exchange(other.mapping_handle_, -1)) {}
 
 MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
     if (this != &other) {
         close();
+        path_           = std::move(other.path_);
         data_           = std::exchange(other.data_, nullptr);
         bytes_          = std::exchange(other.bytes_, 0);
         file_handle_    = std::exchange(other.file_handle_, -1);
@@ -242,6 +245,7 @@ void MappedFile::close() noexcept {
         data_ = nullptr;
     }
     bytes_ = 0;
+    path_.reset();
     if (valid_handle(mapping_handle_)) {
         ::CloseHandle(to_handle(mapping_handle_));
         mapping_handle_ = -1;
@@ -256,6 +260,26 @@ void prefetch_memory(const void* address, std::size_t bytes) noexcept {
     if (!address || !bytes) return;
     WIN32_MEMORY_RANGE_ENTRY entry{const_cast<void*>(address), bytes};
     (void)::PrefetchVirtualMemory(::GetCurrentProcess(), 1, &entry, 0);
+}
+
+void prefetch_memory_batch(std::span<const PrefetchRange> ranges) noexcept {
+    if (ranges.empty()) return;
+    constexpr std::size_t kStackEntries = 256;
+    WIN32_MEMORY_RANGE_ENTRY stack_entries[kStackEntries];
+    std::size_t count = 0;
+    for (const auto& r : ranges) {
+        if (!r.address || !r.bytes) continue;
+        stack_entries[count++] = {const_cast<void*>(r.address), r.bytes};
+        if (count == kStackEntries) {
+            (void)::PrefetchVirtualMemory(::GetCurrentProcess(), static_cast<ULONG>(count),
+                                          stack_entries, 0);
+            count = 0;
+        }
+    }
+    if (count > 0) {
+        (void)::PrefetchVirtualMemory(::GetCurrentProcess(), static_cast<ULONG>(count),
+                                      stack_entries, 0);
+    }
 }
 
 } // namespace ninfer::io

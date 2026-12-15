@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <span>
 #include <vector>
@@ -97,12 +98,23 @@ struct Csf32Page {
                                               std::uint64_t column);
 [[nodiscard]] Csf32Page csf32_page(const WeightGeometry&, std::uint64_t page);
 
+struct FileSegment {
+    const std::filesystem::path* path = nullptr;
+    std::uint64_t file_offset         = 0;
+    std::uint64_t bytes               = 0;
+};
+
 struct WeightParent {
     WeightGeometry geometry;
     Device device;
     const std::byte* data = nullptr;
     // Host matrix scalars borrowed from the backing owner; their arithmetic belongs to format.
     std::span<const float> matrix_scales;
+    // Optional direct file backing for memory-mapped CPU offload weights.
+    const std::filesystem::path* mapped_file_path = nullptr;
+    std::uint64_t mapped_file_offset              = 0;
+    // File segments backing Host objects that span one or more uncompressed shard ranges.
+    std::vector<FileSegment> mapped_segments;
 };
 
 [[nodiscard]] Csf32ScaleView csf32_scale_view(const WeightParent&, std::uint64_t matrix);

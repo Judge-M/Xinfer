@@ -40,6 +40,7 @@ constexpr std::array kShapes{
     ShapeEntry{1024, 1176, select_bf16_n1024_k1176},
     ShapeEntry{20480, 4096, select_bf16_n20480_k4096},
     ShapeEntry{4096, 10240, select_bf16_n4096_k10240},
+    ShapeEntry{256, 4096, select_bf16_n256_k4096},
 #endif
 #if NINFER_TARGET_SPARK
     ShapeEntry{2048, 20480, select_bf16_n2048_k20480},
@@ -62,7 +63,6 @@ constexpr std::array kShapes{
     ShapeEntry{4096, 128, select_bf16_n4096_k128},
     ShapeEntry{288, 4096, select_bf16_n288_k4096},
     ShapeEntry{128, 4096, select_bf16_n128_k4096},
-    ShapeEntry{256, 4096, select_bf16_n256_k4096},
     ShapeEntry{4096, 1536, select_bf16_n4096_k1536},
     ShapeEntry{2560, 3072, select_bf16_n2560_k3072},
     ShapeEntry{124160, 2560, select_bf16_n124160_k2560},

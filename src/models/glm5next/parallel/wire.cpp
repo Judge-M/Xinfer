@@ -88,6 +88,9 @@ void encode(Encoder& out, const RankResourceDescription& r) {
     out.boolean(s.narrow_dflash_targets);
     out.u8(static_cast<std::uint8_t>(s.length_policy));
     out.u8(static_cast<std::uint8_t>(s.linear_state_dtype));
+    out.u32(s.dflash_draft_tokens);
+    out.u32(s.ngram_draft_tokens);
+    out.u32(s.ngram_min_match);
     encode_batch_execution_spec(out, r.batches);
     for (auto record : {r.state.common, r.state.owner}) {
         out.u64(record.bytes);
@@ -134,7 +137,10 @@ RankResourceDescription decode_rank_resources(Decoder& in) {
                             static_cast<SpeculativeBackend>(in.u8()),
                             in.boolean(),
                             static_cast<SpeculativeLengthPolicy>(in.u8()),
-                            static_cast<LinearStateDType>(in.u8())};
+                            static_cast<LinearStateDType>(in.u8()),
+                            in.u32(),
+                            in.u32(),
+                            in.u32()};
     r.batches            = decode_batch_execution_spec(in);
     r.state.common       = {in.u64(), in.u64()};
     r.state.owner        = {in.u64(), in.u64()};

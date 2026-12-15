@@ -4,11 +4,13 @@
 
 namespace ninfer::models::moe::offload {
 
+class HostExpertCache;
+
 struct PartitionView {
     ExpertBankId bank;
     std::int32_t experts           = 0;
     ops::ExpertSubsetKind gpu_kind = ops::ExpertSubsetKind::All;
-    Tensor device_mask, host_mask;
+    Tensor device_mask, host_mask, prior_mask;
 
     [[nodiscard]] ops::ExpertSubset gpu() const noexcept;
     [[nodiscard]] ops::ExpertSubset cpu() const noexcept;
@@ -65,6 +67,7 @@ struct PreparedExecution {
     ExecutionRequirements requirements;
     std::int32_t route_tail_skip = 0;
     float route_prior            = 0.0F;
+    HostExpertCache* host_cache  = nullptr;
 };
 
 [[nodiscard]] PreparedExecution prepare_execution(const Parameters&, PartitionView,

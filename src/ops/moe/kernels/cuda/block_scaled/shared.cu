@@ -223,7 +223,8 @@ __global__ __launch_bounds__(128) void shared_mma(
 template <bool Count, bool FixedIndices = false>
 __global__ void route_selection(const float* scores, int* ids, float* alpha, float* beta,
                                 int* counts, int tokens, ExpertSubsetKind subset, const int* mask,
-                                TokenValidity validity) {
+                                TokenValidity validity, const std::int32_t* resident_mask,
+                                float route_prior) {
     constexpr int Warps = Count ? 8 : 1;
     __shared__ float logits[Warps][kTopK];
     __shared__ int local[Count ? kExperts : 1];
@@ -236,7 +237,7 @@ __global__ void route_selection(const float* scores, int* ids, float* alpha, flo
     if (token < tokens) {
         routing::select_experts<SwiGLUH2560I640E512K10, FixedIndices>(
             scores + token * kScoreRows, ids + token * kTopK, alpha + token * kTopK, beta + token,
-            logits[warp], validity.contains(token));
+            logits[warp], validity.contains(token), resident_mask, route_prior);
         if constexpr (Count) {
             __syncwarp();
             if (lane < kTopK) {
@@ -329,7 +330,7 @@ void launch_control_shared_impl(const Tensor& x, const MoeWeights& weights,
                                 const ExpertRoutes& routes, ExpertSubset subset,
                                 const Tensor& shared, float* scores, const Storage& storage,
                                 const Plan& plan, TokenValidity validity,
-                                CudaExecutionView execution) {
+                                CudaExecutionView execution, const MoeExecutionHints& hints) {
     const auto stream   = execution.stream();
     const auto* input   = static_cast<const __nv_bfloat16*>(x.data);
     const auto* gu      = static_cast<const __nv_bfloat16*>(weights.shared.gate_up.weight.qdata);
@@ -380,12 +381,14 @@ void launch_control_shared_impl(const Tensor& x, const MoeWeights& weights,
             route_selection<true, FixedIndices><<<(x.ne[1] + 7) / 8, 256, 0, stream>>>(
                 scores, static_cast<int*>(routes.ids.data),
                 static_cast<float*>(routes.coefficients.data), static_cast<float*>(shared.data),
-                storage.groups.counts, x.ne[1], subset.kind, mask, validity);
+                storage.groups.counts, x.ne[1], subset.kind, mask, validity,
+                hints.route_resident_mask, hints.route_prior);
         } else {
             route_selection<false, FixedIndices><<<x.ne[1], 32, 0, stream>>>(
                 scores, static_cast<int*>(routes.ids.data),
                 static_cast<float*>(routes.coefficients.data), static_cast<float*>(shared.data),
-                nullptr, x.ne[1], subset.kind, mask, validity);
+                nullptr, x.ne[1], subset.kind, mask, validity, hints.route_resident_mask,
+                hints.route_prior);
         }
     };
     if (plan.network_topk)
@@ -416,14 +419,16 @@ void launch_shared(const Tensor& x, const ScaledSwiGLUTerm& shared, const Expert
 void launch_control_shared(const Tensor& x, const MoeWeights& weights, const ExpertRoutes& routes,
                            ExpertSubset subset, const Tensor& shared, float* scores,
                            const Storage& storage, const Plan& plan, TokenValidity validity,
-                           CudaExecutionView execution) {
+                           CudaExecutionView execution, const MoeExecutionHints& hints) {
     const auto launch = [&]<int Intermediate>() {
         if (plan.shared_split_activation)
             launch_control_shared_impl<Intermediate, true>(
-                x, weights, routes, subset, shared, scores, storage, plan, validity, execution);
+                x, weights, routes, subset, shared, scores, storage, plan, validity, execution,
+                hints);
         else
             launch_control_shared_impl<Intermediate, false>(
-                x, weights, routes, subset, shared, scores, storage, plan, validity, execution);
+                x, weights, routes, subset, shared, scores, storage, plan, validity, execution,
+                hints);
     };
     if (weights.shared.down.weight.k == 320)
         launch.template operator()<320>();

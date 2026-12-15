@@ -1,5 +1,6 @@
 #pragma once
 #include "ops/moe/kernels/cuda/routing/topk.cuh"
+#include "ops/moe/route_prior.cuh"
 
 namespace ninfer::ops::detail::moe_cuda::routing {
 template <int Warps>
@@ -24,7 +25,9 @@ __global__ __launch_bounds__(Warps * 32) void sigmoid_correction_top8(
         const int expert = lane + 32 * j;
         probability[j]   = common::sigmoid(scores[expert]);
         const float boost =
-            apply_prior && resident_mask[expert] > 0 ? route_prior : 0.0F;
+            apply_prior
+                ? tiered_sigmoid_route_boost(resident_mask[expert], route_prior, probability[j])
+                : 0.0F;
         value[j] = probability[j] + bias[expert] + boost;
     }
     int chosen      = 0;

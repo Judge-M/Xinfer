@@ -1,4 +1,5 @@
 #include "ninfer/ops/kda_input_proj.h"
+#include "ninfer/ops/linear.h"
 #include "ops/common/host/operands.h"
 #include "ops/linear/kernels/q8/q8_operands.h"
 #include "ops/linear_attention/kimi_delta_attention/input_conv/launch.h"
@@ -10,14 +11,27 @@ namespace {
 constexpr const char* op = "kda_input_proj_conv";
 constexpr int hidden     = detail::kda_input::kInputFeatures;
 
+bool is_q45_profile(const LinearProfile& p) {
+    return (p.qtype == QType::Q4_G64_FP16 || p.qtype == QType::Q5_G64_FP16) &&
+           p.layout == QuantLayout::RowSplit && p.policy == LinearPolicy::A16Only &&
+           (p.n == 12288 || p.n == 24576);
+}
+
 void validate_profile(const LinearProfile& p) {
     const bool q8 = p.qtype == QType::Q8_G32_FP16 && p.layout == QuantLayout::RowSplit &&
                     p.policy == LinearPolicy::A16Only && (p.n == 12288 || p.n == 24576);
     const bool mx = p.qtype == QType::MXFP8 && p.layout == QuantLayout::RowGroupScale &&
                     (p.policy == LinearPolicy::A16Only || p.policy == LinearPolicy::AllowA8) &&
                     p.n == detail::kda_input::kProjectionFeatures;
-    if ((!q8 && !mx) || p.k != hidden)
+    if ((!q8 && !mx && !is_q45_profile(p)) || p.k != hidden)
         throw std::invalid_argument("KDA input: unsupported projection profile");
+}
+
+std::size_t q45_workspace_bytes(const LinearProfile& p, int first_cols, int last_cols) {
+    const auto proj = std::size_t(last_cols) * p.n * sizeof(__nv_bfloat16) + 256;
+    const auto lin =
+        linear_workspace_capacity_bytes(p.qtype, p.n, p.k, p.policy, first_cols, last_cols);
+    return proj + lin;
 }
 
 std::size_t capacity(const LinearProfile& p, int batch, int first, int last, bool update) {
@@ -27,12 +41,14 @@ std::size_t capacity(const LinearProfile& p, int batch, int first, int last, boo
     if (p.qtype != QType::MXFP8 && last > std::numeric_limits<int>::max() / batch)
         throw std::overflow_error("KDA input: flattened token extent exceeds int32");
     (void)Tensor::metadata(DType::BF16, {hidden, last, batch}).bytes();
+    if (is_q45_profile(p)) return q45_workspace_bytes(p, batch * first, batch * last);
     return p.qtype == QType::MXFP8
                ? detail::kda_input::mxfp8_workspace_capacity(batch, first, last, update, p.policy)
                : detail::kda_input::workspace_capacity(batch, first, last, update, p.n);
 }
 
 std::size_t ragged_capacity(const LinearProfile& p, int tokens, int segments) {
+    if (is_q45_profile(p)) return q45_workspace_bytes(p, tokens, tokens);
     return p.qtype == QType::MXFP8
                ? detail::kda_input::ragged_mxfp8_workspace(tokens, segments, p.policy).bytes
                : detail::kda_input::ragged_q8_workspace(tokens, segments, p.n);
@@ -54,23 +70,29 @@ void execute(const Tensor& x, const SingleProjectionWeight& qkv, const Tensor& w
     const int channels  = w.n;
     const int out_width = channels / 3;
     const bool mx       = w.qtype == QType::MXFP8;
+    const bool q45      = w.qtype == QType::Q4_G64_FP16 || w.qtype == QType::Q5_G64_FP16;
     common::operand::device(w.device, cuda.device(), op, "weight");
     common::operand::device(workspace.device(), cuda.device(), op, "workspace");
-    if (!mx &&
+    if (!mx && !q45 &&
         (w.ndim != 2 || w.group_size != 32 || w.group != 32 || w.scale_dtype != DType::FP16 ||
          w.shape[0] != channels || w.shape[1] != hidden || w.padded_shape[0] != channels ||
          w.padded_shape[1] != hidden || w.qhigh || w.high_plane_bytes))
         throw std::invalid_argument("KDA input: invalid projection weight geometry");
+    if (q45 && (w.ndim != 2 || w.group_size != 64 || w.group != 64 || w.scale_dtype != DType::FP16 ||
+                w.shape[0] != channels || w.shape[1] != hidden || w.padded_shape[0] != channels ||
+                w.padded_shape[1] != hidden))
+        throw std::invalid_argument("KDA input: invalid Q4/Q5 projection weight geometry");
     common::operand::tensor(x, DType::BF16, {hidden, width, tensor_batch}, 16, op, "input",
                             cuda.device());
     if (mx) {
         (void)common::validate_mxfp8_weight(w, op);
-    } else {
+    } else if (!q45) {
         detail::validate_q8_operands(
             detail::q8_linear_operands(x.view({hidden, width * tensor_batch}), w));
     }
-    const auto code_bytes  = std::size_t(channels) * hidden;
-    const auto scale_bytes = code_bytes / (mx ? 32 : 16);
+    const auto elem_count  = std::size_t(channels) * hidden;
+    const auto code_bytes  = q45 ? elem_count / 2 : elem_count;
+    const auto scale_bytes = elem_count / (mx || q45 ? 32 : 16);
     common::operand::tensor(weights, mx ? DType::BF16 : DType::FP32, {channels, 4}, 16, op,
                             "convolution weights", cuda.device());
     common::operand::state_field(source, DType::BF16, {channels, 3}, 16, op, "source",
@@ -116,7 +138,7 @@ void execute(const Tensor& x, const SingleProjectionWeight& qkv, const Tensor& w
         common::operand::disjoint(range, common::operand::range(w.scales, scale_bytes, op), op);
     }
     auto scope         = workspace.scope();
-    void* scratch_data = bytes ? workspace.alloc_bytes(bytes).data : nullptr;
+    void* scratch_data = (!q45 && bytes) ? workspace.alloc_bytes(bytes).data : nullptr;
     if (scratch_data) {
         const auto scratch = common::operand::range(scratch_data, bytes, op);
         for (const auto* tensor : inputs)
@@ -146,10 +168,18 @@ void execute(const Tensor& x, const SingleProjectionWeight& qkv, const Tensor& w
         packed ? static_cast<const std::int32_t*>(ragged->token_to_seq.data) : nullptr,
         channels};
     const auto input = ragged && !packed ? x.view({hidden, width, 1}) : x;
-    if (mx)
+    if (q45) {
+        const int columns = packed ? width : width * tensor_batch;
+        auto projected    = workspace.alloc(DType::BF16, {channels, columns});
+        ops::linear(input.view({hidden, columns}), qkv.weight, projected, qkv.policy, workspace,
+                    cuda);
+        detail::kda_input::launch_staged_convolution_bf16(
+            a, static_cast<const __nv_bfloat16*>(projected.data), cuda.stream());
+    } else if (mx) {
         detail::kda_input::launch_mxfp8(input, w, qkv.policy, a, scratch_data, cuda.stream());
-    else
+    } else {
         detail::kda_input::launch(input, w, a, static_cast<float*>(scratch_data), cuda.stream());
+    }
 }
 } // namespace
 
@@ -162,6 +192,7 @@ std::size_t kda_input_proj_conv_update_ragged_workspace_capacity_bytes(
     const LinearProfile& p, int min_tokens, int max_tokens, int min_segments, int max_segments) {
     (void)common::operand::ragged_envelope(min_tokens, max_tokens, min_segments, max_segments, op);
     validate_profile(p);
+    if (is_q45_profile(p)) return q45_workspace_bytes(p, min_tokens, max_tokens);
     std::size_t peak = 0;
     if (min_segments == 1) peak = capacity(p, 1, min_tokens, max_tokens, true);
 

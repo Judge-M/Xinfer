@@ -15,14 +15,15 @@ Scratch allocate(Arena& arena, int tokens, int token_block) {
             static_cast<float*>(arena.alloc(DType::FP32, {intermediate, top_k * columns}).data)};
 }
 
-MatrixBank matrix_bank(const WeightBankView& bank) {
+MatrixBank matrix_bank(const WeightBankView& bank, std::span<const CpuExpertPlanes> overrides) {
     const auto& layout = bank.layout;
     return {{static_cast<const std::uint8_t*>(bank.plane(layout.codes, 0).data),
              static_cast<const std::uint8_t*>(bank.plane(layout.high, 0).data),
              static_cast<const std::uint16_t*>(bank.plane(layout.scales, 0).data)},
             layout.codes.expert_stride,
             layout.high.expert_stride,
-            layout.scales.expert_stride};
+            layout.scales.expert_stride,
+            overrides};
 }
 } // namespace
 
@@ -36,8 +37,8 @@ void launch(const Invocation& args, const Plan& plan, MemoryArena& arena,
             CpuExecutionView execution) {
     Work work{.args    = args,
               .plan    = plan,
-              .gate_up = matrix_bank(args.experts.gate_up),
-              .down    = matrix_bank(args.experts.down),
+              .gate_up = matrix_bank(args.experts.gate_up, args.experts.gate_up_overrides),
+              .down    = matrix_bank(args.experts.down, args.experts.down_overrides),
               .scratch = allocate(arena, args.tokens, plan.token_block)};
     if (plan.kernel->first_chunk == FirstChunkPreparation::Caller) {
         prepare_chunk(work, 0, std::min(args.tokens, plan.token_block));

@@ -72,7 +72,7 @@ struct ComputeFrame {
     bool decision_requested = false, sequence = false;
     bool release_vision = false;
     bool first_sample = false, timer_started = false;
-    bool graph_main = false;
+    bool graph_main = false, preset_drafts = false;
     std::vector<ops::ContextBucket> draft_buckets;
     std::uint32_t tokens = 0, visible = 0, layer = 0;
     std::uint32_t score_at = 0, score_count = 0;

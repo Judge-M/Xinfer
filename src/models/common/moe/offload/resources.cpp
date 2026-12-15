@@ -1,4 +1,5 @@
 #include "models/common/moe/hot_expert_profile.h"
+#include "models/common/moe/offload/host_cache.h"
 #include "models/common/moe/offload/resources.h"
 
 #include "core/transfer.h"
@@ -11,11 +12,22 @@
 #include <thread>
 #include <utility>
 
+#if defined(_WIN32)
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#endif
+
 namespace ninfer::models::moe::offload {
 
 Partition::Partition(ExpertBankId bank, std::int32_t experts,
                      std::span<const std::int32_t> gpu_experts, const DeviceContext& device)
-    : bank_(bank), experts_(experts), kind_(ops::ExpertSubsetKind::None), mask_uploaded_(device) {
+    : bank_(bank), experts_(experts), kind_(ops::ExpertSubsetKind::None), mask_uploaded_(device),
+      prior_uploaded_(device) {
     if (bank.index == UINT32_MAX || experts <= 0) {
         throw std::invalid_argument("MoE partition requires a bank and positive expert count");
     }
@@ -27,9 +39,12 @@ Partition::Partition(ExpertBankId bank, std::int32_t experts,
         mask[e] = 1;
     }
     keys_.reserve(experts);
-    mask_        = PinnedHostBuffer(std::size_t(experts) * sizeof(std::int32_t));
-    device_mask_ = DeviceBuffer(device.device(), mask_.size());
+    mask_              = PinnedHostBuffer(std::size_t(experts) * sizeof(std::int32_t));
+    device_mask_       = DeviceBuffer(device.device(), mask_.size());
+    prior_mask_        = PinnedHostBuffer(mask_.size());
+    device_prior_mask_ = DeviceBuffer(device.device(), mask_.size());
     std::copy(mask.begin(), mask.end(), static_cast<std::int32_t*>(mask_.data()));
+    std::memcpy(prior_mask_.data(), mask_.data(), prior_mask_.size());
     for (std::int32_t e = 0; e < experts; ++e) {
         if (mask[e]) { keys_.push_back({bank, static_cast<std::uint32_t>(e)}); }
     }
@@ -39,6 +54,7 @@ Partition::Partition(ExpertBankId bank, std::int32_t experts,
         kind_ = ops::ExpertSubsetKind::MaskOnes;
         device_mask_.copy_from_host(mask_.data(), device_mask_.size());
     }
+    device_prior_mask_.copy_from_host(prior_mask_.data(), device_prior_mask_.size());
 }
 
 bool Partition::try_update(std::span<const ExpertKey> ready, CudaExecutionView execution) {
@@ -57,6 +73,7 @@ bool Partition::try_update(std::span<const ExpertKey> ready, CudaExecutionView e
                       : keys_.size() == std::size_t(experts_) ? ops::ExpertSubsetKind::All
                                                               : ops::ExpertSubsetKind::MaskOnes;
     upload_pending_ = false;
+    prior_dirty_    = true;
     if (kind_ == ops::ExpertSubsetKind::MaskOnes) {
         copy_bytes_async(device_mask_.span(), mask_.span(), execution);
         mask_uploaded_.record(execution.stream());
@@ -65,11 +82,30 @@ bool Partition::try_update(std::span<const ExpertKey> ready, CudaExecutionView e
     return true;
 }
 
+void Partition::sync_host_prior(const HostExpertCache* host_cache, CudaExecutionView execution) {
+    const std::uint64_t target_epoch = host_cache ? host_cache->bank_epoch(bank_) : 0;
+    if (!prior_dirty_ && host_epoch_ == target_epoch) return;
+    if (prior_upload_pending_ && !prior_uploaded_.ready()) return;
+    std::memcpy(prior_mask_.data(), mask_.data(), prior_mask_.size());
+    if (host_cache) {
+        host_cache->fill_bank_mask(
+            bank_, std::span<std::int32_t>(static_cast<std::int32_t*>(prior_mask_.data()),
+                                           static_cast<std::size_t>(experts_)));
+    }
+    copy_bytes_async(device_prior_mask_.span(), prior_mask_.span(), execution);
+    prior_uploaded_.record(execution.stream());
+    prior_upload_pending_ = true;
+    prior_dirty_          = false;
+    host_epoch_           = target_epoch;
+}
+
 PartitionView Partition::view() const {
     return {bank_, experts_, kind_,
             Tensor(const_cast<void*>(device_mask_.data()), device_mask_.device(), DType::I32,
                    {experts_}),
-            Tensor(const_cast<void*>(mask_.data()), Device::cpu(), DType::I32, {experts_})};
+            Tensor(const_cast<void*>(mask_.data()), Device::cpu(), DType::I32, {experts_}),
+            Tensor(const_cast<void*>(device_prior_mask_.data()), device_prior_mask_.device(),
+                   DType::I32, {experts_})};
 }
 
 struct Bridge::Host {
@@ -190,6 +226,7 @@ struct Resources::Impl {
     ExpertCache cache;
     ExpertBankId calibration_bank;
     HotExpertProfile hot_profile;
+    std::unique_ptr<HostExpertCache> host_cache;
     Bridge bridge;
     std::vector<Layer> layers;
     std::vector<ExpertKey> extra_keys;
@@ -259,6 +296,14 @@ struct Resources::Impl {
         cache.prepare({targets});
         while (!cache.progress({SIZE_MAX, SIZE_MAX}).required_published) cache.wait_for_progress();
         synchronize();
+#if defined(_WIN32)
+        // GPU cache preload reads through MappedFile views, filling working set with file pages
+        // already resident in VRAM; trim clean non-locked working-set pages before sizing RAM cache.
+        (void)::SetProcessWorkingSetSize(::GetCurrentProcess(), static_cast<SIZE_T>(-1),
+                                         static_cast<SIZE_T>(-1));
+#endif
+        host_cache = std::make_unique<HostExpertCache>(this->sources, this->plan->layers, this->device);
+        if (host_cache->enabled()) { host_cache->preload(this->plan->layers, 0.80); }
     }
 
     ~Impl() {
@@ -473,6 +518,7 @@ PreparedExecution Resources::describe_layer(ExpertBankId bank, std::int32_t toke
     if (tokens <= state.plan->layers[index].hybrid_max_tokens) {
         out.route_tail_skip = state.plan->runtime.route_tail_skip;
         out.route_prior     = state.plan->runtime.route_prior;
+        out.host_cache      = state.host_cache.get();
     }
     return out;
 }
@@ -503,6 +549,9 @@ Resources::try_prepare_layer(ExpertBankId bank, const Parameters* call_parameter
     } else {
         if (!state.snapshot(index)) return std::nullopt;
         kind = layer.partition->gpu_kind();
+    }
+    if (kind != ops::ExpertSubsetKind::All) {
+        layer.partition->sync_host_prior(state.host_cache.get(), state.cuda);
     }
     return describe_layer(bank, state.tokens, kind, call_parameters);
 }

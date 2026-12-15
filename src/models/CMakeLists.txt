@@ -106,6 +106,7 @@ if(NINFER_TARGET STREQUAL "rtx5090")
   target_sources(ninfer_model_execution PRIVATE
     common/moe/offload/plan.cpp
     common/moe/offload/resources.cpp
+    common/moe/offload/host_cache.cpp
     common/moe/offload/execution.cpp
     common/moe/offload/graph.cpp
     common/moe/offload/schedule.cpp)

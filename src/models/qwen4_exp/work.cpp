@@ -346,6 +346,15 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                     any |= extent != 0;
                 }
                 if (!any) throw std::invalid_argument("Qwen4Exp MTP work has no draft positions");
+                if (!operation.preset_drafts.empty()) {
+                    if (operation.preset_drafts.size() != rows.size())
+                        throw std::invalid_argument("Qwen4Exp MTP preset drafts differ from rows");
+                    for (std::size_t i = 0; i < rows.size(); ++i)
+                        if (!operation.preset_drafts[i].empty() &&
+                            operation.preset_drafts[i].size() != operation.draft_extents[i])
+                            throw std::invalid_argument(
+                                "Qwen4Exp MTP preset draft differs from extent");
+                }
             } else if constexpr (std::is_same_v<T, ScoreWork>) {
                 if (shape.purpose != EnginePurpose::CausalScoring || operation.row.ids.empty() ||
                     operation.row.ids.size() > shape.prefill_chunk ||

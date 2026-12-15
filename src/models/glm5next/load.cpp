@@ -58,6 +58,7 @@ ResolvedLoadPlan resolve_rank_load(const artifact::Reader& reader,
         };
         move_embed(definition->weights().text.embedding);
         if (definition->weights().mtp) move_embed(definition->weights().mtp->embedding);
+        if (definition->weights().draft) move_embed(definition->weights().draft->token_embedding);
     }
     if (host_main) {
         for (std::size_t b = 0; b < definition->expert_banks().size(); ++b) {

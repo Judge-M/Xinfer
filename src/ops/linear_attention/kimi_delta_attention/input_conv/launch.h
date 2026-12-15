@@ -108,6 +108,7 @@ std::size_t workspace_capacity(int batch, int first, int last, bool update,
                                int channels = kProjectionFeatures);
 
 void launch(const Tensor&, const Weight&, const Arguments&, float* scratch, cudaStream_t);
+void launch_staged_convolution_bf16(const Arguments&, const __nv_bfloat16* projected, cudaStream_t);
 
 std::size_t mxfp8_workspace_capacity(int batch, int first, int last, bool update,
                                      LinearPolicy policy);

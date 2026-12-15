@@ -116,6 +116,10 @@ class FileRecord:
     payload_bytes: int
     physical_bytes: int | None = None
 
+    @property
+    def on_disk_bytes(self) -> int:
+        return self.payload_bytes if self.physical_bytes is None else self.physical_bytes
+
     def to_json(self) -> dict:
         out = {"path": self.path, "payload_bytes": self.payload_bytes}
         if self.physical_bytes is not None:

@@ -111,7 +111,7 @@ void topk_softmax_swiglu_moe(const Tensor& x, const MoeProfile& profile, const M
         if (plan.implementation == kernel::ExpertImplementation::BlockScaled) {
             block_scaled::launch_control_shared(
                 input, weights, storage.routes, subset, storage.shared, storage.route.scores,
-                storage.block_scaled, plan.block_scaled, token_validity, execution);
+                storage.block_scaled, plan.block_scaled, token_validity, execution, hints);
             block_scaled::launch(input, weights.routed, storage.routes, subset, &shared, mode,
                                  output, plan.block_scaled, storage.block_scaled, execution,
                                  {.shared_activation = true,
@@ -125,14 +125,16 @@ void topk_softmax_swiglu_moe(const Tensor& x, const MoeProfile& profile, const M
                                           plan.integer.shared, execution);
             continue;
         }
-        const MoeExecutionHints shared_prefetch{weights.shared.down.weight.qdata,
-                                                std::size_t(p.ffn.hidden) *
-                                                    profile.shared.intermediate};
+        MoeExecutionHints route_hints =
+            count == 1 ? MoeExecutionHints{weights.shared.down.weight.qdata,
+                                           std::size_t(p.ffn.hidden) * profile.shared.intermediate}
+                       : MoeExecutionHints{};
+        route_hints.route_resident_mask = hints.route_resident_mask;
+        route_hints.route_prior         = hints.route_prior;
         const MoeExecutionHints next_prefetch{
             hints.read_ahead, std::min(hints.read_ahead_bytes, std::size_t{8} << 20)};
         routing::launch_route(input, weights.control, storage.routes, storage.shared, plan.router,
-                              storage.route, count == 1 ? shared_prefetch : MoeExecutionHints{},
-                              token_validity, execution);
+                              storage.route, route_hints, token_validity, execution);
         if (plan.integer.grouped) {
             if (!plan.router.count_assignments) {
                 integer::launch_group_count(storage.routes, subset, storage.experts.groups,

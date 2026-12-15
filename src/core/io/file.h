@@ -64,9 +64,12 @@ public:
 
     [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
 
+    [[nodiscard]] const std::filesystem::path* path() const noexcept { return path_.get(); }
+
 private:
     void close() noexcept;
 
+    std::unique_ptr<std::filesystem::path> path_;
     const std::byte* data_ = nullptr;
     std::size_t bytes_     = 0;
 #if defined(_WIN32)
@@ -78,7 +81,13 @@ private:
 };
 
 // Best-effort OS page-cache prefetch for a virtual address range (used on file-mapped offload).
+struct PrefetchRange {
+    const void* address = nullptr;
+    std::size_t bytes   = 0;
+};
+
 void prefetch_memory(const void* address, std::size_t bytes) noexcept;
+void prefetch_memory_batch(std::span<const PrefetchRange> ranges) noexcept;
 
 struct DirectReadWindow {
     std::uint64_t offset;

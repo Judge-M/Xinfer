@@ -65,6 +65,7 @@ struct SpeculativeWork {
     std::vector<std::uint32_t> draft_extents;
     BatchPlan batch;
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
+    std::vector<std::vector<TokenId>> preset_drafts;
 };
 
 struct ResidencyBinding {

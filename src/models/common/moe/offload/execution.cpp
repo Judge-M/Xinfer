@@ -1,4 +1,5 @@
 #include "models/common/moe/offload/execution.h"
+#include "models/common/moe/offload/host_cache.h"
 
 #include "core/io/file.h"
 #include "core/layout.h"
@@ -8,6 +9,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -223,10 +228,16 @@ void enqueue_gpu(const Tensor& hidden, const PreparedExecution& call, Tensor& ou
     const ops::RouteProfile route{p.profile.routed.ffn.hidden, p.profile.routed.experts,
                                   p.profile.routed.top_k};
     ops::MoeExecutionHints route_hints = hints;
-    if (call.partition.gpu_kind == Subset::MaskOnes && call.route_prior > 0.0F) {
-        route_hints.route_resident_mask =
-            static_cast<const std::int32_t*>(call.partition.device_mask.data);
-        route_hints.route_prior = call.route_prior;
+    if (call.partition.gpu_kind != Subset::All && call.route_prior > 0.0F) {
+        const auto* prior_ptr = call.partition.prior_mask.data
+                                    ? call.partition.prior_mask.data
+                                    : (call.partition.gpu_kind == Subset::MaskOnes
+                                           ? call.partition.device_mask.data
+                                           : nullptr);
+        if (prior_ptr) {
+            route_hints.route_resident_mask = static_cast<const std::int32_t*>(prior_ptr);
+            route_hints.route_prior         = call.route_prior;
+        }
     }
     if (p.sigmoid_routing) {
         ops::topk_sigmoid_route(hidden, *p.sigmoid_routing, p.control, p.correction_bias,
@@ -238,7 +249,7 @@ void enqueue_gpu(const Tensor& hidden, const PreparedExecution& call, Tensor& ou
     if (call.partition.gpu_kind == Subset::MaskOnes && call.route_tail_skip > 0) {
         ops::route_tail_skip(frame.device_routes,
                              static_cast<const std::int32_t*>(call.partition.device_mask.data),
-                             p.profile.routed.experts, call.route_tail_skip, execution);
+                             p.profile.routed.experts, call.route_tail_skip, execution, true);
     }
     if (parallel_copy) {
         host.route_ready.record(execution.stream());
@@ -275,36 +286,119 @@ bool compute_cpu(const PreparedExecution& call) {
         return id >= 0 && (kind == Subset::None || mask[id] == 0);
     });
     if (!cpu_assignments) return false;
-    const auto prefetch_bank = [](const WeightBankView& bank, std::uint32_t expert) noexcept {
-        for (const auto& plane : {bank.layout.codes, bank.layout.high, bank.layout.scales}) {
-            if (!plane.expert_bytes) continue;
-            const auto span = bank.plane(plane, expert);
-            io::prefetch_memory(span.data, span.bytes);
-        }
-    };
-    if (cpu_assignments <= 64) {
-        std::array<std::int32_t, 64> prefetched{};
-        std::size_t prefetched_count = 0;
+    const auto t_start = std::chrono::steady_clock::now();
+    std::array<std::int32_t, 512> unique_ids{};
+    std::size_t unique_count = 0;
+    if (cpu_assignments <= 512) {
         for (std::size_t a = 0; a < assignments; ++a) {
             const auto id = ids[a];
             if (id < 0 || (kind != Subset::None && mask[id] != 0)) continue;
-            if (std::find(prefetched.begin(), prefetched.begin() + prefetched_count, id) !=
-                prefetched.begin() + prefetched_count) {
+            if (std::find(unique_ids.begin(), unique_ids.begin() + unique_count, id) !=
+                unique_ids.begin() + unique_count) {
                 continue;
             }
-            prefetched[prefetched_count++] = id;
-            const auto expert              = static_cast<std::uint32_t>(id);
-            prefetch_bank(call.source.gate_up, expert);
-            prefetch_bank(call.source.down, expert);
+            if (unique_count < unique_ids.size()) { unique_ids[unique_count++] = id; }
         }
     }
+
+    std::span<const ops::CpuExpertPlanes> gu_overrides;
+    std::span<const ops::CpuExpertPlanes> dn_overrides;
+    if (call.host_cache && call.host_cache->enabled() && unique_count > 0) {
+        call.host_cache->resolve_layer(p.bank, {unique_ids.data(), unique_count}, gu_overrides,
+                                       dn_overrides);
+    }
+
+    if (cpu_assignments <= 512) {
+        std::array<io::PrefetchRange, 2048> prefetch_ranges{};
+        std::size_t range_count = 0;
+        const auto append_bank  = [&](const WeightBankView& bank, std::uint32_t expert) noexcept {
+            for (const auto& plane : {bank.layout.codes, bank.layout.high, bank.layout.scales}) {
+                if (!plane.expert_bytes || range_count >= prefetch_ranges.size()) continue;
+                const auto span = bank.plane(plane, expert);
+                if (span.data && span.bytes) prefetch_ranges[range_count++] = {span.data, span.bytes};
+            }
+        };
+        for (std::size_t u = 0; u < unique_count; ++u) {
+            const auto expert = static_cast<std::uint32_t>(unique_ids[u]);
+            if (expert < gu_overrides.size() && gu_overrides[expert].codes != nullptr) continue;
+            append_bank(call.source.gate_up, expert);
+            append_bank(call.source.down, expert);
+        }
+        if (range_count > 0) {
+            io::prefetch_memory_batch({prefetch_ranges.data(), range_count});
+        }
+    }
+    const auto t_mid = std::chrono::steady_clock::now();
     const auto& host = *call.execution.host;
     auto scope       = host.workspace.scope();
     MemoryArena scratch(host.workspace.alloc_bytes(call.requirements.cpu_workspace_bytes));
     auto destination = frame.host_partial;
     nvtx::ScopedRange cpu(nvtx::Name::MoeCpu, nvtx::Category::Moe, cpu_assignments);
-    ops::routed_swiglu(frame.host_input, p.profile.routed, {call.source.gate_up, call.source.down},
-                       frame.host_routes, call.partition.cpu(), destination, scratch, host.cpu);
+    ops::routed_swiglu(
+        frame.host_input, p.profile.routed,
+        {call.source.gate_up, call.source.down, gu_overrides, dn_overrides},
+        frame.host_routes, call.partition.cpu(), destination, scratch, host.cpu);
+    const auto t_end = std::chrono::steady_clock::now();
+    static const bool profile_host = []() {
+        const char* v = std::getenv("NINFER_PROFILE_HOST");
+        return v && *v == '1';
+    }();
+    if (profile_host) {
+        struct Stats {
+            std::atomic<std::uint64_t> calls{0}, prefill_calls{0}, decode_calls{0};
+            std::atomic<std::uint64_t> decode_assigns{0}, decode_unique{0};
+            std::atomic<std::uint64_t> prefill_prefetch_ns{0}, prefill_compute_ns{0};
+            std::atomic<std::uint64_t> decode_prefetch_ns{0}, decode_compute_ns{0};
+            HostExpertCache::Stats last_cache{};
+            std::size_t cache_cap = 0, cache_slots = 0, cache_preloaded = 0;
+            ~Stats() {
+                const auto dc = decode_calls.load();
+                const auto pc = prefill_calls.load();
+                std::fprintf(stderr,
+                    "\n[HOST PROFILE] total_calls=%llu (prefill=%llu decode=%llu)\n"
+                    "  prefill: resolve+io=%.2f ms, routed_swiglu=%.2f ms\n"
+                    "  decode : resolve+io=%.2f ms, routed_swiglu=%.2f ms, assigns=%llu, unique=%llu\n",
+                    static_cast<unsigned long long>(calls.load()),
+                    static_cast<unsigned long long>(pc),
+                    static_cast<unsigned long long>(dc),
+                    prefill_prefetch_ns.load() / 1e6, prefill_compute_ns.load() / 1e6,
+                    decode_prefetch_ns.load() / 1e6, decode_compute_ns.load() / 1e6,
+                    static_cast<unsigned long long>(decode_assigns.load()),
+                    static_cast<unsigned long long>(decode_unique.load()));
+                if (cache_slots) {
+                    std::fprintf(stderr,
+                        "  l2_cache: capacity=%.2f GiB (%zu slots, preloaded=%zu) hits=%llu misses=%llu read=%.2f GiB io=%.2f ms\n",
+                        cache_cap / (1024.0 * 1024.0 * 1024.0), cache_slots,
+                        cache_preloaded, static_cast<unsigned long long>(last_cache.hits),
+                        static_cast<unsigned long long>(last_cache.misses),
+                        last_cache.bytes_read / (1024.0 * 1024.0 * 1024.0), last_cache.io_ns / 1e6);
+                }
+            }
+        };
+        static Stats stats;
+        if (call.host_cache && call.host_cache->enabled()) {
+            stats.cache_cap       = call.host_cache->capacity_bytes();
+            stats.cache_slots     = call.host_cache->slot_count();
+            stats.cache_preloaded = call.host_cache->preloaded_slots();
+            stats.last_cache      = call.host_cache->stats();
+        }
+        const auto p_ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t_mid - t_start).count());
+        const auto c_ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_mid).count());
+        stats.calls.fetch_add(1, std::memory_order_relaxed);
+        if (call.tokens == 1) {
+            stats.decode_calls.fetch_add(1, std::memory_order_relaxed);
+            stats.decode_assigns.fetch_add(cpu_assignments, std::memory_order_relaxed);
+            stats.decode_unique.fetch_add(unique_count, std::memory_order_relaxed);
+            stats.decode_prefetch_ns.fetch_add(p_ns, std::memory_order_relaxed);
+            stats.decode_compute_ns.fetch_add(c_ns, std::memory_order_relaxed);
+        } else {
+            stats.prefill_calls.fetch_add(1, std::memory_order_relaxed);
+            stats.prefill_prefetch_ns.fetch_add(p_ns, std::memory_order_relaxed);
+            stats.prefill_compute_ns.fetch_add(c_ns, std::memory_order_relaxed);
+        }
+    }
     return true;
 }
 

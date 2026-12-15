@@ -51,7 +51,13 @@ void profile(const SwiGLUProfile& p) {
                            p.down_layout == QuantLayout::BlockScaleM128K128 &&
                            p.gate_up_policy == LinearPolicy::A16Only &&
                            p.down_policy == LinearPolicy::A16Only;
-    require(nvfp4 || bf16 || q8 || mxfp8 || block_fp8, "swiglu: unsupported profile");
+    const bool q45 =
+        p.hidden == 4096 && (p.intermediate == 1024 || p.intermediate == 2048) &&
+        (p.gate_up_type == QType::Q4_G64_FP16 || p.gate_up_type == QType::Q5_G64_FP16) &&
+        (p.down_type == QType::Q4_G64_FP16 || p.down_type == QType::Q5_G64_FP16) &&
+        p.gate_up_layout == QuantLayout::RowSplit && p.down_layout == QuantLayout::RowSplit &&
+        p.gate_up_policy == LinearPolicy::A16Only && p.down_policy == LinearPolicy::A16Only;
+    require(nvfp4 || bf16 || q8 || q45 || mxfp8 || block_fp8, "swiglu: unsupported profile");
     require(p.clamp_limit && std::isfinite(*p.clamp_limit) && *p.clamp_limit > 0,
             "swiglu: clamp limit must be finite and positive");
 #else
@@ -68,6 +74,11 @@ std::size_t capacity(const SwiGLUProfile& p, int tokens) {
     if (p.gate_up_type == QType::BF16) {
         (void)layout.alloc_bytes(std::size_t(p.intermediate) * tokens * sizeof(float));
         return layout.peak_bytes(1);
+    }
+    if (p.gate_up_type == QType::Q4_G64_FP16 || p.gate_up_type == QType::Q5_G64_FP16) {
+        (void)layout.alloc(DType::BF16, {2 * p.intermediate, tokens});
+        (void)layout.alloc(DType::BF16, {p.intermediate, tokens});
+        return layout.peak_bytes(1) + 512;
     }
     if (tokens >= 129) {
         (void)detail::allocate_nvfp4_a4_workspace(layout, tokens, p.intermediate);
@@ -102,6 +113,15 @@ void swiglu(const Tensor& x, const SwiGLUProfile& p, const SwiGLUWeights& weight
     const auto bytes = capacity(p, tokens);
     auto scope       = ws.scope();
     MemoryArena work(ws.alloc_bytes(bytes));
+    if (p.gate_up_type == QType::Q4_G64_FP16 || p.gate_up_type == QType::Q5_G64_FP16) {
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
+        operand::tensor(x, DType::BF16, {p.hidden, tokens}, 16, op, "x", execution.device());
+        operand::tensor(out, DType::BF16, {p.hidden, tokens}, 16, op, "destination",
+                        execution.device());
+        detail::swiglu_ffn::launch_q45_ffn(x, weights, out, *p.clamp_limit, work, execution);
+#endif
+        return;
+    }
     if (p.gate_up_type == QType::BF16 || p.gate_up_type == QType::Q8_G32_FP16 ||
         detail::swiglu_ffn::scaled_fp8_format(p.gate_up_type)) {
         detail::MoeOperands operands(op, execution);

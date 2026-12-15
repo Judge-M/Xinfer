@@ -128,6 +128,8 @@ void SessionImpl::finish_result(ComputeResult result) {
             const auto prefix = std::span<const TokenId>(row.ids).subspan(1);
             s.ledger.append(prefix);
             s.ledger.append({&*row.control_last_token, 1});
+            s.ngram.ingest(prefix);
+            s.ngram.append(*row.control_last_token);
         }
         s.prefix.commit(std::move(prefixes[b]));
         if (tx.kind == Kind::Replay && s.continuation.metadata.main_frontier == s.replay_target)
@@ -291,6 +293,7 @@ CommitResult Session::commit(PendingBatch&& batch,
             const auto tokens =
                 std::span<const TokenId>(tx.result->rows[b].tokens).first(decision.accepted_tokens);
             s.ledger.append(tokens);
+            s.ngram.ingest(tokens);
             s.prefix.commit(std::move(prefixes[b]));
             s.phase         = !batch.row_sampled(b) ? detail::Phase::Prefill
                               : decision.terminal   ? detail::Phase::Finished

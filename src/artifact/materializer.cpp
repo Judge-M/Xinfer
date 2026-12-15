@@ -258,6 +258,11 @@ CudaHostView MaterializedArtifact::host_transfer_view(StorageId id) const {
     }
     if (!transfer_device_) { return {}; }
     if (tensors_.at(id.index).mapped_host_transfer) {
+        if (!backing.data) {
+            return {{nullptr, backing.geometry.bytes, Device::cpu(), false},
+                    nullptr,
+                    *transfer_device_};
+        }
         return {{backing.data, backing.geometry.bytes, Device::cpu(), false},
                 nullptr,
                 *transfer_device_};
@@ -454,34 +459,88 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     place(plan.device_objects, out.device_storage_.span(), true);
     std::vector<bool> mapped_host(out.tensors_.size());
     if (!plan.mapped_host_objects.empty()) {
-        out.mapped_files_.resize(reader.directory().files.size());
+        const auto file_count = reader.directory().files.size();
+        out.mapped_files_.resize(file_count);
+        out.mapped_paths_.resize(file_count);
+        std::vector<std::unique_ptr<io::ReadOnlyFile>> open_files(file_count);
+        const auto ensure_path = [&](std::size_t file_index) -> const std::filesystem::path* {
+            if (out.mapped_paths_[file_index].empty()) {
+                out.mapped_paths_[file_index] =
+                    reader.open_file(file_index, io::ReadMode::Buffered).path();
+            }
+            return &out.mapped_paths_[file_index];
+        };
         for (const auto& m : plan.mapped_host_objects) {
-            if (!out.mapped_files_[m.file_index].bytes()) {
-                out.mapped_files_[m.file_index] =
-                    io::MappedFile(reader.open_file(m.file_index, io::ReadMode::Buffered).path());
-            }
-            const auto& file = out.mapped_files_[m.file_index];
-            if (m.file_offset > file.bytes() || m.bytes > file.bytes() - m.file_offset) {
-                throw ArtifactError("mapped host object exceeds file length");
-            }
             auto& object       = out.tensors_.at(m.storage.index);
             const auto& tensor = plan.tensors.at(m.storage.index);
             const auto& g      = tensor.geometry;
             if (object.host) { throw ArtifactError("duplicate tensor placement"); }
-            const auto* base             = file.data() + m.file_offset;
-            object.host                  = WeightParent{g, Device::cpu(), base, {}};
+            std::vector<FileSegment> file_segments;
+            file_segments.reserve(m.segments.size());
+            for (const auto& seg : m.segments) {
+                file_segments.push_back(
+                    {ensure_path(seg.file_index), seg.file_offset, seg.bytes});
+            }
+            if (m.can_mmap) {
+                if (!out.mapped_files_[m.file_index].bytes()) {
+                    out.mapped_files_[m.file_index] = io::MappedFile(*ensure_path(m.file_index));
+                }
+                const auto& file = out.mapped_files_[m.file_index];
+                if (m.file_offset > file.bytes() || m.bytes > file.bytes() - m.file_offset) {
+                    throw ArtifactError("mapped host object exceeds file length");
+                }
+                const auto* base = file.data() + m.file_offset;
+                object.host = WeightParent{g, Device::cpu(), base, {}, file.path(), m.file_offset,
+                                           std::move(file_segments)};
+                if (g.matrix_scale_count) {
+                    object.matrix_scales.resize(g.matrix_scale_count);
+                    const auto scale_bytes = std::as_writable_bytes(std::span(object.matrix_scales));
+                    if (g.matrix_scale_offset > g.bytes ||
+                        scale_bytes.size() > g.bytes - g.matrix_scale_offset) {
+                        throw ArtifactError("mapped matrix scales exceed object bounds");
+                    }
+                    std::memcpy(scale_bytes.data(), base + g.matrix_scale_offset,
+                                scale_bytes.size());
+                }
+            } else {
+                object.host = WeightParent{
+                    g, Device::cpu(), nullptr, {}, nullptr, 0, std::move(file_segments)};
+                if (g.matrix_scale_count) {
+                    object.matrix_scales.resize(g.matrix_scale_count);
+                    const auto scale_bytes = std::as_writable_bytes(std::span(object.matrix_scales));
+                    if (g.matrix_scale_offset > g.bytes ||
+                        scale_bytes.size() > g.bytes - g.matrix_scale_offset) {
+                        throw ArtifactError("mapped matrix scales exceed object bounds");
+                    }
+                    std::uint64_t pos    = 0;
+                    std::size_t copied   = 0;
+                    const std::uint64_t want_begin = g.matrix_scale_offset;
+                    const std::uint64_t want_end   = want_begin + scale_bytes.size();
+                    for (const auto& seg : m.segments) {
+                        const std::uint64_t seg_end = pos + seg.bytes;
+                        if (seg_end > want_begin && pos < want_end) {
+                            const std::uint64_t take_from = std::max(pos, want_begin);
+                            const std::uint64_t take_to   = std::min(seg_end, want_end);
+                            const std::size_t len = static_cast<std::size_t>(take_to - take_from);
+                            if (!open_files[seg.file_index]) {
+                                open_files[seg.file_index] = std::make_unique<io::ReadOnlyFile>(
+                                    *ensure_path(seg.file_index), io::ReadMode::Buffered);
+                            }
+                            open_files[seg.file_index]->read_exact(
+                                seg.file_offset + (take_from - pos),
+                                scale_bytes.subspan(copied, len));
+                            copied += len;
+                        }
+                        pos = seg_end;
+                    }
+                    if (copied != scale_bytes.size()) {
+                        throw ArtifactError("failed to read mapped matrix scales from segments");
+                    }
+                }
+            }
             object.mapped_host_transfer  = m.cuda_transfer;
             mapped_host[m.storage.index] = true;
             out.stats_.retained_host_bytes += g.bytes;
-            if (g.matrix_scale_count) {
-                object.matrix_scales.resize(g.matrix_scale_count);
-                const auto scale_bytes = std::as_writable_bytes(std::span(object.matrix_scales));
-                if (g.matrix_scale_offset > g.bytes ||
-                    scale_bytes.size() > g.bytes - g.matrix_scale_offset) {
-                    throw ArtifactError("mapped matrix scales exceed object bounds");
-                }
-                std::memcpy(scale_bytes.data(), base + g.matrix_scale_offset, scale_bytes.size());
-            }
         }
     }
     const bool xinfer_chunked = reader.has_xinfer_chunks();

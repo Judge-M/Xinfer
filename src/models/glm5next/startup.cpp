@@ -44,9 +44,15 @@ RankPreparation::RankPreparation(const artifact::Reader& reader, RankLoadRequest
     auto profile = execution::describe_model(load_->definition(), load_->weight_data(),
                                              load_->expert_data(), load_->rank_plan());
     if (main_experts_ && main_experts_->type() != DeviceType::CUDA &&
-        !load_->definition().expert_banks().empty())
+        !load_->definition().expert_banks().empty()) {
+        if (options_.prefill_chunk == 0) {
+            // Keep default prefill chunks inside hybrid capacity so HostExperts never stalls on
+            // full-bank 160 GiB expert sweeps unless explicitly overridden.
+            options_.prefill_chunk = std::min(128U, options_.max_context);
+        }
         moe_prototype_ =
             describe_moe_plan(*profile, options_.moe, load_->definition().expert_banks());
+    }
     plan_        = plan_execution(std::move(profile), options_, request.index_format,
                                   device.multiprocessor_count(), std::move(request.batches));
     if (request.narrow_dflash_targets) select_narrow_targets(true);
@@ -81,7 +87,7 @@ void RankPreparation::materialize() {
                                  plan_.state.owner.image_bytes;
         const auto min_reserve = fixed + min_context + (32ULL << 20);
         const auto desired_ctx = std::max<std::size_t>(
-            min_context, single_kv + (plan_.use_cuda_graph ? (512ULL << 20) : (64ULL << 20)));
+            min_context, single_kv + (plan_.use_cuda_graph ? (640ULL << 20) : (64ULL << 20)));
         const auto desired_reserve = fixed + desired_ctx;
         const auto geometries =
             moe::decode_geometries(*plan_.batches, plan_.shape.draft_tokens + 1);

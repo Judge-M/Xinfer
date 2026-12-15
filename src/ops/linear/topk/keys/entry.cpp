@@ -1,4 +1,5 @@
 #include "ops/linear/topk/keys/dispatch.h"
+#include "ninfer/ops/linear.h"
 #include "ops/linear/topk/dispatch.h"
 #include "ops/linear/common/operands.h"
 #include "ops/common/host/operands.h"
@@ -10,6 +11,24 @@ namespace ninfer::ops {
 namespace {
 namespace tk             = detail::topk_keys;
 constexpr const char* op = "linear_topk keys";
+
+void validate_fallback(const Tensor& hidden, const Weight& head, int begin, int domain,
+                       LinearPolicy policy, const Tensor& keys, const MemoryArena& arena,
+                       CudaExecutionView execution) {
+    if (begin < 0 || domain <= 0 || std::int64_t(begin) + head.n > INT_MAX)
+        throw std::invalid_argument("linear_topk keys: invalid token range");
+    namespace operand = common::operand;
+    operand::device(arena.device(), execution.device(), op, "workspace");
+    if (keys.ne[1] <= 0 || keys.ne[2] < 1 || std::int64_t(keys.ne[1]) * keys.ne[2] != hidden.ne[1])
+        throw std::invalid_argument("linear_topk keys: expected [16,D,B] for [K,D*B]");
+    operand::tensor(keys, DType::I64, {16, keys.ne[1], keys.ne[2]}, 16, op, "keys",
+                    execution.device());
+    if (head.qtype == QType::BF16)
+        detail::validate_bf16_projection(hidden, head, {}, nullptr, execution, op);
+    else
+        detail::validate_projection_operands(hidden, head, {}, nullptr, execution, op);
+    (void)ops::linear_workspace_capacity_bytes(head.qtype, head.n, head.k, policy, 1, 1);
+}
 
 void validate(const Tensor& hidden, const Weight& head, int begin, int domain, LinearPolicy policy,
               const Tensor& keys, const MemoryArena& arena, CudaExecutionView execution) {
@@ -56,6 +75,22 @@ std::size_t linear_topk_workspace_capacity_bytes(QType type, int rows, int k, Li
                                                  int first, int last) {
     if (first < 1 || last < first)
         throw std::invalid_argument("linear_topk keys: invalid interval");
+    if (!tk::has_fast_plan(type, rows, k, policy)) {
+        const int max_chunk = std::min(last, tk::kFallbackChunkCols);
+        WorkspaceLayoutBuilder layout;
+        (void)layout.alloc(DType::BF16, {rows, max_chunk}, 256);
+        {
+            auto linear_scope = layout.scope();
+            (void)layout.alloc_bytes(
+                ops::linear_workspace_capacity_bytes(type, rows, k, policy, 1, max_chunk), 256);
+        }
+        {
+            auto topk_scope = layout.scope();
+            (void)detail::allocate_linear_topk_workspace(layout, rows, max_chunk,
+                                                        tk::kFallbackWindowRows);
+        }
+        return layout.peak_bytes();
+    }
     (void)tk::select(type, rows, k, policy, 1);
     WorkspaceLayoutBuilder layout;
     detail::for_each_linear_topk_extent(first, last, tk::large_threshold(type), [&](int columns) {
@@ -68,6 +103,28 @@ std::size_t linear_topk_workspace_capacity_bytes(QType type, int rows, int k, Li
 void linear_topk(const Tensor& hidden, const Weight& head, int begin, int domain,
                  LinearPolicy policy, Tensor& keys, MemoryArena& arena,
                  CudaExecutionView execution) {
+    if (!tk::has_fast_plan(head.qtype, head.n, head.k, policy)) {
+        validate_fallback(hidden, head, begin, domain, policy, keys, arena, execution);
+        if (begin >= domain) {
+            detail::launch_linear_topk_zero_keys(keys, execution.stream());
+            return;
+        }
+        auto flat_keys = keys.view({16, hidden.ne[1]});
+        for (int first = 0; first < hidden.ne[1]; first += tk::kFallbackChunkCols) {
+            const int columns = std::min(hidden.ne[1] - first, tk::kFallbackChunkCols);
+            const auto x      = hidden.slice(1, first, columns);
+            auto out          = flat_keys.slice(1, first, columns);
+            auto scope        = arena.scope();
+            auto logits       = arena.alloc(DType::BF16, {head.n, columns}, 256);
+            ops::linear(x, head, logits, policy, arena, execution);
+            auto merge_ws = detail::allocate_linear_topk_workspace(
+                arena, head.n, columns, tk::kFallbackWindowRows);
+            tk::launch_bf16_logits_topk16_partial(logits, begin, domain, merge_ws.partial_keys,
+                                                  merge_ws.producer_groups, execution.stream());
+            detail::launch_linear_topk_merge_keys(merge_ws, out, execution.stream());
+        }
+        return;
+    }
     validate(hidden, head, begin, domain, policy, keys, arena, execution);
     const auto live = live_ranges(hidden, head, keys);
     common::operand::disjoint(live, op);

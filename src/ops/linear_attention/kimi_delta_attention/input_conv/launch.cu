@@ -57,4 +57,9 @@ void launch(const Tensor& x, const Weight& w, const Arguments& a, float* project
     }
     launch_staged_convolution(a, projected, stream);
 }
+
+void launch_staged_convolution_bf16(const Arguments& a, const __nv_bfloat16* projected,
+                                    cudaStream_t stream) {
+    launch_staged_convolution(a, projected, stream);
+}
 } // namespace ninfer::ops::detail::kda_input

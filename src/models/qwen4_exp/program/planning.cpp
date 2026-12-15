@@ -35,7 +35,7 @@ std::shared_ptr<const moe::Plan> describe_moe_plan(const execution::ModelProfile
     std::vector<moe::LayerSpec> layers;
     for (std::size_t i = 0; i < p.text.layers.size(); ++i) {
         const auto& m = p.text.layers[i].moe;
-        moe::LayerSpec layer{m.bank, m.math, ops::MoeEpilogue::Write, {}, {64, 15}};
+        moe::LayerSpec layer{m.bank, m.math, ops::MoeEpilogue::Write, {}, {128, 15}};
         if (o.expert_priority)
             layer.priority = (*o.expert_priority)[i];
         else if (const auto priority = default_expert_priority(p.config.text, i); !priority.empty())
@@ -144,7 +144,9 @@ ExecutionShape describe_execution_shape(const execution::ModelProfile& profile,
             o.use_cuda_graph,
             o.observability.gpu_timing,
             o.speculative.length_policy,
-            o.linear_state_dtype};
+            o.linear_state_dtype,
+            o.speculative.ngram_draft_tokens,
+            o.speculative.ngram_min_match};
 }
 
 std::size_t ExecutionPlan::device_bytes() const {
@@ -237,7 +239,7 @@ std::optional<ExecutionPlan> plan_execution(std::shared_ptr<const execution::Mod
     auto out =
         physical_plan(std::move(profile), table, o, std::move(batches), device, prototype.get(),
                       available_host_bytes);
-    auto budget        = capacity_plan(out, o);
+    auto budget                = capacity_plan(out, o);
     const auto& policy = o.context_capacity;
     if (prototype) {
         const auto capacity = policy.mode == ContextCapacityMode::Explicit

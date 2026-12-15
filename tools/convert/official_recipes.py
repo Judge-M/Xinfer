@@ -722,16 +722,25 @@ def qwen4_35b_a3b(model, recipe, sources):
         )
 
 
-def _glm_dflash2(model, recipe):
+def _glm_dflash2(model, recipe, *, quantize: bool = False):
     if "dflash2" not in model.components:
         return
     for role in ("token_embedding", "output_head"):
         recipe.share("dflash2/" + role, "text/" + role)
     recipe.place("dflash2/*", (2, 2))
     config = model.components["dflash2"]["config"]
+    if quantize:
+        _assign(recipe, "dflash2/feature_projection", Q5)
     for layer in range(config["num_hidden_layers"]):
         prefix = f"dflash2/layers/{layer}/attention/"
         recipe.group(tuple(prefix + role for role in ("key", "value", "query")))
+        if quantize:
+            for role in ("key", "value", "query", "output"):
+                _assign(recipe, prefix + role, Q8)
+            mlp_prefix = f"dflash2/layers/{layer}/mlp/"
+            _assign(recipe, mlp_prefix + "gate", Q5)
+            _assign(recipe, mlp_prefix + "up", Q5)
+            _assign(recipe, mlp_prefix + "down", Q8)
         for role in ("key", "value"):
             recipe.share(prefix + "context_" + role, prefix + role)
 
@@ -752,8 +761,6 @@ def _glm5next_impl(model, recipe, sources, *, rtx5080: bool = False):
         mla_factor_order="head_channel_latent",
     )
     if rtx5080:
-        if "text/token_embedding" in model.parameters:
-            _assign(recipe, "text/token_embedding", Q5)
         if "text/output_head" in model.parameters:
             _assign(recipe, "text/output_head", Q5)
     for name, parameter in model.parameters.items():
@@ -783,7 +790,7 @@ def _glm5next_impl(model, recipe, sources, *, rtx5080: bool = False):
                 fmt = Q8
             _assign(recipe, name, fmt)
     recipe.place("text/*", (0,))
-    _glm_dflash2(model, recipe)
+    _glm_dflash2(model, recipe, quantize=rtx5080)
     for component in ("vision", "mtp"):
         if component in model.components:
             recipe.place(component + "/*", (1 if component == "vision" else 2, 0))

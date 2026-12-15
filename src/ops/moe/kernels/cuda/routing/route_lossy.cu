@@ -28,7 +28,8 @@ __device__ __forceinline__ int weight_rank(const float* weights, int entry, int 
 __global__ void route_tail_skip_kernel(std::int32_t* __restrict__ ids,
                                        float* __restrict__ weights,
                                        const std::int32_t* __restrict__ resident_mask,
-                                       int n_entries, int k, int rank, int n_experts) {
+                                       int n_entries, int k, int rank, int n_experts,
+                                       bool renormalize) {
     __shared__ std::uint32_t keep_bits[kTailSkipWords];
     const int tid = threadIdx.x;
     for (int w = tid; w < kTailSkipWords; w += kTailSkipThreads) {
@@ -47,13 +48,54 @@ __global__ void route_tail_skip_kernel(std::int32_t* __restrict__ ids,
     }
     __syncthreads();
 
-    for (int i = tid; i < n_entries; i += kTailSkipThreads) {
-        const std::int32_t e = ids[i];
-        if (e >= 0 && e < n_experts) {
-            const bool keep = ((keep_bits[e >> 5] >> (e & 31)) & std::uint32_t{1}) != 0;
-            if (!keep) {
-                ids[i]     = -1;
-                weights[i] = 0.0F;
+    if (!renormalize) {
+        for (int i = tid; i < n_entries; i += kTailSkipThreads) {
+            const std::int32_t e = ids[i];
+            if (e >= 0 && e < n_experts) {
+                const bool keep = ((keep_bits[e >> 5] >> (e & 31)) & std::uint32_t{1}) != 0;
+                if (!keep) {
+                    ids[i]     = -1;
+                    weights[i] = 0.0F;
+                }
+            }
+        }
+        return;
+    }
+
+    const int tokens = n_entries / k;
+    for (int tok = tid; tok < tokens; tok += kTailSkipThreads) {
+        const int base = tok * k;
+        float orig_sq  = 0.0F;
+        float kept_sq  = 0.0F;
+        bool any_drop  = false;
+        for (int j = 0; j < k; ++j) {
+            const int idx        = base + j;
+            const std::int32_t e = ids[idx];
+            if (e >= 0 && e < n_experts) {
+                const float w   = weights[idx];
+                orig_sq        += w * w;
+                const bool keep = ((keep_bits[e >> 5] >> (e & 31)) & std::uint32_t{1}) != 0;
+                if (keep) {
+                    kept_sq += w * w;
+                } else {
+                    any_drop = true;
+                }
+            }
+        }
+        if (any_drop) {
+            const float scale = (kept_sq > 0.0F) ? sqrtf(orig_sq / kept_sq) : 1.0F;
+            for (int j = 0; j < k; ++j) {
+                const int idx        = base + j;
+                const std::int32_t e = ids[idx];
+                if (e >= 0 && e < n_experts) {
+                    const bool keep = ((keep_bits[e >> 5] >> (e & 31)) & std::uint32_t{1}) != 0;
+                    if (!keep) {
+                        ids[idx]     = -1;
+                        weights[idx] = 0.0F;
+                    } else {
+                        weights[idx] *= scale;
+                    }
+                }
             }
         }
     }
@@ -62,7 +104,8 @@ __global__ void route_tail_skip_kernel(std::int32_t* __restrict__ ids,
 } // namespace
 
 void route_tail_skip(ExpertRoutes& routes, const std::int32_t* resident_mask,
-                     std::int32_t n_experts, std::int32_t rank, CudaExecutionView execution) {
+                     std::int32_t n_experts, std::int32_t rank, CudaExecutionView execution,
+                     bool renormalize) {
     if (resident_mask == nullptr) {
         return;
     }
@@ -84,7 +127,7 @@ void route_tail_skip(ExpertRoutes& routes, const std::int32_t* resident_mask,
     route_tail_skip_kernel<<<1, kTailSkipThreads, 0, execution.stream()>>>(
         static_cast<std::int32_t*>(routes.ids.data),
         static_cast<float*>(routes.coefficients.data), resident_mask, n_entries, k, rank,
-        n_experts);
+        n_experts, renormalize);
     CUDA_CHECK(cudaGetLastError());
 }
 

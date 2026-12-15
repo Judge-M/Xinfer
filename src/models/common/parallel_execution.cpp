@@ -1,4 +1,5 @@
 #include "models/common/parallel_execution.h"
+#include "core/transfer.h"
 #include "distributed/communication.h"
 #include "ninfer/ops/collective.h"
 
@@ -62,7 +63,8 @@ void ParallelExecution::sum(Tensor& value, CudaExecutionView cuda) {
 #if NINFER_ENABLE_DISTRIBUTED
     ops::all_reduce(value, value, distributed::Reduction::Sum, *binding_.group, cuda);
 #else
-    throw std::logic_error("distributed execution was not built");
+    (void)value;
+    (void)cuda;
 #endif
 }
 
@@ -71,7 +73,11 @@ void ParallelExecution::sum_scatter(const Tensor& source, Tensor& destination,
 #if NINFER_ENABLE_DISTRIBUTED
     ops::reduce_scatter(source, destination, distributed::Reduction::Sum, *binding_.group, cuda);
 #else
-    throw std::logic_error("distributed execution was not built");
+    if (source.bytes() != destination.bytes())
+        throw std::invalid_argument("single-rank sum_scatter requires equal sizes");
+    if (source.data != destination.data && source.bytes())
+        copy_bytes_async({destination.data, destination.bytes(), destination.device},
+                         {source.data, source.bytes(), source.device}, cuda);
 #endif
 }
 
@@ -89,7 +95,11 @@ void ParallelExecution::gather(const Tensor& source, Tensor& destination, CudaEx
 #if NINFER_ENABLE_DISTRIBUTED
     ops::all_gather(source, destination, *binding_.group, cuda);
 #else
-    throw std::logic_error("distributed execution was not built");
+    if (source.bytes() != destination.bytes())
+        throw std::invalid_argument("single-rank gather requires equal sizes");
+    if (source.data != destination.data && source.bytes())
+        copy_bytes_async({destination.data, destination.bytes(), destination.device},
+                         {source.data, source.bytes(), source.device}, cuda);
 #endif
 }
 
@@ -111,7 +121,9 @@ void ParallelExecution::broadcast(Tensor& value, std::uint32_t owner, CudaExecut
 #if NINFER_ENABLE_DISTRIBUTED
     ops::broadcast(value, owner, *binding_.group, cuda);
 #else
-    throw std::logic_error("distributed execution was not built");
+    (void)value;
+    if (owner != 0) throw std::invalid_argument("single-rank broadcast owner must be 0");
+    (void)cuda;
 #endif
 }
 
@@ -120,7 +132,8 @@ void ParallelExecution::exchange(std::span<const distributed::PeerTransfer> tran
 #if NINFER_ENABLE_DISTRIBUTED
     binding_.group->exchange(transfers, execution);
 #else
-    throw std::logic_error("distributed execution was not built");
+    if (!transfers.empty()) throw std::logic_error("distributed execution was not built");
+    (void)execution;
 #endif
 }
 

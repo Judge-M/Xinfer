@@ -47,8 +47,8 @@ All `19` models below ship in `< 4 GB` DirectStorage-packed `.xinfer` v1 shards 
 | **8–16 GB + 32 GB** | **Inkling-2-Mini** | [Inkling-2-Mini](https://huggingface.co/Xinfer/Inkling-2-Mini-Xinfer) / [Huihui-Abliterated](https://huggingface.co/Xinfer/Huihui-Inkling-2-Mini-abliterated-Xinfer) | `18.81 GiB` (6 shards) / `18.45 GiB` (5 shards) | 26.4B / 3.4B active w/ `dspark` (`K=7`) · `2.82 GiB` dense GPU weights + `HostExperts` |
 | **12–16 GB + 32 GB** | **Qwen3.6-35B-A3B** | [Qwen3.6-35B-A3B](https://huggingface.co/Xinfer/Qwen3.6-35B-A3B-Xinfer) / [Huihui-Abliterated](https://huggingface.co/Xinfer/Huihui-Qwen3.6-35B-A3B-abliterated-Xinfer) | `20.46 GiB` (6 shards) | `text,mtp` · `3.15 GiB` dense GPU weights + GPU expert LRU cache + `--disk-kv-path` |
 | **12–16 GB + 32 GB** | **Qwen4-35B-A3B** | [Qwen4-35B-A3B](https://huggingface.co/Xinfer/Qwen4-35B-A3B-Xinfer) / [Uncensored](https://huggingface.co/Xinfer/Qwen4-35B-A3B-Uncensored-Xinfer) | `32.28 GiB` (9 shards) | 256 experts (`Qwen4Exp`) + DirectStorage NF4 Disk PLE + `--disk-kv-path` |
-| **16 GB + 32 GB + NVMe** | **Qwen3.8-Flash-Next** | [Qwen3.8-Flash-Next](https://huggingface.co/Xinfer/Qwen3.8-Flash-Next-Xinfer) / [Huihui-Abliterated](https://huggingface.co/Xinfer/Huihui-Qwen3.8-Flash-Next-abliterated-Xinfer) | `101.00 GiB` (28 shards) | 512 experts (`Qwen4Exp`), DirectStorage Disk PLE & NVMe streaming (`text,vision,mtp`) |
-| **16 GB+ + 32 GB + NVMe** | **GLM-5.3-Flash** | [GLM-5.3-Flash](https://huggingface.co/Xinfer/GLM-5.3-Flash-Xinfer) / [Abliterated](https://huggingface.co/Xinfer/GLM-5.3-Flash-abliterated-Xinfer) | `178.14 GiB` / `178.22 GiB` (89 shards) | Hybrid KDA/MLA MoE · uncompressed `NVFP4` experts mapped directly from NVMe (`--spec none` on 16 GB) |
+| **16 GB + 32 GB + NVMe** | **Qwen3.8-Flash-Next** | [Qwen3.8-Flash-Next](https://huggingface.co/Xinfer/Qwen3.8-Flash-Next-Xinfer) / [Huihui-Abliterated](https://huggingface.co/Xinfer/Huihui-Qwen3.8-Flash-Next-abliterated-Xinfer) | `101.00 GiB` (28 shards) | 512 experts (`Qwen4Exp`), Disk PLE, `MTP=2` + N-gram + tiered Host-RAM `route_prior` (`73.8 tok/s` coding / `83.9 tok/s` copy on RTX 5080) |
+| **16 GB+ + 32 GB + NVMe** | **GLM-5.3-Flash** | [GLM-5.3-Flash](https://huggingface.co/Xinfer/GLM-5.3-Flash-Xinfer) / [Abliterated](https://huggingface.co/Xinfer/GLM-5.3-Flash-abliterated-Xinfer) | `175.70 GiB` (`88` shards) | Hybrid KDA/MLA MoE (`glm5next_5080`) · NVFP4 experts + `dflash2` + N-gram + tiered `route_prior` (`11.7 tok/s` coding / `19.9 tok/s` copy on RTX 5080) |
 
 <details>
 <summary>Custom Safetensors conversion, upstream <code>.ninfer</code> v3 repos, and v2->v3 upgrade notes</summary>
@@ -98,10 +98,19 @@ xinfer.exe C:\AI\models\qwen3_8_27b_5080.xinfer `
   --max-context 65536 --memory-headroom 256MiB --max-tokens 1024 `
   --disk-kv-path C:\AI\xinfer-disk-kv --disk-kv-capacity 64GiB --prefix-reuse
 
-# GLM-5.3-Flash on RTX 5080 (16 GB VRAM + 32 GB RAM + NVMe-mapped experts):
+# Qwen3.8-Flash-Next on RTX 5080 (MTP=2 + N-gram + Tiered route_prior):
+xinfer.exe C:\AI\models\qwen3_8_flash_next.xinfer `
+  --vram-past-budget --embedding-host --kv-dtype fp8 `
+  --max-context 32768 --memory-headroom 256MiB `
+  --spec mtp --draft-tokens 2 --ngram-draft-tokens 8 --ngram-min-match 6 `
+  --route-prior 3.5 --route-tail-skip 2 --prompt "Hi"
+
+# GLM-5.3-Flash on RTX 5080 (16 GB VRAM + 32 GB RAM + DFlash2 + N-gram):
 xinfer.exe C:\AI\models\glm5_3_flash.xinfer `
   --vram-past-budget --embedding-host --kv-dtype fp8 `
-  --max-context 4096 --memory-headroom 256MiB --spec none --prompt "Hi"
+  --max-context 8192 --memory-headroom 256MiB `
+  --spec dflash2 --draft-tokens 1 --ngram-draft-tokens 7 --ngram-min-match 6 `
+  --route-prior 0.75 --route-tail-skip 2 --prompt "Hi"
 
 # Offline perplexity evaluation:
 xinfer-perplexity.exe C:\AI\models\qwen3_8_27b_5080.xinfer --corpus corpus.txt --max-context 4096 --kv-dtype nvfp4

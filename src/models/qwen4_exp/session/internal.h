@@ -2,6 +2,7 @@
 
 #include "models/qwen4_exp/session/session.h"
 #include "models/common/speculative/round_plan.h"
+#include "models/common/speculative/ngram_proposer.h"
 #include "models/qwen4_exp/state/continuation.h"
 #include "models/qwen4_exp/definition.h"
 #include "models/common/context/snapshot.h"
@@ -100,6 +101,7 @@ struct Sequence {
     bool computing                = false;
     SpeculativeStats speculative;
     speculative::SequenceSpeculativeState speculative_state;
+    speculative::NgramProposer ngram{1U << 16, 1U << 15};
 };
 
 struct Suspended {

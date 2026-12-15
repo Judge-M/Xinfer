@@ -19,7 +19,14 @@ struct Plan {
 
 int large_threshold(QType type);
 
+inline constexpr std::int32_t kFallbackWindowRows = 512;
+inline constexpr std::int32_t kFallbackChunkCols  = 16;
+
+bool has_fast_plan(QType type, int rows, int k, LinearPolicy policy);
 Plan select(QType type, int rows, int k, LinearPolicy policy, int columns);
+void launch_bf16_logits_topk16_partial(const Tensor& logits, std::int32_t begin,
+                                       std::int32_t domain, Tensor& partial_keys,
+                                       std::int32_t producer_groups, cudaStream_t stream);
 Plan select_bf16(int columns);
 Plan select_mxfp8(int columns);
 Plan select_q4(int columns);

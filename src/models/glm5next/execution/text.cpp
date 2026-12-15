@@ -212,6 +212,9 @@ void TextRun::finish_mixer(std::uint32_t layer) {
                 batch_.attention.from_gather, output, cuda_);
         }
     }
+    // Deterministic parity keeps alternating mHC buffers aligned even when graph
+    // capture invokes mixer recording both standalone and inside a steady layer graph.
+    coefficients_ = 0;
     next_pre(parameters_.text.layers.at(layer).mlp_hc);
 }
 
@@ -264,6 +267,7 @@ void TextRun::finish_layer(std::uint32_t layer) {
                 feature     = execution_.features.slice(0, slot * h, h);
             }
         }
+        coefficients_ = 1;
         next_pre(parameters_.text.layers[layer + 1].attention_hc, feature, layer + 1);
     }
 }

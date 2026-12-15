@@ -188,6 +188,18 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         if (adaptive_length) adaptive.reserve(members.size());
         if (measure_cost) frontiers.reserve(members.size());
         std::vector<speculative::RowGrowth> growth(members.size());
+        std::vector<std::vector<TokenId>> preset_drafts;
+        std::vector<std::uint32_t> preset_extents;
+        std::vector<TokenId> ngram_history;
+        const auto model_draft_cap =
+            p.shape.dflash_draft_tokens ? p.shape.dflash_draft_tokens : p.shape.draft_tokens;
+        const auto ngram_budget = p.shape.ngram_draft_tokens;
+        const auto ngram_min    = p.shape.ngram_min_match;
+        bool any_preset = false, all_preset = p.shape.draft_tokens != 0 && ngram_budget != 0;
+        if (all_preset) {
+            preset_drafts.resize(members.size());
+            preset_extents.resize(members.size());
+        }
         const auto mark = p.next_membership_mark();
         for (std::size_t b = 0; b < members.size(); ++b) {
             auto& s      = p.sequence(members[b]);
@@ -200,9 +212,22 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
             s.membership_mark      = mark;
             const auto room        = p.shape.max_context - f - 1;
             const bool can_propose = options.mtp() ? f != 0 : p.shape.draft_tokens <= room;
-            const auto hard =
-                can_propose ? std::min({p.shape.draft_tokens, room, selection.draft_budget(b)})
-                            : 0U;
+            const auto row_budget  = can_propose ? std::min(room, selection.draft_budget(b)) : 0U;
+            std::uint32_t hard     = std::min(model_draft_cap, row_budget);
+            if (row_budget && ngram_budget) {
+                s.ledger.copy(0, s.ledger.size(), ngram_history);
+                auto match = s.ngram.propose(
+                    ngram_history, std::min({ngram_budget, p.shape.draft_tokens, row_budget}),
+                    ngram_min);
+                if (!match.tokens.empty()) {
+                    preset_drafts[b]  = std::move(match.tokens);
+                    preset_extents[b] = static_cast<std::uint32_t>(preset_drafts[b].size());
+                    hard              = preset_extents[b];
+                    any_preset        = true;
+                } else if (hard) {
+                    all_preset = false;
+                }
+            }
             limits.push_back({s.continuation.metadata.placement.value, hard, hard});
             if (measure_cost) frontiers.push_back(f);
             if (adaptive_length) adaptive.push_back({limits.back(), f, &s.speculative_state});
@@ -225,9 +250,20 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         }
         auto batch      = plan_batch(tx.rows, *p.plan.batches, true);
         const auto path = p.plan.decode_routes ? ExecutionPath::Graph : ExecutionPath::Eager;
-        tx.round =
-            selection.select(p.shape.length_policy, batch.shape, path, p.plan.decode_routes.get(),
-                             p.cost_model, limits, adaptive, p.shape.max_context);
+        if (any_preset && all_preset && !selection.budgets.empty()) {
+            for (std::size_t b = 0; b < members.size(); ++b) {
+                preset_extents[b] = std::min(preset_extents[b], limits[b].granted_limit);
+                if (preset_drafts[b].size() > preset_extents[b])
+                    preset_drafts[b].resize(preset_extents[b]);
+            }
+            tx.round = speculative::DecodeRoundPlan::select(
+                p.shape.speculative, p.shape.draft_tokens, p.plan.batches->attention_owners(),
+                batch.shape, path, p.plan.decode_routes.get(), limits, preset_extents);
+        } else {
+            tx.round = selection.select(p.shape.length_policy, batch.shape, path,
+                                        p.plan.decode_routes.get(), p.cost_model, limits, adaptive,
+                                        p.shape.max_context);
+        }
         if (!tx.round) return {};
         if (p.shape.draft_tokens) {
             tx.could_speculate.reserve(limits.size());
@@ -236,9 +272,20 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         if (measure_cost)
             tx.cost_query = speculative::CostQuery::from_plan(p.shape.speculative, *tx.round,
                                                               frontiers, p.shape.max_context);
-        tx.record_online_cost = selection.record_online_cost;
+        tx.record_online_cost = selection.record_online_cost && !(any_preset && all_preset);
         prepared              = true;
         const auto extents    = tx.round->verify_drafts();
+        if (any_preset) {
+            for (std::size_t b = 0; b < members.size(); ++b) {
+                if (preset_drafts[b].empty()) continue;
+                if (extents[b] < preset_drafts[b].size())
+                    preset_drafts[b].resize(extents[b]);
+                else if (extents[b] > preset_drafts[b].size())
+                    preset_drafts[b].clear();
+            }
+            if (std::ranges::none_of(preset_drafts, [](const auto& v) { return !v.empty(); }))
+                any_preset = false;
+        }
         for (std::size_t b = 0; b < members.size(); ++b) growth[b].prepare(extents[b]);
         for (auto& row : growth) row.adopt();
         for (std::size_t b = 0; b < members.size(); ++b) {
@@ -251,9 +298,13 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
                 : nullptr;
         Work work;
         if (tx.round->route().width > 1) {
-            tx.kind        = Kind::Speculative;
-            work.operation = SpeculativeWork{
-                tx.rows, {extents.begin(), extents.end()}, std::move(batch), std::move(geometry)};
+            tx.kind = Kind::Speculative;
+            SpeculativeWork spec{tx.rows,
+                                 {extents.begin(), extents.end()},
+                                 std::move(batch),
+                                 std::move(geometry)};
+            if (any_preset) spec.preset_drafts = std::move(preset_drafts);
+            work.operation = std::move(spec);
         } else {
             work.operation = ForwardWork{ForwardKind::Ordinary, SampleKind::NextToken, tx.rows, {},
                                          std::move(batch),      std::move(geometry)};

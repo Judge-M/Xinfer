@@ -46,6 +46,8 @@ void launch_q8_ffn_join(const Tensor&, const SwiGLUWeights&, Tensor&,
                         RoutedSwiGLUContribution routed, float limit, MemoryArena&, cudaStream_t);
 void launch_bf16_ffn(const Tensor&, const SwiGLUWeights&, Tensor&, float limit, MemoryArena&,
                      cudaStream_t);
+void launch_q45_ffn(const Tensor&, const SwiGLUWeights&, Tensor&, float limit, MemoryArena&,
+                    CudaExecutionView);
 void launch_nvfp4_gu_float(const Tensor&, const Weight&, float*, float limit, MemoryArena&,
                            cudaStream_t);
 void launch_bf16_gu_float(const Tensor&, const Weight&, float*, float limit, cudaStream_t);

@@ -92,7 +92,8 @@ const SplitShape& select(ProjectionProfile weights, const auto& rows) {
             &kQ8SplitN8192K2048,     &kQ8SplitN1664K2048,     &kQ8SplitN9856K2048,
             &kQ8SplitN1152K2048,     &kQ8SplitN5120K2048,     &kQ8SplitN6144N2048K2048,
             &kQ8SplitN10240K2560,    &kQ8SplitN8192N4096K2560, &kQ8SplitN10240K4096,
-            &kQ8SplitN8192N4096K4096};
+            &kQ8SplitN8192N4096K4096, &kQ8SplitN1024N1024N4096K4096,
+            &kQ8SplitN1024N1024N4096K2560};
         return match(shapes, weights, rows);
     }
     case QType::FP8_E4M3FN_ROW_BF16: {

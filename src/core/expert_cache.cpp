@@ -1,6 +1,7 @@
 #include "core/expert_cache.h"
 
 #include "core/buffer.h"
+#include "core/io/file.h"
 #include "core/transfer.h"
 #include "core/vmm_buffer.h"
 
@@ -9,6 +10,7 @@
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace ninfer {
 namespace {
@@ -104,6 +106,13 @@ ExpertCacheRequirements describe_expert_cache(std::span<const ExpertBankSource> 
         }
         if (bank.gate_up.parent->device == Device::cpu()) {
             const auto validate_upload = [](const WeightBankView& matrix, CudaHostView upload) {
+                if (matrix.parent->data == nullptr && !matrix.parent->mapped_segments.empty()) {
+                    if (upload.cuda_device.type() != DeviceType::CUDA) {
+                        throw std::invalid_argument(
+                            "File-segmented expert source requires valid target CUDA device");
+                    }
+                    return;
+                }
                 validate_memory(upload.host);
                 if (upload.host.data != matrix.parent->data ||
                     upload.host.bytes < matrix.parent->geometry.bytes ||
@@ -191,6 +200,34 @@ struct ExpertCache::Impl {
     ExpertCacheUsage counters;
     bool has_unpinned_source = false;
     bool failed              = false;
+    mutable std::unordered_map<const std::filesystem::path*, std::unique_ptr<io::ReadOnlyFile>>
+        segment_files;
+
+    void read_parent_segments(const WeightParent& parent, std::uint64_t offset,
+                              std::span<std::byte> dst) const {
+        std::uint64_t pos   = 0;
+        std::size_t written = 0;
+        const std::uint64_t want_begin = offset;
+        const std::uint64_t want_end   = offset + dst.size();
+        for (const auto& seg : parent.mapped_segments) {
+            const std::uint64_t seg_end = pos + seg.bytes;
+            if (seg_end > want_begin && pos < want_end) {
+                const std::uint64_t from = std::max(pos, want_begin);
+                const std::uint64_t to   = std::min(seg_end, want_end);
+                const std::size_t len    = static_cast<std::size_t>(to - from);
+                auto& f                  = segment_files[seg.path];
+                if (!f) {
+                    f = std::make_unique<io::ReadOnlyFile>(*seg.path, io::ReadMode::Buffered);
+                }
+                f->read_exact(seg.file_offset + (from - pos), dst.subspan(written, len));
+                written += len;
+            }
+            pos = seg_end;
+        }
+        if (written != dst.size()) {
+            throw std::runtime_error("ExpertCache: short read across mapped weight segments");
+        }
+    }
 
     void* pool_data() noexcept { return use_vmm ? vmm_pool.data() : pool.data(); }
     const void* pool_data() const noexcept { return use_vmm ? vmm_pool.data() : pool.data(); }
@@ -496,8 +533,8 @@ struct ExpertCache::Impl {
             for (std::size_t p = 0; p < input.size(); ++p) {
                 if (!input[p].expert_bytes) { continue; }
                 const auto offset = input[p].offset + entry.key.expert * input[p].expert_stride;
-                visit(upload, offset, input[p].expert_bytes, input[p].expert_stride,
-                       output[p].offset);
+                visit(bank.parent, upload, offset, input[p].expert_bytes, input[p].expert_stride,
+                      output[p].offset);
             }
         };
         matrix(source.gate_up, source.gate_up_upload, layout.gate_up);
@@ -507,8 +544,8 @@ struct ExpertCache::Impl {
     void append_copy(Slot& slot, std::size_t i, std::size_t limit) {
         auto& entry             = entries[i];
         std::size_t plane_begin = 0;
-        planes(i, [&](CudaHostView source, std::size_t offset, std::size_t bytes, std::size_t,
-                      std::size_t target) {
+        planes(i, [&](const WeightParent* parent, CudaHostView source, std::size_t offset,
+                      std::size_t bytes, std::size_t, std::size_t target) {
             const auto plane_end = plane_begin + bytes;
             if (entry.copied >= plane_begin && entry.copied < plane_end &&
                 slot.payload_bytes < limit &&
@@ -519,9 +556,13 @@ struct ExpertCache::Impl {
                     if (source.host.host_pinned) return source.subspan(offset + from, count);
                     auto* dst_staging =
                         static_cast<std::byte*>(slot.data_staging.data()) + slot.payload_bytes;
-                    std::memcpy(dst_staging,
-                                static_cast<const std::byte*>(source.host.data) + offset + from,
-                                count);
+                    if (source.host.data != nullptr) {
+                        std::memcpy(dst_staging,
+                                    static_cast<const std::byte*>(source.host.data) + offset + from,
+                                    count);
+                    } else {
+                        read_parent_segments(*parent, offset + from, {dst_staging, count});
+                    }
                     return slot.data_staging_view.subspan(slot.payload_bytes, count);
                 }();
                 slot.data_copies.append(
@@ -536,6 +577,8 @@ struct ExpertCache::Impl {
     bool affine_batch() const {
         if (completed.size() < 64) { return false; }
         const auto& first = entries[completed.front()];
+        const auto& bank  = sources[first.key.bank.index];
+        if (!bank.gate_up.parent->data || !bank.down.parent->data) { return false; }
         for (std::size_t n = 0; n < completed.size(); ++n) {
             const auto& entry = entries[completed[n]];
             if (entry.key.bank != first.key.bank || entry.key.expert != first.key.expert + n ||
@@ -549,8 +592,8 @@ struct ExpertCache::Impl {
     void upload_affine() {
         const auto first = completed.front();
         const auto rows  = completed.size();
-        planes(first, [&](CudaHostView source, std::size_t offset, std::size_t bytes,
-                          std::size_t stride, std::size_t target) {
+        planes(first, [&](const WeightParent*, CudaHostView source, std::size_t offset,
+                          std::size_t bytes, std::size_t stride, std::size_t target) {
             const auto source_bytes      = (rows - 1) * stride + bytes;
             const auto destination_bytes = (rows - 1) * size(first) + bytes;
             copy_host_2d_async(

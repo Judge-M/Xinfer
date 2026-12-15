@@ -325,13 +325,15 @@ void RankProgramImpl::prepare_main() {
                                .head          = f.verify || forward->sample != SampleKind::None,
                                .active_tokens = dimension(f.batch.active_tokens)};
         if (!host_ple) {
-            if (f.verify) {
+            if (f.verify && !f.preset_drafts) {
                 f.target_replay.readback = std::ranges::any_of(f.rows, &WorkRow::constrained);
                 const ProposalReplay proposal{.buckets = f.draft_buckets};
                 if (graphs->topology() == ProposalTopology::SplitProposal)
                     graphs->launch_proposal(route, proposal);
                 else
                     f.target_replay.proposal = proposal;
+            } else if (f.verify && f.preset_drafts) {
+                f.target_replay.readback = std::ranges::any_of(f.rows, &WorkRow::constrained);
             }
             (void)graphs->start_target(route, f.target_replay);
             request_decision();

@@ -30,19 +30,37 @@ ExecutionShape shape(const execution::ModelProfile& p, const EngineOptions& o,
             "GLM5Next causal scoring requires single-request Text resources");
     if (o.context_cache.host_capacity_bytes.value_or(0))
         throw std::invalid_argument("GLM5Next execution uses device-resident Context storage");
+    std::uint32_t max_drafts    = o.speculative.draft_tokens;
+    std::uint32_t dflash_drafts = o.speculative.draft_tokens;
+    bool narrow                 = false;
+    if (p.draft && o.speculative.backend == SpeculativeBackend::DFlash2 &&
+        p.config.draft && p.config.draft->dflash2 &&
+        o.speculative.ngram_draft_tokens > max_drafts) {
+        const auto bs          = p.config.draft->training_block_size.value_or(8U);
+        const auto block_limit = bs > 1 ? bs - 1 : 0U;
+        const auto ngram_limit = std::min(o.speculative.ngram_draft_tokens, block_limit);
+        if (ngram_limit > max_drafts) {
+            max_drafts = ngram_limit;
+            narrow     = o.use_cuda_graph && o.purpose == EnginePurpose::Generation &&
+                     dflash_drafts >= 1 && dflash_drafts < max_drafts;
+        }
+    }
     return {o.max_context,
             o.max_concurrency,
             std::min(o.prefill_chunk ? o.prefill_chunk : 4096U, o.max_context),
-            o.speculative.draft_tokens,
+            max_drafts,
             o.kv_cache,
             index_format,
             o.purpose,
             o.context_cache.enabled,
             o.observability.gpu_timing,
             o.speculative.backend,
-            false,
+            narrow,
             o.speculative.length_policy,
-            o.linear_state_dtype};
+            o.linear_state_dtype,
+            dflash_drafts,
+            o.speculative.ngram_draft_tokens,
+            o.speculative.ngram_min_match};
 }
 
 context::ContextDirectorySpec schema(const ExecutionPlan& p, std::size_t capacity, bool global) {
@@ -130,7 +148,7 @@ describe_moe_plan(const execution::ModelProfile& profile, const MoeOptions& o,
         } else {
             std::iota(priority.begin(), priority.end(), 0U);
         }
-        const moe::HybridPolicy hybrid{32, 16};
+        const moe::HybridPolicy hybrid{128, 16};
         layers.push_back(
             {m->bank,
              {m->math.routed, m->math.shared},

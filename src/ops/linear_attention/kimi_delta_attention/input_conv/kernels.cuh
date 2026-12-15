@@ -160,8 +160,24 @@ struct FloatOutput {
     }
 };
 
-template <class ConvWeight = float, bool Ragged = false>
-__global__ void conv_kernel(Arguments a, const float* projected) {
+__device__ inline float read_proj(const float* projected, std::int64_t idx) {
+    return projected[idx];
+}
+
+__device__ inline float read_proj(const __nv_bfloat16* projected, std::int64_t idx) {
+    return __bfloat162float(projected[idx]);
+}
+
+__device__ inline __nv_bfloat16 read_proj_bf16(const float* projected, std::int64_t idx) {
+    return __float2bfloat16_rn(projected[idx]);
+}
+
+__device__ inline __nv_bfloat16 read_proj_bf16(const __nv_bfloat16* projected, std::int64_t idx) {
+    return projected[idx];
+}
+
+template <class ConvWeight = float, bool Ragged = false, class Projected = float>
+__global__ void conv_kernel(Arguments a, const Projected* projected) {
     const int c    = blockIdx.x * blockDim.x + threadIdx.x;
     const int proj = a.projection_features;
     if constexpr (Ragged) {
@@ -174,7 +190,7 @@ __global__ void conv_kernel(Arguments a, const float* projected) {
                 const int s = a.token_to_seq[col], t = col - a.cu_seqlens[s];
                 if (i == 0 || t == 0) {
                     const auto load = [&](int lag) {
-                        if (t >= lag) return projected[(col - lag) * proj + c];
+                        if (t >= lag) return read_proj(projected, (col - lag) * proj + c);
                         return __bfloat162float(
                             a.source[a.source_offsets[s] / 2 + (t + 3LL - lag) * proj + c]);
                     };
@@ -182,7 +198,7 @@ __global__ void conv_kernel(Arguments a, const float* projected) {
                     h1 = load(2);
                     h2 = load(1);
                 }
-                const float p = projected[col * proj + c];
+                const float p = read_proj(projected, col * proj + c);
                 store_output_column(a, c, col,
                                     convolution<ConvWeight>(a.weights, proj, c, h0, h1, h2, p));
                 h0 = h1;
@@ -198,7 +214,7 @@ __global__ void conv_kernel(Arguments a, const float* projected) {
                     if (t < 0)
                         return __bfloat162float(
                             a.source[a.source_offsets[b] / 2 + (t + 3LL) * proj + c]);
-                    return projected[(static_cast<std::int64_t>(b) * a.width + t) * proj + c];
+                    return read_proj(projected, (static_cast<std::int64_t>(b) * a.width + t) * proj + c);
                 };
                 if (t0 < n) {
                     float h0 = load(t0 - 3), h1 = load(t0 - 2), h2 = load(t0 - 1);
@@ -227,8 +243,8 @@ __global__ void conv_kernel(Arguments a, const float* projected) {
     }
 }
 
-template <bool Ragged>
-__global__ void history_kernel(Arguments a, const float* projected) {
+template <bool Ragged, class Projected = float>
+__global__ void history_kernel(Arguments a, const Projected* projected) {
     const int c    = blockIdx.x * blockDim.x + threadIdx.x;
     const int proj = a.projection_features;
     for (std::int64_t b = blockIdx.y; b < a.batch; b += gridDim.y) {
@@ -240,7 +256,7 @@ __global__ void history_kernel(Arguments a, const float* projected) {
         for (int j = 0; j < 3; ++j) {
             const int t = n - 3 + j;
             tail[j]     = t < 0 ? a.source[a.source_offsets[b] / 2 + (t + 3LL) * proj + c]
-                                : __float2bfloat16_rn(projected[(begin + t) * proj + c]);
+                                : read_proj_bf16(projected, (begin + t) * proj + c);
         }
 #pragma unroll
         for (int j = 0; j < 3; ++j)
@@ -249,23 +265,24 @@ __global__ void history_kernel(Arguments a, const float* projected) {
     }
 }
 
-inline void launch_staged_convolution(const Arguments& a, const float* projected,
+template <class Projected>
+inline void launch_staged_convolution(const Arguments& a, const Projected* projected,
                                       cudaStream_t stream) {
     constexpr int block = 128, limit = common::kCudaGridYLimit;
     const auto tiles = std::min<std::int64_t>((a.width + 3LL) / 4, limit);
     const int rows   = std::min(a.batch, limit);
     const int blocks = a.projection_features / block;
     if (a.token_to_seq)
-        conv_kernel<float, true><<<dim3(blocks, tiles), block, 0, stream>>>(a, projected);
+        conv_kernel<float, true, Projected><<<dim3(blocks, tiles), block, 0, stream>>>(a, projected);
     else
-        conv_kernel<float><<<dim3(blocks, tiles, rows), block, 0, stream>>>(a, projected);
+        conv_kernel<float, false, Projected><<<dim3(blocks, tiles, rows), block, 0, stream>>>(a, projected);
     CUDA_CHECK(cudaGetLastError());
 
     if (a.destination) {
         if (a.token_to_seq)
-            history_kernel<true><<<dim3(blocks, rows), block, 0, stream>>>(a, projected);
+            history_kernel<true, Projected><<<dim3(blocks, rows), block, 0, stream>>>(a, projected);
         else
-            history_kernel<false><<<dim3(blocks, rows), block, 0, stream>>>(a, projected);
+            history_kernel<false, Projected><<<dim3(blocks, rows), block, 0, stream>>>(a, projected);
         CUDA_CHECK(cudaGetLastError());
     }
 }

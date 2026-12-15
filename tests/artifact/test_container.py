@@ -6,8 +6,9 @@ import struct
 
 import pytest
 
+from tools.artifact.inspect import artifact_summary
 from tools.artifact.reader import Artifact
-from tools.artifact.framing import HEADER, MAGIC, PART_MAGIC
+from tools.artifact.framing import HEADER, MAGIC, PART_MAGIC, XINFER_MAGIC, XINFER_PART_MAGIC
 from tools.artifact.schema import (
     ArtifactError,
     ResourceSpec,
@@ -213,3 +214,55 @@ def test_default_file_limit_accounts_for_framing():
     assert same_start == start and len(directory.files) == 1
     with pytest.raises(ArtifactError):
         layout_directory("small.ninfer", description, 1 << 64)
+
+
+def test_xinfer_physical_bytes_differs_from_payload_bytes(tmp_path):
+    """Inspecting .xinfer artifacts must check physical_bytes rather than virtual payload_bytes."""
+    path = tmp_path / "packed.xinfer"
+    part_name = "packed.xinfer.part-0001"
+    part_path = tmp_path / part_name
+    aid = bytes.fromhex("00112233445566778899aabbccddeeff")
+    phys0, phys1 = 4096, 8192
+    directory = {
+        "components": {"text": {"config": {"architectures": ["Qwen3_5ForCausalLM"]}}},
+        "objects": [
+            {
+                "id": "w",
+                "kind": "tensor",
+                "shape": [2, 2],
+                "format": "bf16",
+                "layout": "contiguous_le_v1",
+                "offset": 0,
+                "bytes": 65536,
+            }
+        ],
+        "bindings": {"text/weight": {"object": "w"}},
+        "uses": [{"parameter": "text/weight", "input": "text/input"}],
+        "files": [
+            {"path": None, "payload_bytes": 32768, "physical_bytes": phys0},
+            {"path": part_name, "payload_bytes": 32768, "physical_bytes": phys1},
+        ],
+        "metadata": {},
+        "provenance": {},
+    }
+    raw_json = encode_directory(directory)
+    payload_offset = (HEADER.size + len(raw_json) + 4095) // 4096 * 4096
+    path.write_bytes(
+        HEADER.pack(XINFER_MAGIC, len(raw_json), aid)
+        + raw_json
+        + b"\x00" * (payload_offset - HEADER.size - len(raw_json))
+        + b"\x00" * phys0
+    )
+    part_path.write_bytes(
+        HEADER.pack(XINFER_PART_MAGIC, 1, aid)
+        + b"\x00" * (4096 - HEADER.size)
+        + b"\x00" * phys1
+    )
+
+    with Artifact(path) as reader:
+        assert reader.payload_bytes == 65536
+        assert reader.file_bytes == payload_offset + phys0 + 4096 + phys1
+        summary = artifact_summary(reader)
+        assert summary["files"] == 2
+        assert summary["file_bytes"] == reader.file_bytes
+        reader._file(1)

@@ -1,5 +1,6 @@
 #include "core/weight.h"
 #include "ninfer/ops/context_kv_materialize.h"
+#include "ninfer/ops/linear.h"
 #include "ops/common/host/operands.h"
 #include "ops/kv_cache/context_materialize/dispatch.h"
 
@@ -30,12 +31,74 @@ void require_tensor(const Tensor& tensor, DType dtype, std::int32_t n0, std::int
     }
 }
 
-void require_math_profile(const ContextKVMaterializeProfile& p) {
-    const bool q8 = p.hidden_size == 5120 && p.kv_heads == 8 && p.weight_type == QType::Q8_G32_FP16;
+bool is_fast_profile(const ContextKVMaterializeProfile& p) {
+    const bool q8   = p.hidden_size == 5120 && p.kv_heads == 8 && p.weight_type == QType::Q8_G32_FP16;
     const bool bf16 = p.hidden_size == 4096 && p.kv_heads == 4 && p.weight_type == QType::BF16;
-    if ((!q8 && !bf16) || p.head_dim != 128 || p.capacity != 2048 || !(p.epsilon > 0) ||
-        !std::isfinite(p.epsilon) || !(p.theta > 0) || !std::isfinite(p.theta))
+    return q8 || bf16;
+}
+
+void require_math_profile(const ContextKVMaterializeProfile& p) {
+    const bool generic_ok =
+        p.hidden_size > 0 && p.hidden_size % 128 == 0 && p.kv_heads > 0 && p.kv_heads <= 32 &&
+        (p.weight_type == QType::Q8_G32_FP16 || p.weight_type == QType::BF16 ||
+         p.weight_type == QType::Q5_G64_FP16 || p.weight_type == QType::Q4_G64_FP16);
+    if ((!is_fast_profile(p) && !generic_ok) || p.head_dim != 128 || p.capacity != 2048 ||
+        !(p.epsilon > 0) || !std::isfinite(p.epsilon) || !(p.theta > 0) ||
+        !std::isfinite(p.theta))
         throw std::invalid_argument("context_kv_materialize: unsupported mathematical profile");
+}
+
+std::size_t generic_workspace_capacity(const ContextKVMaterializeProfile& p, std::int32_t columns) {
+    const std::int32_t rows  = p.head_dim * p.kv_heads;
+    const std::int32_t chunk = std::min(columns, detail::kGenericContextKVChunk);
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc(DType::BF16, {p.hidden_size, columns}, 256);
+    (void)layout.alloc(DType::BF16, {rows, chunk}, 256);
+    (void)layout.alloc(DType::BF16, {rows, chunk}, 256);
+    const std::size_t lin = ops::linear_workspace_capacity_bytes(
+        p.weight_type, rows, p.hidden_size, LinearPolicy::A16Only, 1, chunk);
+    if (lin) (void)layout.alloc_bytes(lin, 256);
+    return layout.peak_bytes(1);
+}
+
+void launch_generic(
+    const Tensor& context, const Tensor& positions, const Tensor& counts,
+    const Tensor* token_to_seq,
+    const std::array<ContextKVMaterializeLayerView, kContextKVMaterializeLayers>& layers,
+    const ContextKVMaterializeProfile& profile, ContextKVMaterializeExecutionEnvelope envelope,
+    std::int32_t width, std::int32_t columns, MemoryArena& workspace, CudaExecutionView execution) {
+    if (columns <= 0) return;
+    auto scope              = workspace.scope();
+    const std::int32_t rows = profile.head_dim * profile.kv_heads;
+    Tensor flat_x;
+    if (token_to_seq) {
+        flat_x = context;
+    } else if (envelope.max_count == static_cast<std::uint32_t>(width)) {
+        flat_x = context.view({profile.hidden_size, width * context.ne[2]});
+    } else {
+        flat_x = workspace.alloc(DType::BF16, {profile.hidden_size, columns}, 256);
+        detail::context_kv::launch_gather_prefix_columns(context, flat_x, profile.hidden_size,
+                                                         width, envelope.max_count, columns,
+                                                         execution.stream());
+    }
+    const std::int32_t max_chunk = std::min(columns, detail::kGenericContextKVChunk);
+    Tensor k_buf = workspace.alloc(DType::BF16, {rows, max_chunk}, 256);
+    Tensor v_buf = workspace.alloc(DType::BF16, {rows, max_chunk}, 256);
+    for (std::int32_t c = 0; c < columns; c += detail::kGenericContextKVChunk) {
+        const std::int32_t chunk = std::min(columns - c, detail::kGenericContextKVChunk);
+        const auto x_slice       = flat_x.slice(1, c, chunk);
+        auto k_slice             = k_buf.slice(1, 0, chunk);
+        auto v_slice             = v_buf.slice(1, 0, chunk);
+        for (const auto& layer : layers) {
+            ops::linear(x_slice, layer.key_weight, k_slice, LinearPolicy::A16Only, workspace,
+                        execution);
+            ops::linear(x_slice, layer.value_weight, v_slice, LinearPolicy::A16Only, workspace,
+                        execution);
+            detail::context_kv::launch_post_projected_layer(
+                k_slice, v_slice, layer, profile, positions, counts, token_to_seq, c, width,
+                envelope, execution.stream());
+        }
+    }
 }
 
 void require_weight(const Weight& w, const ContextKVMaterializeProfile& p, const char* name,
@@ -132,6 +195,14 @@ context_kv_materialize_workspace_capacity_bytes(const ContextKVMaterializeProfil
                                                 std::int32_t max_width) {
     require_math_profile(profile);
     require_interval(batch_size, min_width, max_width);
+    if (!is_fast_profile(profile)) {
+        std::size_t capacity = 0;
+        for (int count = 1; count <= max_width; ++count) {
+            const int rows = launch_rows(batch_size, count);
+            if (rows) capacity = std::max(capacity, generic_workspace_capacity(profile, count * rows));
+        }
+        return capacity;
+    }
     std::size_t capacity = 0;
     // Every W admits max_count=0..W. Thus max_width includes the envelopes of all smaller W,
     // including scratch-requiring routes below the fully fused interval.
@@ -178,7 +249,7 @@ void context_kv_materialize(
     for (const auto& layer : layers) {
         require_weight(layer.key_weight, profile, "key weight", execution.device());
         require_weight(layer.value_weight, profile, "value weight", execution.device());
-        if (profile.weight_type == QType::BF16 &&
+        if (is_fast_profile(profile) && profile.weight_type == QType::BF16 &&
             static_cast<const std::byte*>(layer.value_weight.qdata) !=
                 static_cast<const std::byte*>(layer.key_weight.qdata) +
                     std::size_t(profile.head_dim * profile.kv_heads) * profile.hidden_size * 2)
@@ -192,7 +263,12 @@ void context_kv_materialize(
     if (envelope.max_count == 0) return;
     const auto launch = [&](const Tensor& x, const Tensor& p, const Tensor& c,
                             const auto& selected_layers) {
-        const int columns   = envelope.max_count * x.ne[2];
+        const int columns = envelope.max_count * x.ne[2];
+        if (!is_fast_profile(profile)) {
+            launch_generic(x, p, c, nullptr, selected_layers, profile, envelope, width, columns,
+                           workspace, execution);
+            return;
+        }
         const auto selected = detail::select_context_kv_materialize(profile, columns);
         auto scope          = workspace.scope();
         Tensor key_scratch;
@@ -238,6 +314,10 @@ context_kv_materialize_workspace_capacity_bytes(const ContextKVMaterializeProfil
     std::size_t capacity                     = 0;
     const auto include                       = [&](std::int32_t columns) {
         if (columns <= 0) return;
+        if (!is_fast_profile(profile)) {
+            capacity = std::max(capacity, generic_workspace_capacity(profile, columns));
+            return;
+        }
         if (detail::select_context_kv_materialize(profile, columns).key_scratch) {
             capacity = std::max(capacity, key_scratch_capacity(rows, columns));
         }
@@ -289,7 +369,7 @@ void context_kv_materialize(
     for (const auto& layer : layers) {
         require_weight(layer.key_weight, profile, "key weight", device);
         require_weight(layer.value_weight, profile, "value weight", device);
-        if (profile.weight_type == QType::BF16 &&
+        if (is_fast_profile(profile) && profile.weight_type == QType::BF16 &&
             static_cast<const std::byte*>(layer.value_weight.qdata) !=
                 static_cast<const std::byte*>(layer.key_weight.qdata) +
                     std::size_t(profile.head_dim * profile.kv_heads) * profile.hidden_size * 2)
@@ -322,6 +402,12 @@ void context_kv_materialize(
         const auto x            = context.slice(1, begin, size);
         const auto p            = positions.slice(0, begin, size);
         const auto seq          = ragged.token_to_seq.slice(0, begin, size);
+        const auto count        = static_cast<std::uint32_t>(size);
+        if (!is_fast_profile(profile)) {
+            launch_generic(x, p, empty_counts, &seq, layers, profile, {count, count}, size, size,
+                           workspace, execution);
+            continue;
+        }
         const auto selected     = detail::select_context_kv_materialize(profile, size);
         auto scope              = workspace.scope();
         Tensor key_scratch;
@@ -338,7 +424,6 @@ void context_kv_materialize(
                     kOp);
             }
         }
-        const auto count = static_cast<std::uint32_t>(size);
         selected.launch(x, p, empty_counts, &seq, layers, profile, {count, count}, key_scratch,
                         stream);
     }

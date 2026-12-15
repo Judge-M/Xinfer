@@ -43,4 +43,5 @@ target_sources(ninfer_ops_non_rdc PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/../dgx_spark/shapes/n1024_k1176.cu"
   "${CMAKE_CURRENT_LIST_DIR}/../dgx_spark/shapes/n20480_k4096.cu"
   "${CMAKE_CURRENT_LIST_DIR}/../dgx_spark/shapes/n4096_k10240.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/../dgx_spark/shapes/n256_k4096.cu"
 )

@@ -123,6 +123,7 @@ void SessionImpl::clear(Sequence& s) noexcept {
         resident_sequences.erase(found);
     vision_window.revoke(member(s));
     try {
+        s.ngram.clear();
         release_residency(member(s).residency);
         s.capture.reset();
         s.prefix = {};

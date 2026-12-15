@@ -1,7 +1,8 @@
 #pragma once
 
-#include "ops/common/numeric/math.cuh"
 #include "ops/common/cuda/reduce.cuh"
+#include "ops/common/numeric/math.cuh"
+#include "ops/moe/route_prior.cuh"
 
 #include <climits>
 
@@ -62,7 +63,7 @@ __device__ __forceinline__ void select_experts(const float* scores, int* ids, fl
     const bool biased_selection = resident_mask != nullptr && route_prior > 0.0F;
     const auto biased_score     = [&](int id) {
         const float raw = scores[id];
-        return biased_selection && resident_mask[id] > 0 ? raw + route_prior : raw;
+        return biased_selection ? raw + tiered_route_boost(resident_mask[id], route_prior) : raw;
     };
     constexpr int Count = [] {
         int n = 1;

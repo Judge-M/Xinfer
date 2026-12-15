@@ -7,6 +7,7 @@
 #include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/linear_topk.h"
 #include "ninfer/ops/residual_add.h"
+#include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/rmsnorm_gathered_features.h"
 #include "ninfer/ops/rmsnorm_pack_tail.h"
 #include "ninfer/ops/rmsnorm_rope.h"
@@ -46,6 +47,33 @@ void scratch(WorkspaceLayoutBuilder& a, std::size_t bytes) {
 
 std::size_t linear(const ops::LinearProfile& p, int lo, int hi) {
     return ops::linear_workspace_capacity_bytes(p.qtype, p.n, p.k, p.policy, lo, hi);
+}
+
+std::array<ops::ContextKVMaterializeLayerView, ops::kContextKVMaterializeLayers>
+prepare_context_layers(const Parameters& p, DraftExecution& e, const Tensor& flat_features,
+                       const Tensor& offsets, workspace::DraftContextBuffers& v,
+                       CudaExecutionView cuda) {
+    const auto& profile = *p.profile;
+    const auto& draft   = *p.draft;
+    ops::linear(flat_features, draft.feature_projection.weight, v.projected,
+                draft.feature_projection.policy, e.workspace, cuda);
+    if (profile.local.size == 1) {
+        ops::rmsnorm(v.projected, draft.context_norm, profile.config.draft->rms_norm_eps, false,
+                     v.normalized, cuda);
+    } else {
+        e.parallel.gather(v.projected, v.gathered, cuda);
+        ops::rmsnorm_gathered_features(v.gathered, draft.context_norm,
+                                       profile.config.draft->rms_norm_eps, v.normalized, cuda);
+    }
+    std::array<ops::ContextKVMaterializeLayerView, ops::kContextKVMaterializeLayers> layers;
+    if (draft.layers.size() != layers.size())
+        throw std::invalid_argument("DFlash context layer group differs from materialization");
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        const auto& layer = draft.layers[i];
+        layers[i]         = {layer.context_key, layer.context_value, layer.key_norm,
+                             e.states.draft_layer(i, offsets)};
+    }
+    return layers;
 }
 } // namespace
 
@@ -177,23 +205,11 @@ void draft_append_context(const Parameters& p, DraftExecution e, const Tensor& f
                           ops::ContextKVMaterializeExecutionEnvelope envelope,
                           CudaExecutionView cuda) {
     const auto& profile = *p.profile;
-    const auto& draft   = *p.draft;
     auto scope          = e.workspace.scope();
     const int c = features.ne[1], b = features.ne[2];
-    auto v = workspace::draft_context(e.workspace, profile, c * b);
-    ops::linear(features.view({features.ne[0], c * b}), draft.feature_projection.weight,
-                v.projected, draft.feature_projection.policy, e.workspace, cuda);
-    e.parallel.gather(v.projected, v.gathered, cuda);
-    ops::rmsnorm_gathered_features(v.gathered, draft.context_norm,
-                                   profile.config.draft->rms_norm_eps, v.normalized, cuda);
-    std::array<ops::ContextKVMaterializeLayerView, ops::kContextKVMaterializeLayers> layers;
-    if (draft.layers.size() != layers.size())
-        throw std::invalid_argument("DFlash context layer group differs from materialization");
-    for (std::size_t i = 0; i < layers.size(); ++i) {
-        const auto& layer = draft.layers[i];
-        layers[i]         = {layer.context_key, layer.context_value, layer.key_norm,
-                             e.states.draft_layer(i, offsets)};
-    }
+    auto v      = workspace::draft_context(e.workspace, profile, c * b);
+    auto layers = prepare_context_layers(p, e, features.view({features.ne[0], c * b}), offsets, v,
+                                         cuda);
     ops::context_kv_materialize(v.normalized.view({v.normalized.ne[0], c, b}), positions, counts,
                                 layers, profile.draft->context, envelope, e.workspace, cuda);
 }
@@ -202,23 +218,11 @@ void draft_append_context(const Parameters& p, DraftExecution e, const Tensor& f
                           const Tensor& positions, const ops::RaggedSequenceView& ragged,
                           const Tensor& offsets, CudaExecutionView cuda) {
     const auto& profile = *p.profile;
-    const auto& draft   = *p.draft;
     auto scope          = e.workspace.scope();
     const int tokens    = ragged.total_tokens();
-    auto v              = workspace::draft_context(e.workspace, profile, tokens);
-    ops::linear(features.view({features.ne[0], tokens}), draft.feature_projection.weight,
-                v.projected, draft.feature_projection.policy, e.workspace, cuda);
-    e.parallel.gather(v.projected, v.gathered, cuda);
-    ops::rmsnorm_gathered_features(v.gathered, draft.context_norm,
-                                   profile.config.draft->rms_norm_eps, v.normalized, cuda);
-    std::array<ops::ContextKVMaterializeLayerView, ops::kContextKVMaterializeLayers> layers;
-    if (draft.layers.size() != layers.size())
-        throw std::invalid_argument("DFlash context layer group differs from materialization");
-    for (std::size_t i = 0; i < layers.size(); ++i) {
-        const auto& layer = draft.layers[i];
-        layers[i]         = {layer.context_key, layer.context_value, layer.key_norm,
-                             e.states.draft_layer(i, offsets)};
-    }
+    auto v      = workspace::draft_context(e.workspace, profile, tokens);
+    auto layers = prepare_context_layers(p, e, features.view({features.ne[0], tokens}), offsets, v,
+                                         cuda);
     ops::context_kv_materialize(v.normalized, ragged, positions, layers, profile.draft->context,
                                 e.workspace, cuda);
 }

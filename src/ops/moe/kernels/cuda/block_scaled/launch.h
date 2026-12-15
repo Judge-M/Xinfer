@@ -99,7 +99,7 @@ void launch_shared(const Tensor& x, const ScaledSwiGLUTerm& shared, const Expert
 void launch_control_shared(const Tensor& x, const MoeWeights& weights, const ExpertRoutes& routes,
                            ExpertSubset subset, const Tensor& shared, float* scores,
                            const Storage& storage, const Plan& plan, TokenValidity validity,
-                           CudaExecutionView execution);
+                           CudaExecutionView execution, const MoeExecutionHints& hints = {});
 
 // Overwrites job_experts/job_columns after GU has finished on the same stream.
 // Counts, offsets, packed assignments and all quantized payloads remain unchanged.

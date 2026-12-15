@@ -23,6 +23,7 @@ public:
     Partition& operator=(const Partition&) = delete;
 
     [[nodiscard]] bool try_update(std::span<const ExpertKey> ready, CudaExecutionView execution);
+    void sync_host_prior(const HostExpertCache* host_cache, CudaExecutionView execution);
     [[nodiscard]] PartitionView view() const;
 
     [[nodiscard]] std::span<const ExpertKey> gpu_keys() const noexcept { return keys_; }
@@ -35,8 +36,14 @@ private:
     ops::ExpertSubsetKind kind_;
     PinnedHostBuffer mask_;
     DeviceBuffer device_mask_;
+    PinnedHostBuffer prior_mask_;
+    DeviceBuffer device_prior_mask_;
     CudaCompletionEvent mask_uploaded_;
-    bool upload_pending_ = false;
+    CudaCompletionEvent prior_uploaded_;
+    bool upload_pending_       = false;
+    bool prior_upload_pending_ = false;
+    bool prior_dirty_          = true;
+    std::uint64_t host_epoch_  = UINT64_MAX;
     std::vector<ExpertKey> keys_;
 };
 

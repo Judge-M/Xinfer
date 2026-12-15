@@ -146,7 +146,8 @@ DirectReadWindow direct_read_window(FileView file, std::uint64_t offset, std::si
     return {offset - prefix, count, prefix, required};
 }
 
-MappedFile::MappedFile(const std::filesystem::path& path) {
+MappedFile::MappedFile(const std::filesystem::path& path)
+    : path_(std::make_unique<std::filesystem::path>(path)) {
     descriptor_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (descriptor_ < 0) fail(path, "open");
     struct stat status {};
@@ -174,12 +175,14 @@ MappedFile::MappedFile(const std::filesystem::path& path) {
 MappedFile::~MappedFile() { close(); }
 
 MappedFile::MappedFile(MappedFile&& other) noexcept
-    : data_(std::exchange(other.data_, nullptr)), bytes_(std::exchange(other.bytes_, 0)),
+    : path_(std::move(other.path_)), data_(std::exchange(other.data_, nullptr)),
+      bytes_(std::exchange(other.bytes_, 0)),
       descriptor_(std::exchange(other.descriptor_, -1)) {}
 
 MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
     if (this != &other) {
         close();
+        path_       = std::move(other.path_);
         data_       = std::exchange(other.data_, nullptr);
         bytes_      = std::exchange(other.bytes_, 0);
         descriptor_ = std::exchange(other.descriptor_, -1);
@@ -191,6 +194,7 @@ void MappedFile::close() noexcept {
     if (data_ && bytes_) { ::munmap(const_cast<std::byte*>(data_), bytes_); }
     data_  = nullptr;
     bytes_ = 0;
+    path_.reset();
     if (descriptor_ >= 0) {
         ::close(descriptor_);
         descriptor_ = -1;
@@ -204,6 +208,10 @@ void prefetch_memory(const void* address, std::size_t bytes) noexcept {
     const auto begin     = reinterpret_cast<std::uintptr_t>(address) & ~mask;
     const auto end       = reinterpret_cast<std::uintptr_t>(address) + bytes;
     (void)::madvise(reinterpret_cast<void*>(begin), end - begin, MADV_WILLNEED);
+}
+
+void prefetch_memory_batch(std::span<const PrefetchRange> ranges) noexcept {
+    for (const auto& r : ranges) { prefetch_memory(r.address, r.bytes); }
 }
 
 } // namespace ninfer::io

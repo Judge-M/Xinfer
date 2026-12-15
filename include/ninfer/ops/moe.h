@@ -71,8 +71,17 @@ struct CudaSwiGLUExperts {
     ExpertActivationCalibration activation_calibration;
 };
 
+struct CpuExpertPlanes {
+    const std::byte* codes  = nullptr;
+    const std::byte* high   = nullptr;
+    const std::byte* scales = nullptr;
+    float divisor           = 0.0F;
+};
+
 struct CpuSwiGLUExperts {
     WeightBankView gate_up, down;
+    std::span<const CpuExpertPlanes> gate_up_overrides{};
+    std::span<const CpuExpertPlanes> down_overrides{};
 };
 
 struct SwiGLUWeights {
@@ -188,9 +197,11 @@ void topk_sigmoid_route(const Tensor& x, const SigmoidRouteProfile&, const Weigh
 
 // Lossy decode tail skip: an entry whose expert misses residency (`resident_mask[e] <= 0`) and
 // whose weight rank within its token is >= rank (0-based descending) across every appearance in
-// the window gets id = -1 and weight = 0.0F. Enqueues without host sync; Graph-safe.
+// the window gets id = -1 and weight = 0.0F. When renormalize is true, kept weights per token are
+// scaled to preserve the token's original routing-weight sum. Enqueues without host sync; Graph-safe.
 void route_tail_skip(ExpertRoutes& routes, const std::int32_t* resident_mask,
-                     std::int32_t n_experts, std::int32_t rank, CudaExecutionView execution);
+                     std::int32_t n_experts, std::int32_t rank, CudaExecutionView execution,
+                     bool renormalize = false);
 
 struct SigmoidMoeProfile {
     SigmoidRouteProfile routing;

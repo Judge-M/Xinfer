@@ -3,6 +3,7 @@
 #include "ops/common/host/launch.h"
 #include "ops/common/numeric/math.h"
 #include "ops/linear/common/epilogue.cuh"
+#include <string>
 
 #include "ops/linear/kernels/bf16/bf16_operands.h"
 #include "ops/linear/kernels/bf16/bf16_a16_gemv.cuh"
@@ -77,7 +78,12 @@ void launch_bf16_mma_partitions(const Bf16A16Operands& p, Output output, Epilogu
     validate_bf16_operands<Schedule>(p);
     if ((!bf16_predicated_rows<Schedule> && p.rows % Schedule::kBlockRows) ||
         p.k % ((bf16_predicated_k<Schedule> ? 8 : Schedule::kBlockK) * Splits))
-        throw std::invalid_argument("BF16 MMA requires compatible row/K tiles in every split");
+        throw std::invalid_argument("BF16 MMA requires compatible row/K tiles in every split (rows=" +
+                                    std::to_string(p.rows) + " k=" + std::to_string(p.k) +
+                                    " tokens=" + std::to_string(p.tokens) +
+                                    " BR=" + std::to_string(Schedule::kBlockRows) +
+                                    " BK=" + std::to_string(Schedule::kBlockK) +
+                                    " Splits=" + std::to_string(Splits) + ")");
     common::for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
         const auto blocks =
             static_cast<std::int64_t>(bf16_predicated_rows<Schedule>

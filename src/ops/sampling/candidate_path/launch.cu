@@ -32,6 +32,7 @@ struct DeviceArgs {
     const unsigned long long* keys;
     std::int32_t* merged_ids;
     const std::int32_t* live_rows;
+    int key_ranks;
 };
 
 __device__ void clear_row(const DeviceArgs& a, int batch) {
@@ -61,6 +62,9 @@ struct alignas(16) SelectorShared {
 // sequence, then merge in five warp exchanges without decoding or narrowing keys.
 __device__ unsigned long long merged_key(const DeviceArgs& a, std::int64_t column) {
     const int lane = threadIdx.x & 31;
+    if (a.key_ranks == 1) {
+        return lane < kCandidates ? a.keys[column * 16 + lane] : 0ULL;
+    }
     const int rank = lane / 16, local = rank ? 31 - lane : lane;
     auto key = a.keys[(std::int64_t(rank) * a.steps * a.batch + column) * 16 + local];
 #pragma unroll
@@ -302,7 +306,8 @@ void launch_candidate_path(SelectorPlan plan, CandidateSelectorInput input,
                           input == CandidateSelectorInput::GatheredKeys
                               ? static_cast<int*>(candidate_ids.data)
                               : nullptr,
-                          static_cast<const std::int32_t*>(live_rows.data)};
+                          static_cast<const std::int32_t*>(live_rows.data),
+                          keys.data ? keys.ne[3] : 0};
     const auto launch = [&]<bool Gathered, int Warps>() {
         if (plan.route == SelectorRoute::Direct) {
             selector_walk_kernel<Gathered, Warps>

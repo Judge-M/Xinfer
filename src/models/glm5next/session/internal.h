@@ -5,6 +5,7 @@
 #include "models/glm5next/session/session.h"
 #include "models/glm5next/state/continuation.h"
 #include "models/common/context/prefix.h"
+#include "models/common/speculative/ngram_proposer.h"
 
 #include <deque>
 #include <unordered_map>
@@ -97,6 +98,7 @@ struct Sequence {
     bool computing                = false;
     SpeculativeStats speculative;
     speculative::SequenceSpeculativeState speculative_state;
+    speculative::NgramProposer ngram{1U << 16, 1U << 15};
 };
 
 struct Suspended {

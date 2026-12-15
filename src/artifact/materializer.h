@@ -67,6 +67,7 @@ private:
     };
 
     std::vector<io::MappedFile> mapped_files_;
+    std::vector<std::filesystem::path> mapped_paths_;
     HostBuffer host_storage_;
     CudaHostRegistration host_registration_;
     std::optional<Device> transfer_device_;

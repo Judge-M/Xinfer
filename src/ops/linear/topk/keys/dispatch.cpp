@@ -4,6 +4,19 @@
 namespace ninfer::ops::detail::topk_keys {
 int large_threshold(QType type) { return type == QType::Q4_G64_FP16 ? 256 : 128; }
 
+bool has_fast_plan(QType type, int rows, int k, LinearPolicy policy) {
+    if (!valid_linear_policy(policy)) return false;
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
+    if ((rows == 77440 || rows == 154880) && k == 4096) {
+        if (type == QType::BF16 || type == QType::Q4_G64_FP16) return true;
+#if NINFER_TARGET_SPARK
+        if (type == QType::MXFP8 && allows_a8(policy)) return true;
+#endif
+    }
+#endif
+    return false;
+}
+
 Plan select(QType type, int rows, int k, LinearPolicy policy, int columns) {
     if (!valid_linear_policy(policy) || columns < 1 || columns > kLinearTopKMaxChunkColumns)
         throw std::invalid_argument("linear_topk keys: invalid policy or internal extent");

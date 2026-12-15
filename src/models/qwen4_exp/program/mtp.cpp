@@ -396,30 +396,85 @@ void RankProgramImpl::prepare_mtp() {
     const auto& frame   = *buffers.mtp;
     const auto batch    = static_cast<std::int32_t>(f.physical.rows);
     const auto width    = work.speculative->verify_width;
-    auto& inputs        = input_rows;
+    const auto steps    = work.speculative->mtp_steps;
+    bool can_bypass     = !work.preset_drafts.empty() &&
+                      (!f.graph_route || graphs->topology() == ProposalTopology::SplitProposal);
+    if (can_bypass) {
+        bool any = false;
+        for (std::size_t b = 0; b < f.rows.size(); ++b) {
+            if (!work.draft_extents[b]) continue;
+            if (!work.preset_drafts[b].empty())
+                any = true;
+            else
+                can_bypass = false;
+        }
+        can_bypass &= any;
+    }
+    auto& inputs = input_rows;
+    std::vector<std::vector<TokenId>> preset_ids;
+    if (can_bypass && host_ple) preset_ids.resize(f.rows.size());
     for (std::size_t b = 0; b < f.rows.size(); ++b) {
         const auto& row = f.rows[b];
-        inputs[b] = {{row.member.sequence.value, row.member.sequence.generation, row.main_frontier,
-                      row.ple_raw_tail},
-                     row.ids};
+        if (can_bypass && host_ple) {
+            auto& full = preset_ids[b];
+            full.reserve(1 + work.preset_drafts[b].size());
+            full.insert(full.end(), row.ids.begin(), row.ids.end());
+            full.insert(full.end(), work.preset_drafts[b].begin(), work.preset_drafts[b].end());
+            inputs[b] = {{row.member.sequence.value, row.member.sequence.generation,
+                          row.main_frontier, row.ple_raw_tail},
+                         full};
+        } else {
+            inputs[b] = {{row.member.sequence.value, row.member.sequence.generation,
+                          row.main_frontier, row.ple_raw_tail},
+                         row.ids};
+        }
     }
     if (host_ple) {
-        f.ple = host_ple->try_begin(f.request.ticket, width, f.physical.rows,
-                                    {inputs.data(), f.rows.size()});
+        f.ple = can_bypass
+                    ? host_ple->try_require(f.request.ticket, width, f.physical.rows,
+                                            {inputs.data(), f.rows.size()})
+                    : host_ple->try_begin(f.request.ticket, width, f.physical.rows,
+                                          {inputs.data(), f.rows.size()});
         if (!f.ple) return;
     }
     f.verify.emplace();
-    auto& round   = *f.verify;
-    round.width   = width;
-    round.extents = work.draft_extents;
-    f.tokens      = width;
-    f.sequence    = false;
+    auto& round     = *f.verify;
+    round.width     = width;
+    round.extents   = work.draft_extents;
+    f.tokens        = width;
+    f.sequence      = false;
+    f.preset_drafts = can_bypass;
     prepare_main_inputs(f.rows, width);
     const auto row_tensor = [&](const TensorRegion& region) {
         return device_tensor(region).slice(0, 0, batch);
     };
-    auto drafts      = draft_proposals(batch);
-    const auto steps = work.speculative->mtp_steps;
+    auto drafts = draft_proposals(batch);
+    if (can_bypass) {
+        const std::size_t stride = static_cast<std::size_t>(frame.drafts.shape[0]);
+        std::vector<TokenId> staged(stride * shape.draft_tokens, 0);
+        for (std::size_t b = 0; b < f.rows.size(); ++b)
+            for (std::size_t s = 0; s < work.preset_drafts[b].size(); ++s)
+                staged[s * stride + b] = work.preset_drafts[b][s];
+        copy_bytes(frame.drafts.region.bind(resources.persistent())
+                       .subspan(0, staged.size() * sizeof(TokenId)),
+                   ConstMemorySpan{staged.data(), staged.size() * sizeof(TokenId), Device::cpu()},
+                   cuda);
+        if (buffers.draft_confidences) {
+            std::vector<float> zero_conf(std::size_t(batch) * shape.draft_tokens, 0.0F);
+            copy_bytes(buffers.draft_confidences->region.bind(resources.persistent())
+                           .subspan(0, zero_conf.size() * sizeof(float)),
+                       ConstMemorySpan{zero_conf.data(), zero_conf.size() * sizeof(float),
+                                       Device::cpu()},
+                       cuda);
+        }
+        install_decode(batch);
+        ops::prepare_verify_ids(row_tensor(buffers.anchors), drafts, row_tensor(frame.extents),
+                                f.batch.ids, cuda);
+        if (!host_ple && !f.graph_route)
+            prepare_device_ple(f.batch, std::ranges::any_of(f.rows, &WorkRow::constrained));
+        prepare_main();
+        return;
+    }
     std::vector<std::uint32_t> visible;
     if (f.graph_route)
         f.draft_buckets.reserve(steps);

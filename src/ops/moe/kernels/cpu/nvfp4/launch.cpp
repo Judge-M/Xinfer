@@ -18,13 +18,21 @@ Scratch allocate(Arena& arena, const Shape& shape, int tokens, int token_block) 
         static_cast<float*>(arena.alloc(DType::FP32, {shape.intermediate, assignments}).data)};
 }
 
-Matrix matrix(const WeightBankView& bank, int expert) noexcept {
+Matrix matrix(const WeightBankView& bank, std::span<const CpuExpertPlanes> overrides,
+              int expert) noexcept {
     const auto& layout = bank.layout;
-    const auto* base   = reinterpret_cast<const std::uint8_t*>(bank.parent->data);
+    const float divisor =
+        (!overrides.empty() && overrides[expert].divisor > 0.0F)
+            ? overrides[expert].divisor
+            : bank.parent->matrix_scales[layout.matrix_scale_begin +
+                                         expert * layout.matrix_scale_stride];
+    if (!overrides.empty() && overrides[expert].codes != nullptr) {
+        return {reinterpret_cast<const std::uint8_t*>(overrides[expert].codes),
+                reinterpret_cast<const std::uint8_t*>(overrides[expert].scales), divisor};
+    }
+    const auto* base = reinterpret_cast<const std::uint8_t*>(bank.parent->data);
     return {base + layout.codes.offset + expert * layout.codes.expert_stride,
-            base + layout.scales.offset + expert * layout.scales.expert_stride,
-            bank.parent
-                ->matrix_scales[layout.matrix_scale_begin + expert * layout.matrix_scale_stride]};
+            base + layout.scales.offset + expert * layout.scales.expert_stride, divisor};
 }
 } // namespace
 
@@ -47,8 +55,9 @@ void prepare_chunk(Work& work, int begin, int columns) noexcept {
             auto& index = indices[expert];
             if (index < 0) {
                 index                      = work.group_count++;
-                work.scratch.groups[index] = {matrix(args.experts.gate_up, expert),
-                                              matrix(args.experts.down, expert), 0, 0};
+                work.scratch.groups[index] = {
+                    matrix(args.experts.gate_up, args.experts.gate_up_overrides, expert),
+                    matrix(args.experts.down, args.experts.down_overrides, expert), 0, 0};
             }
             ++work.scratch.groups[index].count;
         }

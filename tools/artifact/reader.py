@@ -63,7 +63,7 @@ class Artifact:
                 "entry payload offset",
             )
             expected = integer(
-                self.payload_offset + self.directory.files[0].payload_bytes,
+                self.payload_offset + self.directory.files[0].on_disk_bytes,
                 "entry file bytes",
             )
             if entry_bytes != expected:
@@ -94,7 +94,7 @@ class Artifact:
     def file_bytes(self) -> int:
         """Total declared file bytes, including framing in unopened files."""
         return (
-            self.payload_bytes
+            sum(file.on_disk_bytes for file in self.directory.files)
             + self.payload_offset
             + (len(self.directory.files) - 1) * 4096
         )
@@ -121,7 +121,7 @@ class Artifact:
                     f"{path}: continuation header does not belong to this entry"
                 )
             expected = integer(
-                PAYLOAD_ALIGNMENT + file.payload_bytes, "continuation file bytes"
+                PAYLOAD_ALIGNMENT + file.on_disk_bytes, "continuation file bytes"
             )
             if os.fstat(fd).st_size != expected:
                 raise ArtifactError(

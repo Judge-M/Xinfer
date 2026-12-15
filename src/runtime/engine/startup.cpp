@@ -146,12 +146,14 @@ ConstructedModel construct_model(EngineOptions& options) {
                 options.speculative.draft_tokens = 0;
                 break;
             case SpeculativeBackend::Mtp:
-                options.speculative.draft_tokens = 3;
+                options.speculative.draft_tokens = arch == models::Architecture::Qwen4Exp ? 2 : 3;
                 break;
             case SpeculativeBackend::DFlash:
                 options.speculative.draft_tokens = 4;
                 break;
             case SpeculativeBackend::DFlash2:
+                options.speculative.draft_tokens = arch == models::Architecture::Glm5Next ? 1 : 7;
+                break;
             case SpeculativeBackend::DSpark:
                 options.speculative.draft_tokens = 7;
                 break;
@@ -167,6 +169,8 @@ ConstructedModel construct_model(EngineOptions& options) {
     resolve_speculative(architecture);
     switch (architecture) {
     case models::Architecture::Glm5Next: {
+        // Glm5Next keeps all KV/linear state on device and rejects non-zero Host Context budgets.
+        options.context_cache.host_capacity_bytes = 0;
 #if NINFER_ENABLE_DISTRIBUTED
         if (options.deployment && options.deployment->ranks.size() > 1) {
             auto built = detail::build_distributed_model<models::glm5next::ParallelStartup>(

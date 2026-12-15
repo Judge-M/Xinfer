@@ -118,6 +118,7 @@ void SessionImpl::clear(Sequence& s) noexcept {
         found != resident_sequences.end() && found->second == &s)
         resident_sequences.erase(found);
     try {
+        s.ngram.clear();
         vision_window.revoke(member(s));
         release_residency(member(s).residency);
         s.capture.reset();

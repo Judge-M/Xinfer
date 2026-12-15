@@ -81,7 +81,8 @@ WeightBankLayout describe_weight_bank(const WeightGeometry& g, const WeightBankR
 }
 
 WeightBankView bind_weight_bank(const WeightParent& parent, const WeightBankLayout& layout) {
-    if (!parent.data || layout != describe_weight_bank(parent.geometry, layout.region) ||
+    if ((!parent.data && parent.mapped_segments.empty()) ||
+        layout != describe_weight_bank(parent.geometry, layout.region) ||
         parent.matrix_scales.size() != parent.geometry.matrix_scale_count) {
         throw std::invalid_argument("weight bank backing differs from its layout");
     }
@@ -95,7 +96,7 @@ WeightBankView bind_weight_bank(const WeightParent& parent, const WeightBankLayo
 
 ConstMemorySpan WeightBankView::plane(const WeightBankPlane& plane, std::uint32_t expert) const {
     check_expert(*this, expert);
-    if (!plane.expert_bytes) { return {nullptr, 0, parent->device}; }
+    if (!plane.expert_bytes || !parent->data) { return {nullptr, 0, parent->device}; }
     const auto offset = plane.offset + expert * plane.expert_stride;
     if (offset > parent->geometry.bytes || plane.expert_bytes > parent->geometry.bytes - offset) {
         throw std::out_of_range("weight bank plane exceeds its backing");

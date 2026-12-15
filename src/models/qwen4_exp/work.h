@@ -76,6 +76,7 @@ struct MtpWork {
     std::vector<std::uint32_t> draft_extents;
     PhysicalBatchShape shape;
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
+    std::vector<std::vector<TokenId>> preset_drafts;
 };
 
 struct ResidencyBinding {

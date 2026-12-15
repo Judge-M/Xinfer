@@ -321,6 +321,12 @@ ResidencyBinding SessionImpl::context_binding(BindOperation& operation) {
     }
     sequence.lane = operation.lane;
     sequence.ledger.reserve_output(sequence.request->summary.effective_output_tokens);
+    sequence.ngram.clear();
+    if (!sequence.ledger.empty()) {
+        std::vector<TokenId> initial_tokens;
+        sequence.ledger.copy(0, sequence.ledger.size(), initial_tokens);
+        sequence.ngram.ingest(initial_tokens);
+    }
     sequence.prefix = context::PrefixBuilder(
         prefixes, sequence.request->domain,
         operation.source ? checkpoints.at(*operation.source).snapshot.input_prefix()

@@ -14,6 +14,9 @@ struct ExecutionShape {
     bool narrow_dflash_targets                   = false;
     SpeculativeLengthPolicy length_policy        = SpeculativeLengthPolicy::Adaptive;
     LinearStateDType linear_state_dtype          = LinearStateDType::Float32;
+    std::uint32_t dflash_draft_tokens            = 0;
+    std::uint32_t ngram_draft_tokens             = 0;
+    std::uint32_t ngram_min_match                = 12;
     bool operator==(const ExecutionShape&) const = default;
 };
 

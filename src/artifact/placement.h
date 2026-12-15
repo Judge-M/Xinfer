@@ -53,12 +53,20 @@ struct TensorRequest {
     bool allow_file_mapping = false;
 };
 
+struct MappedHostSegment {
+    std::size_t file_index    = 0;
+    std::uint64_t file_offset = 0;
+    std::uint64_t bytes       = 0;
+};
+
 struct MappedHostPlacement {
     StorageId storage;
     std::size_t file_index    = 0;
     std::uint64_t file_offset = 0;
     std::size_t bytes         = 0;
     bool cuda_transfer        = false;
+    bool can_mmap             = true;
+    std::vector<MappedHostSegment> segments;
 };
 
 struct MaterializationPlan {

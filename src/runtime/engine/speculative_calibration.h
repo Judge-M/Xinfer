@@ -49,12 +49,20 @@ public:
         const auto pattern = instance_.frontend.tokenize_text(prompt_text);
         if (pattern.empty()) throw std::logic_error("speculative calibration prompt is empty");
         try {
-            run_context(schedule.front().context_tokens, pattern, schedule);
-            const auto long_probe = std::ranges::find_if(schedule, [&](const Probe& probe) {
+            const auto short_tokens = std::max<std::uint32_t>(1, schedule.front().context_tokens);
+            run_context(short_tokens, pattern, schedule);
+            const auto short_elapsed = elapsed_ms();
+            const auto long_probe    = std::ranges::find_if(schedule, [&](const Probe& probe) {
                 return probe.context_tokens != schedule.front().context_tokens;
             });
-            if (long_probe != schedule.end() && elapsed_ms() + 800.0 < constraints_.budget_ms)
-                run_context(long_probe->context_tokens, pattern, schedule);
+            if (long_probe != schedule.end()) {
+                const double estimated_long_ms =
+                    short_elapsed * (static_cast<double>(long_probe->context_tokens) /
+                                     static_cast<double>(short_tokens));
+                if (short_elapsed + std::max(800.0, estimated_long_ms * 0.25) <
+                    constraints_.budget_ms)
+                    run_context(long_probe->context_tokens, pattern, schedule);
+            }
             session_.fit_speculative_cost_model(anchors_, elapsed_ms());
             executor_.reset_startup_observations();
         } catch (...) {

@@ -235,6 +235,8 @@ void encode_work(Encoder& out, const Work& work, std::uint32_t rank) {
                 rows(out, v.rows);
                 integers(out, v.draft_extents);
                 route(out, *v.speculative);
+                out.u64(v.preset_drafts.size());
+                for (const auto& preset : v.preset_drafts) integers(out, preset);
             } else if constexpr (std::is_same_v<T, ContextWork>) {
                 out.u8(3);
                 out.u64(v.bindings.size());
@@ -280,7 +282,9 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
         v.rows          = rows(in);
         v.draft_extents = integers<std::uint32_t>(in);
         v.speculative   = route(in, v.batch, v.rows, v.draft_extents);
-        work.operation  = std::move(v);
+        v.preset_drafts.resize(in.count(8));
+        for (auto& preset : v.preset_drafts) preset = integers<TokenId>(in);
+        work.operation = std::move(v);
         break;
     }
     case 3: {

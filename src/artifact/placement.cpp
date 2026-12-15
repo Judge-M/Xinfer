@@ -168,14 +168,25 @@ MaterializationPlan plan_materialization(const Reader& reader,
         const auto align   = std::max<std::size_t>(g.alignment, 1);
         if (!reader.has_xinfer_chunks()) {
             const auto segments = reader.segments(source.offset, g.bytes);
-            if (segments.size() != 1 || segments.front().destination_offset != 0 ||
-                segments.front().bytes != g.bytes) {
-                return std::nullopt;
+            if (segments.empty()) { return std::nullopt; }
+            std::vector<MappedHostSegment> out_segs;
+            out_segs.reserve(segments.size());
+            std::uint64_t covered = 0;
+            for (const auto& s : segments) {
+                if (s.destination_offset != covered || s.bytes == 0) { return std::nullopt; }
+                out_segs.push_back({s.file_index, s.file_offset, s.bytes});
+                covered += s.bytes;
             }
-            if (segments.front().file_offset % align != 0) { return std::nullopt; }
-            return MappedHostPlacement{
-                {i}, segments.front().file_index, segments.front().file_offset, g.bytes,
-                registered[i]};
+            if (covered != g.bytes) { return std::nullopt; }
+            const bool can_mmap =
+                out_segs.size() == 1 && (out_segs.front().file_offset % align == 0);
+            return MappedHostPlacement{{i},
+                                       out_segs.front().file_index,
+                                       out_segs.front().file_offset,
+                                       g.bytes,
+                                       registered[i],
+                                       can_mmap,
+                                       std::move(out_segs)};
         }
         const auto& chunks = reader.directory().xinfer_chunks;
         const auto found   = std::upper_bound(chunks.begin(), chunks.end(), source.offset,
@@ -189,6 +200,8 @@ MaterializationPlan plan_materialization(const Reader& reader,
         std::uint64_t mapped_offset     = 0;
         std::uint64_t expected_next_off = 0;
         bool first                      = true;
+        bool contiguous_aligned         = true;
+        std::vector<MappedHostSegment> out_segs;
         while (copied < g.bytes) {
             if (ci >= chunks.size()) return std::nullopt;
             const auto& c = chunks[ci];
@@ -197,21 +210,35 @@ MaterializationPlan plan_materialization(const Reader& reader,
             const auto avail = static_cast<std::uint64_t>(c.uncompressed_bytes) - local;
             const auto count = std::min(g.bytes - copied, avail);
             const auto off   = c.file_offset + local;
+            if (!out_segs.empty() && out_segs.back().file_index == c.file_index &&
+                out_segs.back().file_offset + out_segs.back().bytes == off) {
+                out_segs.back().bytes += count;
+            } else {
+                out_segs.push_back({c.file_index, off, count});
+            }
             if (first) {
-                if (off % align != 0) return std::nullopt;
+                if (off % align != 0) { contiguous_aligned = false; }
                 mapped_file       = c.file_index;
                 mapped_offset     = off;
                 expected_next_off = off + count;
                 first             = false;
             } else {
-                if (c.file_index != mapped_file || off != expected_next_off) return std::nullopt;
+                if (c.file_index != mapped_file || off != expected_next_off) {
+                    contiguous_aligned = false;
+                }
                 expected_next_off += count;
             }
             copied += count;
             ++ci;
         }
         if (first) return std::nullopt;
-        return MappedHostPlacement{{i}, mapped_file, mapped_offset, g.bytes, registered[i]};
+        return MappedHostPlacement{{i},
+                                   mapped_file,
+                                   mapped_offset,
+                                   g.bytes,
+                                   registered[i],
+                                   contiguous_aligned,
+                                   std::move(out_segs)};
     };
     std::vector<std::optional<MappedHostPlacement>> mapped(out.tensors.size());
     for (std::size_t i = 0; i < out.tensors.size(); ++i) {

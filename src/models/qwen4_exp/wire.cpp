@@ -218,6 +218,8 @@ void encode_work(Encoder& out, const Work& work, const VisionInputBindings& inpu
                 rows(out, v.rows, rank);
                 integers(out, v.draft_extents);
                 decode_route(out, *v.speculative);
+                out.u64(v.preset_drafts.size());
+                for (const auto& preset : v.preset_drafts) integers(out, preset);
             } else if constexpr (std::is_same_v<T, ContextWork>) {
                 out.u8(3);
                 out.u64(v.bindings.size());
@@ -271,7 +273,9 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
         MtpWork v{rows(in, rank), integers<std::uint32_t>(in), shape};
         std::uint64_t positions = v.rows.size();
         for (auto n : v.draft_extents) positions += n;
-        v.speculative  = decode_route(in, shape, positions);
+        v.speculative = decode_route(in, shape, positions);
+        v.preset_drafts.resize(in.count(8));
+        for (auto& preset : v.preset_drafts) preset = integers<TokenId>(in);
         work.operation = std::move(v);
         break;
     }

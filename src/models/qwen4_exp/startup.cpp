@@ -37,8 +37,14 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
               std::size_t available, std::size_t available_host_bytes) const {
     const bool host = placement == WeightPlacement::HostExperts;
     if (host && !offload_) return {};
-    auto planned = plan_execution(profile, table_->geometry(), options, batches_, device, available,
-                                  host ? offload_ : nullptr, true, available_host_bytes,
+    auto plan_options = options;
+    if (host && !plan_options.prefill_chunk) {
+        // Keep default prefill chunks inside hybrid capacity so HostExperts never stalls on
+        // full-bank 63 GiB expert sweeps unless explicitly overridden.
+        plan_options.prefill_chunk = std::min(128U, plan_options.max_context);
+    }
+    auto planned = plan_execution(profile, table_->geometry(), plan_options, batches_, device,
+                                  available, host ? offload_ : nullptr, true, available_host_bytes,
                                   definition_->artifact_id());
     if (!planned) return {};
     const auto capacity = planned->capacity;
@@ -97,7 +103,11 @@ GraphPreparationPlan Startup::graph_plan(const EngineOptions& options,
 Startup::Calibration Startup::calibrate(const execution::Parameters& parameters,
                                         DeviceContext& device, const EngineOptions& options,
                                         const ExecutionPreparation& preparation) const {
-    return calibrate_graphs(parameters, device, options, batches_, preparation.experts);
+    auto calibrated_options = options;
+    if (preparation.experts && !calibrated_options.prefill_chunk) {
+        calibrated_options.prefill_chunk = std::min(128U, calibrated_options.max_context);
+    }
+    return calibrate_graphs(parameters, device, calibrated_options, batches_, preparation.experts);
 }
 
 std::string prefill_signature(const ModelDefinition& model, const moe::Plan* moe,
