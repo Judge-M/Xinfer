@@ -1,3 +1,5 @@
+mod agent_sidecar;
+
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -301,6 +303,19 @@ pub fn run() {
 
     ensure_initial_config(&config_path, &models_dir, &wcache_dir, &disk_kv_dir, &repo_root);
 
+    let agent_tools_dir = agent_sidecar::find_tools_root(swap_bin.as_ref(), repo_root.as_ref());
+    let agent_port = agent_sidecar::pick_free_loopback_port(8090);
+    let agent_state = agent_sidecar::AgentSidecarState {
+        child: Mutex::new(None),
+        port: agent_port,
+        token: agent_sidecar::generate_session_token(),
+        app_data_dir: root.clone(),
+        tools_dir: agent_tools_dir,
+        swap_url: format!("http://127.0.0.1:{SWAP_PORT}"),
+        last_error: Mutex::new(None),
+    };
+    let _ = agent_sidecar::spawn_agent_child(&agent_state);
+
     let swap_state = SwapState {
         child: Mutex::new(None),
         config_path,
@@ -314,11 +329,16 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .manage(swap_state)
+        .manage(agent_state)
         .invoke_handler(tauri::generate_handler![
             get_default_paths,
             restart_swap_server,
             open_external_url,
-            install_release_update
+            install_release_update,
+            agent_sidecar::get_agent_info,
+            agent_sidecar::restart_agent_server,
+            agent_sidecar::setup_agent_env,
+            agent_sidecar::pick_folder
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Xinfer desktop runtime");
@@ -327,6 +347,8 @@ pub fn run() {
         if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
             let state = app_handle.state::<SwapState>();
             stop_swap_child(&state);
+            let astate = app_handle.state::<agent_sidecar::AgentSidecarState>();
+            agent_sidecar::stop_agent_child(&astate);
         }
     });
 }

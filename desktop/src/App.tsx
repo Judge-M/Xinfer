@@ -23,9 +23,14 @@ import {
 } from "lucide-react";
 import { MODEL_CATALOG, CatalogEntry, VramTier } from "./catalog";
 import { ChatPlayground } from "./components/ChatPlayground";
+import { AgentSettingsPanel } from "./components/agent/AgentSettingsPanel";
+import { agentApi, getAgentConnection } from "./components/agent/agentApi";
 import type {
+  AgentConnectionInfo,
   BackgroundTask,
+  ByokModelOption,
   ConverterEnvStatus,
+  ExecutionMode,
   HardwareSnapshot,
   MonitorSnapshot,
   ScannedArtifact,
@@ -96,16 +101,20 @@ export default function App() {
   const [filterVram, setFilterVram] = useState<"all" | VramTier>("all");
 
   // App version & self-update state
-  const [appVersion, setAppVersion] = useState("0.5.0");
+  const [appVersion, setAppVersion] = useState("0.6.0");
   const [updateInfo, setUpdateInfo] = useState<ReleaseUpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updatingApp, setUpdatingApp] = useState(false);
   const [updateStatusText, setUpdateStatusText] = useState("");
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
 
-  // Chat state
+  // Chat & Agent Workbench state
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [copiedKey, setCopiedKey] = useState<string>("");
+  const [agentConn, setAgentConn] = useState<AgentConnectionInfo | null>(null);
+  const [byokModels, setByokModels] = useState<ByokModelOption[]>([]);
+  const [defaultAgentMode, setDefaultAgentMode] = useState<ExecutionMode>("container");
+  const [defaultWorkspaceDir, setDefaultWorkspaceDir] = useState<string>("");
 
   // Quick register form
   const [newId, setNewId] = useState("");
@@ -238,11 +247,11 @@ export default function App() {
         if (paths.models_dir) setScanDir(paths.models_dir);
         if (paths.wcache_dir) setWcacheDir(paths.wcache_dir);
         if (paths.disk_kv_dir) setDiskKvDir(paths.disk_kv_dir);
-        void checkForUpdates(true, paths.app_version || "0.5.0");
+        void checkForUpdates(true, paths.app_version || "0.6.0");
       })
       .catch(() => {
         // Browser preview fallback when running Vite outside Tauri
-        void checkForUpdates(true, "0.5.0");
+        void checkForUpdates(true, "0.6.0");
       });
 
     let unlisten: (() => void) | undefined;
@@ -263,6 +272,31 @@ export default function App() {
     return () => {
       if (unlisten) unlisten();
     };
+  }, []);
+
+  const refreshAgentMetadata = async (connOverride?: AgentConnectionInfo) => {
+    const conn = connOverride ?? (await getAgentConnection());
+    setAgentConn(conn);
+    if (!conn.agent_url) return;
+    try {
+      const [mres, cfg] = await Promise.all([
+        agentApi.getModels(conn),
+        agentApi.getConfig(conn),
+      ]);
+      setByokModels(mres.byok ?? []);
+      setDefaultAgentMode(cfg.execution?.default_mode ?? "container");
+      setDefaultWorkspaceDir(cfg.execution?.workspace_dir ?? "");
+      if (!conn.running) {
+        setAgentConn({ ...conn, running: true, error: null });
+      }
+    } catch {
+      // Agent sidecar might not be running yet
+    }
+  };
+
+  useEffect(() => {
+    void refreshAgentMetadata();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const refreshAll = async () => {
@@ -561,7 +595,7 @@ export default function App() {
             <Activity size={16} /> Telemetry & Logs
           </button>
           <button className={`nav-btn ${tab === "api" ? "active" : ""}`} onClick={() => setTab("api")}>
-            <Terminal size={16} /> API & Agents
+            <Terminal size={16} /> Settings &amp; API
           </button>
 
           <div className="sidebar-footer">
@@ -960,10 +994,16 @@ export default function App() {
             <ChatPlayground
               swapUrl={swapUrl}
               models={models}
+              byokModels={byokModels}
               status={status}
               selectedModel={selectedModel}
               onSelectModel={setSelectedModel}
               onOpenModelsTab={() => setTab("models")}
+              onOpenSettingsTab={() => setTab("api")}
+              agentConn={agentConn}
+              defaultMode={defaultAgentMode}
+              defaultWorkspaceDir={defaultWorkspaceDir}
+              onWorkspaceUpdated={(dir) => setDefaultWorkspaceDir(dir)}
             />
           )}
 
@@ -1028,8 +1068,19 @@ export default function App() {
           )}
 
           {tab === "api" && (
-            <section className="card">
-              <h2 className="card-title">Connect Coding Agents &amp; OpenAI / Anthropic Clients</h2>
+            <>
+              <AgentSettingsPanel
+                conn={agentConn}
+                onConnUpdated={(nextConn) => {
+                  setAgentConn(nextConn);
+                  void refreshAgentMetadata(nextConn);
+                }}
+                onConfigSaved={() => void refreshAgentMetadata()}
+                onNotice={(msg) => setNotice(msg)}
+              />
+
+              <section className="card">
+                <h2 className="card-title">Connect External Clients &amp; OpenAI / Anthropic Endpoints</h2>
               <p className="muted">
                 Point any client at the single <code>xinfer-swap</code> address. Sending <code>"model": "&lt;id&gt;"</code>{" "}
                 automatically swaps models on your 16 GiB GPU without restarting clients.
@@ -1132,7 +1183,8 @@ export default function App() {
                   </div>
                 </div>
               )}
-            </section>
+              </section>
+            </>
           )}
         </main>
       </div>

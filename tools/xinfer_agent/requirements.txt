@@ -1,0 +1,14 @@
+agent-framework-core==1.27.0
+agent-framework-openai==1.18.2
+agent-framework-anthropic==1.0.0b261112
+agent-framework-ag-ui==1.8.2
+fastapi==0.162.7
+uvicorn[standard]==0.57.0
+httpx==0.28.1
+openai==3.69.1
+anthropic==2.21.0
+mcp==2.3.0
+tenacity==9.2.1
+opentelemetry-sdk==1.45.3
+opentelemetry-exporter-otlp-proto-http==1.45.3
+pytest==9.2.0

@@ -1,6 +1,6 @@
 {
   "name": "xinfer-desktop",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,10 +10,14 @@
     "tauri": "tauri"
   },
   "dependencies": {
+    "@ag-ui/client": "^1.0.5",
+    "@assistant-ui/react": "^0.15.40",
+    "@assistant-ui/react-ag-ui": "^0.1.15",
     "@tauri-apps/api": "^2.3.0",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.3.0",
